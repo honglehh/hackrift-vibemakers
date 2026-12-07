@@ -1,7 +1,10 @@
 .venv/
-# generated at runtime (recreated by init_db.py / train_model.py / tracker download)
-asl_game.db
-models/
-# personal hand recordings
+__pycache__/
+# MediaPipe tracker model - downloaded automatically on first run (7.5 MB)
+models/hand_landmarker.task
+# shared on purpose: asl_game.db (prompts + recorded calibration samples) and
+# models/asl_classifier.joblib (classifier trained on them). Only one person should
+# record + retrain + commit these, since binary files can't be merged.
+# per-user settings
 data/calibration.csv
 user_settings.json
