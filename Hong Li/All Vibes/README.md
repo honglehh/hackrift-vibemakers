@@ -1,4 +1,4 @@
-# ASL Fingerspelling Trainer
+# Sign Off - ASL Fingerspelling
 
 A real-time game for practising the ASL alphabet (A–Z) with your webcam.
 It uses MediaPipe hand tracking, a scikit-learn classifier that rejects
@@ -10,10 +10,21 @@ Pygame HUD.
 ```powershell
 python -m venv .venv
 .\.venv\Scripts\python -m pip install -r requirements.txt
-.\.venv\Scripts\python game.py
+.\.venv\Scripts\python main.py
 ```
 
-On the first run, `game.py`:
+`main.py` opens the **Sign Off** main menu:
+
+- **Learn** opens the trainer (`game.py`) with hints. Close it or press ESC to return to the menu.
+- **Play Multiplayer**:
+  - **Host a game** runs the server on your computer. Name the room and pick how many bots fill empty seats.
+  - **Join a game** lists games hosted on your network. Click one to join, or type the host's IP.
+- **Play Solo (with bots)** is an offline battle against 1–9 bots, on Easy, Normal or Hard.
+- **Your name** is saved to `user_settings.json`.
+
+You can still run `game.py` directly for the trainer alone.
+
+On the first run, the game:
 
 1. creates and seeds `asl_game.db` if it is missing (`init_db.py`);
 2. trains a bootstrap model from synthetic hands if `models/asl_classifier.joblib` is missing (~15 s);
@@ -119,6 +130,18 @@ Everything is in `config.py`: thresholds, hold time, buffer length, camera size,
 
 Up to 10 players spell words against each other, Tetris 99 style. Each word you finish attacks another player.
 
+The easiest way to play is through the menu (**Play Multiplayer**, then **Host** or **Join**).
+
+### Finding games on the network
+
+- A hosted game answers UDP broadcasts on port **8766**, and the Join screen asks every network adapter about every 2 s.
+- Players connect over WebSocket on TCP **8765**.
+- The first time you host, Windows asks whether Python may use the network. Allow it for **Private networks**, or friends won't see your game.
+- Guest Wi-Fi and some school or office networks block devices from seeing each other. If no game appears, type the IP address shown on the host's Host screen.
+- A phone hotspot works fine.
+
+You can also run everything from the command line:
+
 ```powershell
 # terminal 1 - the server (0-9 animated bots fill empty seats)
 .\.venv\Scripts\python server.py --bots 5
@@ -186,6 +209,14 @@ Incoming room snapshots also overwrite the previous one, and the network thread 
 
 The server is the authority on letters: it accepts a `letter` only if its `word_index` / `step_index` is the one it expects.
 
+### Sharp rendering on high-DPI screens
+
+On a laptop with 125–200 % Windows scaling, both the menu and Learn mode tell Windows they are DPI-aware and draw at the screen's real resolution. For example, a 1280×720 layout is drawn into 1920×1080 at 150 %.
+
+- Text uses Segoe UI through Pillow instead of OpenCV's built-in stroke font.
+- Layout code keeps using 1280×720 logical coordinates.
+- See `ui_toolkit.enable_hidpi()` and `game.S`.
+
 ### Tests
 
 ```powershell
@@ -199,12 +230,14 @@ The suite needs no camera. It covers:
 - grid maths for 1–9 opponents;
 - match rules: drain, bonuses, attacks, KO ranks, target modes and bots;
 - a real WebSocket match between two clients;
-- the HUD's spelling and targeting logic.
+- the HUD's spelling and targeting logic;
+- the menu screens, LAN discovery, text input and HiDPI scaling.
 
 ## Project layout
 
 ```
-main.py            launcher: --mode solo | battle | classic
+main.py            launcher: Sign Off menu (default) | --mode solo | battle | classic
+menu.py            main menu: Learn, Host/Join (LAN discovery), Solo with bots
 server.py          WebSocket Battle Royale server (rules in the Room class, bots)
 network_client.py  threaded WebSocket client (overwrite buffers, JPEG thumbnails)
 multiplayer_ui.py  Battle HUD, spelling logic, offline LocalClient
@@ -215,7 +248,7 @@ config.py          settings
 init_db.py         create + seed asl_game.db
 train_model.py     train classifier (synthetic + calibration + CSVs)
 calibrate.py       guided recording of all letters (dev tool)
-game.py            the original single-player trainer (Pygame); also main.py --mode classic
+game.py            Learn mode: the single-player trainer (Pygame); also main.py --mode classic
 asl/
   features.py      normalisation, finger-extension helper
   handmodel.py     synthetic hand model + NONE generator

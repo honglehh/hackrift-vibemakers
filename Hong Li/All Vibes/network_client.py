@@ -26,6 +26,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import json
+import socket
 import threading
 import time
 from collections import deque
@@ -152,13 +153,14 @@ class NetworkClient:
             with self._lock:
                 cmds = list(self._commands)
                 self._commands.clear()
-                telemetry = dict(self._telemetry)
-                frame, self._frame = self._frame, None
             for c in cmds:
                 await ws.send(json.dumps(c))
             now = time.perf_counter()
             if now >= next_t:
                 next_t = now + period
+                with self._lock:          # take the newest frame only when actually sending
+                    telemetry = dict(self._telemetry)
+                    frame, self._frame = self._frame, None
                 msg = {"type": "telemetry", **telemetry}
                 if frame is not None:
                     # JPEG encoding happens here, off the render thread.
@@ -200,3 +202,137 @@ class NetworkClient:
         with self._lock:
             self._room = msg
             self._events.extend(new_events)
+
+
+# ----------------------------------------------------------------------------- LAN discovery
+DISCOVERY_PORT = 8766
+DISCOVERY_QUERY = b"SIGNOFF_DISCOVER_V1"
+
+
+def _local_ipv4s() -> list:
+    ips = set()
+    try:
+        for info in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET):
+            ips.add(info[4][0])
+    except OSError:
+        pass
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        s.connect(("10.255.255.255", 1))          # picks the default route; sends nothing
+        ips.add(s.getsockname()[0])
+    except OSError:
+        pass
+    finally:
+        s.close()
+    return sorted(ip for ip in ips if not ip.startswith(("127.", "169.254.")))
+
+
+def discovery_targets() -> list:
+    """Limited broadcast + a /24 directed broadcast per local adapter (Windows only
+    sends 255.255.255.255 out of one adapter) + localhost (a server on this PC)."""
+    targets = ["255.255.255.255", "127.0.0.1"]
+    for ip in _local_ipv4s():
+        targets.append(".".join(ip.split(".")[:3] + ["255"]))
+    return list(dict.fromkeys(targets))
+
+
+def discover_servers(timeout=0.8, port=DISCOVERY_PORT, targets=None) -> list:
+    """Ask the local network for Sign Off servers. Returns a list of dicts:
+    {"name", "host", "port", "url", "state", "humans", "bots", "total", "max", "id"}.
+
+    One UDP socket per local adapter sends the broadcast out of that adapter
+    (Windows otherwise uses only one), whatever the subnet size (e.g. phone
+    hotspots use /28)."""
+    import selectors
+    socks = []
+    sources = ["0.0.0.0"] + ([] if targets else _local_ipv4s())
+    for src in sources:
+        try:
+            sk = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            sk.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+            sk.bind((src, 0))
+            sk.setblocking(False)
+            socks.append(sk)
+        except OSError:
+            pass
+    found: dict = {}
+    own_ips = set(_local_ipv4s())
+    sel = selectors.DefaultSelector()
+    try:
+        for i, sk in enumerate(socks):
+            dests = (targets or discovery_targets()) if i == 0 else ["255.255.255.255"]
+            for t in dests:
+                try:
+                    sk.sendto(DISCOVERY_QUERY, (t, port))
+                except OSError:
+                    pass
+            sel.register(sk, selectors.EVENT_READ)
+        end = time.perf_counter() + timeout
+        while socks:
+            left = end - time.perf_counter()
+            if left <= 0:
+                break
+            for key, _ in sel.select(left):
+                try:
+                    data, (ip, _) = key.fileobj.recvfrom(4096)
+                except OSError:      # e.g. ICMP port unreachable on Windows - keep listening
+                    continue
+                try:
+                    info = json.loads(data)
+                except ValueError:
+                    continue
+                if not isinstance(info, dict) or info.get("game") != "signoff":
+                    continue
+                k = info.get("id") or (ip, info.get("port"))
+                local = ip.startswith("127.") or ip in own_ips      # hosted on this PC
+                if local:
+                    ip = "127.0.0.1"
+                prev = found.get(k)
+                if prev is not None and not (prev["local"] and not local):
+                    continue
+                info.update(host=ip, local=local, url=f"ws://{ip}:{info.get('port', 8765)}")
+                found[k] = info
+    finally:
+        sel.close()
+        for sk in socks:
+            sk.close()
+    return sorted(found.values(), key=lambda s: (s.get("state") != "WAITING", s.get("name", "")))
+
+
+class LanScanner:
+    """Background thread that keeps a fresh list of LAN servers for the menu."""
+
+    def __init__(self, interval=2.0, port=DISCOVERY_PORT, targets=None):
+        self.interval, self.port, self.targets = interval, port, targets
+        self._lock = threading.Lock()
+        self._servers: list = []
+        self._running = False
+        self._thread = None
+        self.scans = 0
+        self._kick = threading.Event()
+
+    def start(self) -> "LanScanner":
+        self._running = True
+        self._thread = threading.Thread(target=self._run, daemon=True, name="lan-scan")
+        self._thread.start()
+        return self
+
+    def refresh(self) -> None:
+        self._kick.set()
+
+    def stop(self) -> None:
+        self._running = False
+        self._kick.set()
+
+    def servers(self) -> list:
+        with self._lock:
+            return list(self._servers)
+
+    def _run(self):
+        while self._running:
+            found = discover_servers(0.8, self.port, self.targets)
+            with self._lock:
+                self._servers = found
+                self.scans += 1
+            self._kick.wait(self.interval)
+            self._kick.clear()

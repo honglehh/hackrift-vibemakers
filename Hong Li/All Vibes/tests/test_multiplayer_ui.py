@@ -110,7 +110,8 @@ class HudOffline(unittest.TestCase):
             done_before = me.letters_done
             for _ in range(60):
                 t += 1 / 30
-                hud.update(snap(t, letter), [], FakeWorker(), t)
+                motion = [DynEvent(letter, 0.9)] if letter in "JZ" else []   # J/Z are drawn
+                hud.update(snap(t, letter), motion, FakeWorker(), t)
                 if me.letters_done > done_before:
                     break
             self.assertEqual(me.letters_done, done_before + 1, f"letter {letter} not accepted")

@@ -62,15 +62,20 @@ class LocalClient:
 
     def send_letter(self, word_index, step_index):
         self.room_obj.submit_letter(self.player_id, word_index, step_index, time.monotonic())
+        self._snapshot = None                  # refresh the view right away
 
     def request_start(self):
         self.room_obj.start(time.monotonic())
+        self._snapshot = None
 
     def set_target(self, mode=None, target_id=None):
         self.room_obj.set_target(self.player_id, mode, target_id, time.monotonic())
+        self._snapshot = None
 
     def room(self):
         now = time.monotonic()
+        if self._snapshot is not None and now - self._last < 1 / 15:
+            return self._snapshot              # same object -> HUD reuses cached layers
         self.room_obj.tick(now, min(now - self._last, 0.25))
         self._last = now
         snap = self.room_obj.snapshot(now, include_thumbs=False)
@@ -171,16 +176,17 @@ def draw_bot_skeleton(canvas, rect, pts, color="#00F5D4"):
         return
     a = np.asarray(pts, dtype=np.float32)
     lo, hi = a.min(0), a.max(0)
-    x, y, w, h = rect
+    S = ui.render_scale()
+    x, y, w, h = (v * S for v in rect)                 # logical -> canvas pixels
     s = 0.8 * min(w / max(hi[0] - lo[0], 1e-3), h / max(hi[1] - lo[1], 1e-3))
     c = (lo + hi) / 2
-    px = ((a - c) * s + (x + w / 2, y + h / 2)).astype(np.int32)
+    pts_px = np.round(((a - c) * s + (x + w / 2, y + h / 2)) * 16).astype(np.int32)  # 4-bit subpixel
     bgr = ui.parse_color(color)
     lw = max(2, int(min(w, h) / 45))
     for i, j in HAND_CONNECTIONS:
-        cv2.line(canvas, tuple(px[i]), tuple(px[j]), bgr, lw, cv2.LINE_AA)
-    for p in px:
-        cv2.circle(canvas, tuple(p), lw + 1, (255, 255, 255), -1, cv2.LINE_AA)
+        cv2.line(canvas, tuple(pts_px[i]), tuple(pts_px[j]), bgr, lw, cv2.LINE_AA, shift=4)
+    for p in pts_px:
+        cv2.circle(canvas, tuple(p), (lw + 1) * 16, (255, 255, 255), -1, cv2.LINE_AA, shift=4)
 
 
 def tile_order(players: list, me_id) -> list:
@@ -210,6 +216,7 @@ class BattleHUD:
         self.room = None
         self.quit = False
         self._bg, self._bg_key = None, None
+        self._opp_layer, self._opp_key = None, None
         self._build_buttons()
         self.ui.on_background_click(self._click_tile)
 
@@ -356,11 +363,11 @@ class BattleHUD:
                 areas[name].draw(img, 0.0)
         lp = areas["local_player_area"]
         fx = ui.Effects.from_dict(lp.effects)
-        if fx.shadow_alpha > 0:
-            ui.apply_shadow(img, lp.x, lp.y, ui.shape_mask(lp.shape, lp.w, lp.h,
-                                                           border_radius=lp.border_radius),
-                            offset=fx.shadow_offset, blur=max(fx.shadow_blur, 1),
-                            alpha=fx.shadow_alpha, color=fx.shadow_color)
+        if fx.shadow_alpha > 0:                 # shadow only (fill=None); camera goes on top
+            ui.draw_shape(img, lp.shape, lp.rect, None, border_radius=lp.border_radius,
+                          effects=ui.Effects(shadow_alpha=fx.shadow_alpha, shadow_blur=fx.shadow_blur,
+                                             shadow_offset=fx.shadow_offset,
+                                             shadow_color=fx.shadow_color))
         for rect in tile_rects:
             ui.draw_shape(img, "rounded_rect", rect,
                           ui.create_linear_gradient(rect[2], rect[3], th.panel_hi, th.panel, "vertical"),
@@ -374,11 +381,21 @@ class BattleHUD:
         H, W = canvas.shape[:2]
         opp = tile_order(self.room["players"], self.client.player_id) if self.room else []
         rects = ui.opponent_tile_rects(self.layout, len(opp))
-        canvas[:] = self._static_layer(H, W, [r for _, r, _ in rects])
+        static = self._static_layer(H, W, [r for _, r, _ in rects])
+        # Opponent tiles only change when a new room snapshot arrives (~12-15 Hz),
+        # so they are rendered into a cached layer; flashes force a redraw.
+        me = self.me()
+        flashing = any(f.alpha(now) > 0 for f in self.tile_flash.values())
+        key = (self._bg_key, id(self.room), me["target_id"] if me else None,
+               now if flashing else None)
+        if key != self._opp_key:
+            self._opp_layer = static.copy()
+            self._draw_opponents(self._opp_layer, now)
+            self._opp_key = key
+        canvas[:] = self._opp_layer
+        self._draw_target_glow(canvas, now)
         self._draw_header(canvas)
         self._draw_local(canvas, snap, worker_error, now)
-        self._draw_opponents(canvas, now)
-        me = self.me()
         mode = me["target_mode"] if me else "random"
         self.ui.get("mode").text = f"Target: {MODE_LABELS.get(mode, mode)}"
         for m in ("random", "lowest", "attackers"):
@@ -393,7 +410,7 @@ class BattleHUD:
 
     def _draw_header(self, canvas):
         th = self.theme
-        ui.draw_text(canvas, "ASL BATTLE ROYALE", (20, 22), scale=0.9, color=th.accent,
+        ui.draw_text(canvas, "SIGN OFF  |  BATTLE ROYALE", (20, 22), scale=0.9, color=th.accent,
                      thickness=2, font=ui.FONT_BOLD)
         r = self.room
         status = getattr(self.client, "status", "")
@@ -403,6 +420,8 @@ class BattleHUD:
             info = f"server: {status}"
         if self.mode == "solo":
             info += "  |  offline"
+        if getattr(self, "host_info", None):
+            info = f"{self.host_info}   |   {info}"
         ui.draw_text(canvas, info, (1260, 30), scale=0.5, color=th.muted, anchor="topright")
 
     def _draw_local(self, canvas, snap, worker_error, now):
@@ -410,7 +429,8 @@ class BattleHUD:
         area = self.layout.get("local_player_area")
         x, y, w, h = area.rect
         if snap is not None:
-            cam = ui.fit_image(cv2.cvtColor(snap["frame"], cv2.COLOR_RGB2BGR), w, h, "cover")
+            cam = ui.fit_image(cv2.cvtColor(snap["frame"], cv2.COLOR_RGB2BGR), ui.px(w), ui.px(h),
+                               "cover")
         else:
             cam = ui.create_linear_gradient(w, h, "#203040", "#101820", "diagonal")
         ui.draw_shape(canvas, area.shape, area.rect, cam, outline=area.outline,   # shadow is cached
@@ -538,6 +558,18 @@ class BattleHUD:
             self._draw_tile(canvas, p, idx, rect, p["player_id"] == my_target,
                             me is not None and p["target_id"] == me["player_id"] and p["alive"], now)
 
+    def _draw_target_glow(self, canvas, now):
+        """Pulsing red neon ring around the tile I'm attacking (drawn every frame)."""
+        me = self.me()
+        if not me or not me["target_id"]:
+            return
+        for p, rect in self.tiles:
+            if p["player_id"] == me["target_id"]:
+                ui.draw_shape(canvas, "rounded_rect", rect, None, outline=self.theme.bad,
+                              outline_width=3, border_radius=12, t=now, glow_on_outline=True,
+                              effects=ui.Effects(glow_color=self.theme.bad, glow_radius=14,
+                                                 glow_intensity=1.2, pulse_speed=2.0))
+
     def _draw_tile(self, canvas, p, idx, rect, targeted, targets_me, now):
         th = self.theme
         x, y, w, h = rect
@@ -546,25 +578,22 @@ class BattleHUD:
         # card background + shadow come from the cached static layer
         img = p.get("thumb_img")
         if img is not None:
-            ui.draw_shape(canvas, "rounded_rect", rect, ui.fit_image(img, w, h, "cover"),
-                          border_radius=12)
+            ui.draw_shape(canvas, "rounded_rect", rect,
+                          ui.fit_image(img, ui.px(w), ui.px(h), "cover"), border_radius=12)
         if targeted or targets_me:
             col = th.bad if targeted else th.warn
-            omask = ui.shape_mask("rounded_rect", w, h, border_radius=12, outline=3)
-            if targeted:          # pulsing neon halo around the border ring
-                pulse = ui.pulse_value(now, 2.0, 0.35, 1.0)
-                ui.apply_glow(canvas, x, y, omask, color=col, radius=14, intensity=1.2 * pulse,
-                              cache_key=("tile_ring", w, h))
-            ui.composite(canvas, x, y, col, omask)
+            ui.draw_shape(canvas, "rounded_rect", rect, None, outline=col, outline_width=3,
+                          border_radius=12)     # targeted: pulsing halo added per frame
         if img is None and p.get("skeleton"):
             draw_bot_skeleton(canvas, (x + 6, y + 24, w - 12, h - 56), p["skeleton"],
                               th.accent2 if p["is_bot"] else th.accent)
         small = h < 110
         # name badge + slot number
         name = f"{idx}  {p['name']}" + (" (bot)" if p["is_bot"] and not small else "")
-        ui.draw_shape(canvas, "pill", (x + 6, y + 6, min(w - 12, 22 + 9 * len(name)), 20),
+        nw = ui.text_size(name, 0.42)[0] + 20
+        ui.draw_shape(canvas, "pill", (x + 6, y + 6, min(w - 40, nw), 20),
                       "#000000", effects=ui.Effects(alpha=0.6))
-        ui.draw_text(canvas, name, (x + 14, y + 16), scale=0.42, anchor="midleft", max_width=w - 24)
+        ui.draw_text(canvas, name, (x + 14, y + 16), scale=0.42, anchor="midleft", max_width=w - 56)
         if p.get("detected_sign"):
             ui.draw_text(canvas, p["detected_sign"], (x + w - 10, y + 16), scale=0.5,
                          anchor="midright", color=th.accent, thickness=2)
@@ -624,7 +653,9 @@ class BattleHUD:
 
 # ----------------------------------------------------------------------------- main loop
 def run(client, *, camera_index=config.CAMERA_INDEX, layout_path="layout_config.json",
-        theme="CYBER_DARK", mode="battle"):
+        theme="CYBER_DARK", mode="battle", window=WINDOW, host_info=None, close_window=True):
+    """Play until ESC. ``window`` may be an existing window (the menu's); ``host_info``
+    is shown in the header when this machine hosts the server."""
     from asl.classifier import SignClassifier
     from game import VisionWorker
 
@@ -636,11 +667,11 @@ def run(client, *, camera_index=config.CAMERA_INDEX, layout_path="layout_config.
     worker.start()
     client.start()
     hud = BattleHUD(client, signs, layout_path=layout_path, theme=theme, mode=mode)
+    hud.host_info = host_info
     W, H = hud.layout.canvas_size
-    cv2.namedWindow(WINDOW, cv2.WINDOW_NORMAL)
-    cv2.resizeWindow(WINDOW, W, H)
-    hud.ui.attach(WINDOW)
-    canvas = np.zeros((H, W, 3), np.uint8)
+    open_window(window, W, H)
+    hud.ui.attach(window)
+    canvas = ui.new_canvas(W, H)
     try:
         while not hud.quit:
             now = time.perf_counter()
@@ -650,12 +681,27 @@ def run(client, *, camera_index=config.CAMERA_INDEX, layout_path="layout_config.
             snap = worker.latest()
             hud.update(snap, events, worker, now)
             hud.draw(canvas, snap, worker.error, now)
-            cv2.imshow(WINDOW, canvas)
+            cv2.imshow(window, canvas)
             hud.handle_key(cv2.waitKeyEx(1))
-            if cv2.getWindowProperty(WINDOW, cv2.WND_PROP_VISIBLE) < 1:
+            if cv2.getWindowProperty(window, cv2.WND_PROP_VISIBLE) < 1:
+                hud.closed = True
                 break
     finally:
         worker.stop()
         client.stop()
         worker.join(timeout=2)
-        cv2.destroyAllWindows()
+        if close_window:
+            cv2.destroyAllWindows()
+    return not getattr(hud, "closed", False)          # False = window was closed
+
+
+def open_window(name, w, h):
+    """Create (or reuse) a crisp HiDPI window sized for the logical canvas w x h."""
+    ui.enable_hidpi((w, h))
+    try:
+        if cv2.getWindowProperty(name, cv2.WND_PROP_VISIBLE) >= 1:
+            return
+    except cv2.error:
+        pass
+    cv2.namedWindow(name, cv2.WINDOW_NORMAL | cv2.WINDOW_KEEPRATIO)
+    cv2.resizeWindow(name, ui.px(w), ui.px(h))

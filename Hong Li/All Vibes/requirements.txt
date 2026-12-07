@@ -8,3 +8,5 @@ joblib>=1.3
 pygame-ce>=2.5
 # multiplayer server + client (asyncio API, websockets >= 13)
 websockets>=13
+# crisp TrueType text in the OpenCV UI (falls back to Hershey fonts without it)
+Pillow>=10

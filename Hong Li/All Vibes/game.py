@@ -42,6 +42,54 @@ W, H = 1280, 720
 CAM_RECT = pygame.Rect(20, 96, 854, 480)
 PANEL_X = 896
 
+# Render scale: all layout below is in logical 1280x720 units; drawing happens on a
+# canvas S times larger so HiDPI screens get sharp text instead of a stretched bitmap.
+S = 1.0
+
+
+def sc(v) -> int:
+    return int(round(v * S))
+
+
+def srect(r) -> pygame.Rect:
+    r = pygame.Rect(r)
+    x0, y0 = sc(r.x), sc(r.y)
+    return pygame.Rect(x0, y0, sc(r.right) - x0, sc(r.bottom) - y0)
+
+
+def spt(p):
+    return (p[0] * S, p[1] * S)
+
+
+class gd:
+    """pygame.draw with logical coordinates (scaled by S)."""
+
+    @staticmethod
+    def rect(surf, color, rect, width=0, border_radius=-1):
+        pygame.draw.rect(surf, color, srect(rect), max(1, sc(width)) if width else 0,
+                         border_radius=sc(border_radius) if border_radius > 0 else -1)
+
+    @staticmethod
+    def circle(surf, color, center, radius, width=0):
+        pygame.draw.circle(surf, color, spt(center), radius * S, max(1, sc(width)) if width else 0)
+
+    @staticmethod
+    def line(surf, color, p, q, width=1):
+        pygame.draw.line(surf, color, spt(p), spt(q), max(1, sc(width)))
+
+
+def init_render_scale() -> float:
+    """Make the process DPI-aware (Windows) and pick the render scale. Call before
+    pygame.init / creating the window."""
+    global S
+    try:
+        import ui_toolkit
+        S = ui_toolkit.enable_hidpi((W, H))
+    except Exception:  # noqa: BLE001 - fall back to 1:1
+        S = 1.0
+    return S
+
+
 BG = (14, 17, 26)
 CARD = (26, 31, 46)
 CARD_HI = (36, 43, 64)
@@ -147,7 +195,7 @@ class VisionWorker(threading.Thread):
             self.classifier.reset()
             self.dynamic.mark_gap(now)       # brief drop-outs don't cancel a stroke
         dyn_state = {k: self.dynamic.state(k) for k in ("J", "Z")}
-        view = cv2.resize(rgb, CAM_RECT.size, interpolation=cv2.INTER_AREA)
+        view = cv2.resize(rgb, srect(CAM_RECT).size, interpolation=cv2.INTER_AREA)
         with self.lock:
             rec = None
             if self._rec_label is not None:
@@ -164,30 +212,46 @@ class VisionWorker(threading.Thread):
 
 
 # --------------------------------------------------------------------------- drawing helpers
+class SFont:
+    """A font rendered at S x its logical size; size() reports logical units."""
+
+    def __init__(self, name, size, bold=False):
+        self.f = pygame.font.SysFont(name, max(1, round(size * S)), bold=bold)
+
+    def render(self, s, aa, color):
+        return self.f.render(s, aa, color)
+
+    def size(self, s):
+        w, h = self.f.size(s)
+        return w / S, h / S
+
+
 class Fonts:
     def __init__(self):
         name = "segoeui,helveticaneue,arial"
-        self.s = pygame.font.SysFont(name, 18)
-        self.m = pygame.font.SysFont(name, 24)
-        self.mb = pygame.font.SysFont(name, 24, bold=True)
-        self.l = pygame.font.SysFont(name, 34, bold=True)
-        self.xl = pygame.font.SysFont(name, 56, bold=True)
-        self.huge = pygame.font.SysFont(name, 110, bold=True)
+        self.s = SFont(name, 18)
+        self.m = SFont(name, 24)
+        self.mb = SFont(name, 24, bold=True)
+        self.l = SFont(name, 34, bold=True)
+        self.xl = SFont(name, 56, bold=True)
+        self.huge = SFont(name, 110, bold=True)
 
 
 def text(surf, font, s, pos, color=TEXT, anchor="topleft"):
+    """Draw text anchored at a logical position; returns its logical rect."""
     img = font.render(str(s), True, color)
-    rect = img.get_rect(**{anchor: pos})
-    surf.blit(img, rect)
-    return rect
+    prect = img.get_rect(**{anchor: (round(pos[0] * S), round(pos[1] * S))})
+    surf.blit(img, prect)
+    return pygame.Rect(round(prect.x / S), round(prect.y / S),
+                       round(prect.w / S), round(prect.h / S))
 
 
 def card(surf, rect, color=CARD, radius=14):
-    pygame.draw.rect(surf, color, rect, border_radius=radius)
+    gd.rect(surf, color, rect, border_radius=radius)
 
 
 def ring(surf, center, radius, frac, color, width=12, bg=(50, 58, 80)):
-    pygame.draw.circle(surf, bg, center, radius, width)
+    gd.circle(surf, bg, center, radius, width)
     if frac <= 0:
         return
     steps = max(2, int(80 * frac))
@@ -196,9 +260,9 @@ def ring(surf, center, radius, frac, color, width=12, bg=(50, 58, 80)):
         a = -math.pi / 2 + 2 * math.pi * frac * i / steps
         pts.append((center[0] + radius * math.cos(a), center[1] + radius * math.sin(a)))
     for p, q in zip(pts, pts[1:]):
-        pygame.draw.line(surf, color, p, q, width)
+        gd.line(surf, color, p, q, width)
     for p in pts:  # round joints so the thick polyline has no gaps
-        pygame.draw.circle(surf, color, (int(p[0]), int(p[1])), width // 2)
+        gd.circle(surf, color, p, width / 2)
 
 
 def wrap_lines(font, s, width):
@@ -221,9 +285,9 @@ def draw_hand_diagram(surf, rect, feats, color, width=3, dot=4):
     s = rect.height * 0.5
     xy = [(cx + x * s, cy + y * s) for x, y in pts]
     for a, b in HAND_CONNECTIONS:
-        pygame.draw.line(surf, color, xy[a], xy[b], width)
+        gd.line(surf, color, xy[a], xy[b], width)
     for p in xy:
-        pygame.draw.circle(surf, color, (int(p[0]), int(p[1])), dot)
+        gd.circle(surf, color, p, dot)
 
 
 # --------------------------------------------------------------------------- game
@@ -447,10 +511,11 @@ class Game:
             self.draw_dev_overlay(surf, fonts, snap)
         if self.flash and now < self.flash[2]:
             msg, color, _ = self.flash
-            img = fonts.l.render(msg, True, color)
-            box = img.get_rect(center=(CAM_RECT.centerx, CAM_RECT.top + 44)).inflate(36, 16)
+            tw, th = fonts.l.size(msg)
+            box = pygame.Rect(0, 0, int(tw) + 36, int(th) + 16)
+            box.center = (CAM_RECT.centerx, CAM_RECT.top + 44)
             card(surf, box, (10, 12, 20), 12)
-            surf.blit(img, img.get_rect(center=box.center))
+            text(surf, fonts.l, msg, box.center, color, "center")
 
     def draw_dev_overlay(self, surf, fonts, snap):
         # Sample coverage strip across the top of the camera view.
@@ -463,24 +528,24 @@ class Game:
             dynamic = L != config.NONE_LABEL and self.signs[L].motion_type == "dynamic"
             color = (45, 50, 66) if dynamic else BAD if c == 0 else WARN if c < need else GOOD
             if L == self.dev_letter:
-                pygame.draw.rect(surf, TEXT, r.inflate(2, 2), 2)
-            pygame.draw.rect(surf, color, r.inflate(-4, -4), border_radius=4)
+                gd.rect(surf, TEXT, r.inflate(2, 2), 2)
+            gd.rect(surf, color, r.inflate(-4, -4), border_radius=4)
             text(surf, fonts.s, "--" if L == config.NONE_LABEL else L, r.center, (10, 12, 20), "center")
         # Recording progress.
         rec = snap.get("rec") if snap else None
         if rec:
             label, got, target = rec
             bar = pygame.Rect(CAM_RECT.x, CAM_RECT.bottom - 34, CAM_RECT.width, 34)
-            pygame.draw.rect(surf, (40, 10, 14), bar)
+            gd.rect(surf, (40, 10, 14), bar)
             fill = bar.copy()
             fill.width = int(bar.width * got / max(target, 1))
-            pygame.draw.rect(surf, BAD, fill)
+            gd.rect(surf, BAD, fill)
             msg = f"REC {label}  {got}/{target}" + ("" if snap["hand"] is not None else "  (no hand - paused)")
             text(surf, fonts.mb, msg, bar.center, TEXT, "center")
 
     def draw_dev_panel(self, surf, fonts, rect, now):
         card(surf, rect, (22, 34, 48))
-        pygame.draw.rect(surf, ACCENT, rect, 2, border_radius=14)
+        gd.rect(surf, ACCENT, rect, 2, border_radius=14)
         L = self.dev_letter
         x, y = rect.x + 14, rect.y + 10
         text(surf, fonts.mb, f"DEV  <  {L}  >", (x, y), ACCENT)
@@ -515,7 +580,7 @@ class Game:
             return
         frame = snap["frame"]
         img = pygame.image.frombuffer(frame.tobytes(), (frame.shape[1], frame.shape[0]), "RGB")
-        surf.blit(img, CAM_RECT.topleft)
+        surf.blit(img, srect(CAM_RECT).topleft)
         text(surf, fonts.s, f"{snap['fps']:.0f} fps", (CAM_RECT.right - 12, CAM_RECT.bottom - 10),
              MUTED, "bottomright")
         hand = snap["hand"]
@@ -553,12 +618,12 @@ class Game:
             guess = f" ({pred.top_label})" if (pred and i == 0) else ""
             text(surf, fonts.s, f"{name}{guess}  {val:.2f}", (bx, y), MUTED)
             bar = pygame.Rect(bx, y + 27, 350, 10)
-            pygame.draw.rect(surf, (50, 58, 80), bar, border_radius=5)
+            gd.rect(surf, (50, 58, 80), bar, border_radius=5)
             fill = bar.copy()
             fill.width = int(bar.width * max(0.0, min(1.0, val)))
-            pygame.draw.rect(surf, GOOD if val >= thr else BAD, fill, border_radius=5)
+            gd.rect(surf, GOOD if val >= thr else BAD, fill, border_radius=5)
             tx = bar.x + int(bar.width * thr)
-            pygame.draw.line(surf, TEXT, (tx, bar.y - 3), (tx, bar.bottom + 3), 2)
+            gd.line(surf, TEXT, (tx, bar.y - 3), (tx, bar.bottom + 3), 2)
         if (self.debug or self.dev) and pred:
             dbg = "  ".join(f"{k}:{v:.2f}" for k, v in pred.top3)
             dyn = "  ".join(f"{k}~{v:.2f}" for k, v in (snap.get("dyn") or {}).items())
@@ -585,7 +650,7 @@ class Game:
                 color = ACCENT
                 hi = pygame.Rect(x - 2, top.y + 40, w_ - 6, 70)
                 card(surf, hi, CARD_HI, 10)
-                pygame.draw.line(surf, ACCENT, (hi.x + 6, hi.bottom - 6), (hi.right - 6, hi.bottom - 6), 3)
+                gd.line(surf, ACCENT, (hi.x + 6, hi.bottom - 6), (hi.right - 6, hi.bottom - 6), 3)
             else:
                 color = MUTED
             text(surf, size, c, (x + w_ // 2 - 5, top.y + 75), color, "center")
@@ -622,7 +687,7 @@ class Game:
             text(surf, fonts.huge, target, (cx, cy + 4), TEXT, "center")
             # Reference hand from DB canonical landmarks + live hand overlay
             ref = pygame.Rect(mid.x + 220, mid.y + 12, mid.width - 232, mid.height - 24)
-            pygame.draw.rect(surf, (20, 24, 36), ref, border_radius=10)
+            gd.rect(surf, (20, 24, 36), ref, border_radius=10)
             text(surf, fonts.s, "reference", (ref.x + 8, ref.y + 4), MUTED)
             text(surf, fonts.s, "you", (ref.right - 8, ref.y + 4), ACCENT, "topright")
             draw_hand_diagram(surf, ref, sign.canonical_landmarks, (110, 120, 145), 4, 5)
@@ -715,15 +780,30 @@ def main():
     classifier = SignClassifier()
     min_conf = {k: s.min_confidence for k, s in game.signs.items()}
 
+    init_render_scale()                      # before pygame.init: DPI awareness
     pygame.init()
-    pygame.display.set_caption("ASL Fingerspelling Trainer")
-    screen = pygame.display.set_mode((W, H), pygame.SCALED | pygame.RESIZABLE)
+    pygame.display.set_caption("Sign Off - Learn")
+    display = pygame.display.set_mode((sc(W), sc(H)), pygame.RESIZABLE)
+    screen = pygame.Surface((sc(W), sc(H)))  # the canvas; present() fits it to the window
     fonts = Fonts()
+    fullscreen = False
+
+    def present():
+        dw, dh = display.get_size()
+        if (dw, dh) == screen.get_size():
+            display.blit(screen, (0, 0))
+        else:                                # resized / fullscreen: letterbox-fit
+            k = min(dw / screen.get_width(), dh / screen.get_height())
+            size = (max(1, int(screen.get_width() * k)), max(1, int(screen.get_height() * k)))
+            display.fill(BG)
+            display.blit(pygame.transform.smoothscale(screen, size),
+                         ((dw - size[0]) // 2, (dh - size[1]) // 2))
+        pygame.display.flip()
     clock = pygame.time.Clock()
 
     screen.fill(BG)
     text(screen, fonts.l, "Loading hand tracker and camera...", (W // 2, H // 2), TEXT, "center")
-    pygame.display.flip()
+    present()
 
     worker = VisionWorker(args.camera, classifier, min_conf)
     worker.start()
@@ -738,6 +818,8 @@ def main():
         for event in pygame.event.get():
             if event.type == pygame.QUIT:
                 running = False
+            elif event.type == pygame.VIDEORESIZE and not fullscreen:
+                display = pygame.display.set_mode(event.size, pygame.RESIZABLE)
             elif event.type == pygame.KEYDOWN:
                 k = event.key
                 if k == pygame.K_F12 and config.DEV_TOOLS_AVAILABLE:
@@ -771,7 +853,9 @@ def main():
                     worker.dynamic.reset()
                     game.flash = ("J/Z drawing direction flipped (saved)", WARN, now + 1.2)
                 elif k == pygame.K_F11:
-                    pygame.display.toggle_fullscreen()
+                    fullscreen = not fullscreen
+                    display = (pygame.display.set_mode((0, 0), pygame.FULLSCREEN) if fullscreen
+                               else pygame.display.set_mode((sc(W), sc(H)), pygame.RESIZABLE))
 
         if worker.error:
             screen.fill(BG)
@@ -779,7 +863,7 @@ def main():
             text(screen, fonts.m, worker.error, (W // 2, H // 2 + 10), TEXT, "center")
             text(screen, fonts.s, "Press ESC to quit. Try --camera 1 if you have several cameras.",
                  (W // 2, H // 2 + 50), MUTED, "center")
-            pygame.display.flip()
+            present()
             clock.tick(20)
             continue
 
@@ -792,7 +876,7 @@ def main():
         tgt = game.target
         worker.trail_letter = tgt if tgt in ("J", "Z") else None
         game.draw(screen, fonts, snap, now)
-        pygame.display.flip()
+        present()
         clock.tick(60)
 
     worker.stop()

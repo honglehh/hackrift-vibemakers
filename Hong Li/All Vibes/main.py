@@ -1,5 +1,6 @@
-"""ASL Battle Royale launcher.
+"""Sign Off launcher.
 
+    python main.py                                        the main menu (Learn / Multiplayer / Solo)
     python main.py --mode solo [--bots 3]                 offline: local room, optional bots
     python main.py --mode battle --name Ana [--server ws://localhost:8765]
     python main.py --mode classic                         the original pygame trainer (game.py)
@@ -18,8 +19,8 @@ import ui_toolkit as ui
 
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--mode", choices=["solo", "battle", "classic"], default="solo")
-    ap.add_argument("--name", default="Player")
+    ap.add_argument("--mode", choices=["menu", "solo", "battle", "classic"], default="menu")
+    ap.add_argument("--name", default=None, help="defaults to the name saved in the menu")
     ap.add_argument("--server", default="ws://localhost:8765")
     ap.add_argument("--bots", type=int, default=3, choices=range(0, 10), metavar="0-9",
                     help="solo mode only: offline bot opponents")
@@ -32,6 +33,12 @@ def main(argv=None):
     from game import ensure_assets
     ensure_assets()
 
+    if args.mode == "menu":
+        import menu
+        menu.Menu(camera_index=args.camera, layout_path=args.layout, theme=args.theme).run()
+        return
+
+    name = args.name or config.PLAYER_NAME
     if args.mode == "classic":
         import game
         sys.argv = [sys.argv[0], "--camera", str(args.camera)]
@@ -40,10 +47,10 @@ def main(argv=None):
 
     import multiplayer_ui
     if args.mode == "solo":
-        client = multiplayer_ui.LocalClient(args.name, bots=args.bots, bot_speed=args.bot_speed)
+        client = multiplayer_ui.LocalClient(name, bots=args.bots, bot_speed=args.bot_speed)
     else:
         from network_client import NetworkClient
-        client = NetworkClient(args.server, name=args.name)
+        client = NetworkClient(args.server, name=name)
     multiplayer_ui.run(client, camera_index=args.camera, layout_path=args.layout,
                        theme=args.theme, mode=args.mode)
 

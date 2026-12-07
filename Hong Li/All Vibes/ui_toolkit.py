@@ -16,8 +16,17 @@ Sections (search for the headers):
     SECTION 5: MOVABLE & RESIZABLE PLAYER AREAS  UIArea, Layout, LayoutEditor, grids
     SECTION 6: DEVELOPER COOKBOOK & EXAMPLES     recipes + the __main__ sandbox
 
-Coordinates are always pixels with (0, 0) at the top-left. A "rect" is the
-tuple ``(x, y, w, h)``.
+Coordinates are LOGICAL pixels with (0, 0) at the top-left (the default design
+canvas is 1280 x 720). A "rect" is the tuple ``(x, y, w, h)``.
+
+HiDPI / crisp rendering: call ``enable_hidpi()`` once at start-up. On a 150 %
+Windows display it sets the render scale to 1.5, so every draw_* function and
+widget renders at the screen's real pixel density (no blurry OS stretching),
+while your code keeps using the same logical coordinates. Allocate the canvas
+with ``new_canvas(1280, 720)``. Text uses TrueType fonts (Segoe UI / Arial /
+DejaVu via Pillow) when available, falling back to OpenCV's Hershey fonts.
+The low-level helpers ``shape_mask``, ``composite``, ``apply_*`` and
+``paint_mask`` work in raw canvas pixels.
 """
 from __future__ import annotations
 
@@ -34,6 +43,60 @@ import cv2
 import numpy as np
 
 Rect = tuple  # (x, y, w, h)
+
+# ---- render scale (HiDPI) ------------------------------------------------------
+_SCALE = 1.0
+
+
+def set_render_scale(scale: float) -> None:
+    """Logical -> canvas pixel factor used by every draw_* function and widget."""
+    global _SCALE
+    _SCALE = max(0.25, float(scale))
+    _TEXT_CACHE.clear()
+
+
+def render_scale() -> float:
+    return _SCALE
+
+
+def px(v: float) -> int:
+    """Logical length -> canvas pixels."""
+    return int(round(v * _SCALE))
+
+
+def new_canvas(w: int, h: int) -> np.ndarray:
+    """Blank BGR canvas for a logical size (pixel size = logical x render scale)."""
+    return np.zeros((px(h), px(w), 3), np.uint8)
+
+
+def logical_size(canvas: np.ndarray) -> tuple:
+    h, w = canvas.shape[:2]
+    return int(round(w / _SCALE)), int(round(h / _SCALE))
+
+
+def enable_hidpi(logical=(1280, 720), fit=0.92) -> float:
+    """Opt out of OS bitmap stretching and render at the display's real density.
+
+    Windows: marks the process DPI-aware and uses (system DPI / 96) as the render
+    scale, capped so the logical canvas still fits on the screen. Other OSes keep
+    1.0. Call before creating any window. Returns the scale in use."""
+    scale = 1.0
+    try:
+        import ctypes
+        try:
+            ctypes.windll.shcore.SetProcessDpiAwareness(2)        # per-monitor aware
+        except (AttributeError, OSError):
+            ctypes.windll.user32.SetProcessDPIAware()
+        user32 = ctypes.windll.user32
+        dpi = user32.GetDpiForSystem() if hasattr(user32, "GetDpiForSystem") else 96
+        sw, sh = user32.GetSystemMetrics(0), user32.GetSystemMetrics(1)
+        scale = dpi / 96.0
+        scale = min(scale, fit * sw / logical[0], fit * sh / logical[1])
+        scale = max(1.0, round(scale * 4) / 4)                    # 1.0, 1.25, 1.5, ...
+    except (AttributeError, OSError, ImportError):
+        scale = 1.0
+    set_render_scale(scale)
+    return scale
 
 
 # =============================================================================
@@ -103,7 +166,7 @@ def parse_color(color) -> tuple | None:
 def mix(c1, c2, t: float) -> tuple:
     """Blend two colours (any format) -> BGR. t=0 gives c1, t=1 gives c2."""
     a, b = np.array(parse_color(c1), float), np.array(parse_color(c2), float)
-    return tuple(int(v) for v in (a + (b - a) * float(np.clip(t, 0, 1))))
+    return BGR(*(int(v) for v in (a + (b - a) * float(np.clip(t, 0, 1)))))   # tagged BGR
 
 
 @dataclass(frozen=True)
@@ -159,6 +222,14 @@ def create_linear_gradient(w: int, h: int, color_start, color_end,
     c0 = np.array(parse_color(color_start), np.float32)
     c1 = np.array(parse_color(color_end), np.float32)
     return (c0 + (c1 - c0) * t[..., None]).astype(np.uint8)
+
+
+@lru_cache(maxsize=128)
+def _gradient_cached(w, h, color_start, color_end, direction="horizontal") -> np.ndarray:
+    """Read-only cached create_linear_gradient (colours must be hashable)."""
+    g = create_linear_gradient(w, h, color_start, color_end, direction)
+    g.setflags(write=False)
+    return g
 
 
 def create_radial_gradient(w: int, h: int, inner_color, outer_color,
@@ -264,9 +335,111 @@ def shape_mask(shape: str, w: int, h: int, *, border_radius=12, sides=6, rotatio
                         float(rotation), pts, int(outline))
 
 
-def composite(canvas: np.ndarray, x: int, y: int, layer, alpha: np.ndarray) -> None:
+_CORE_CACHE: dict = {}
+
+
+def _find_core(m: np.ndarray):
+    """For a (cached) mask, the largest centred rectangle that is entirely opaque
+    ("full") or entirely transparent ("empty"): (kind, r0, r1, c0, c1) inclusive."""
+    h, w = m.shape
+    if h < 24 or w < 24:
+        return None
+    rc = h // 2
+    for kind, test in (("full", m[rc] >= 0.999), ("empty", m[rc] <= 0.001)):
+        if not test[w // 2]:
+            continue
+        c0 = w // 2 - int(np.argmin(test[w // 2::-1])) + 1 if not test[0] else 0
+        c1 = w // 2 + int(np.argmin(test[w // 2:])) - 1 if not test[-1] else w - 1
+        if c1 - c0 + 1 < w // 2:
+            continue
+        band = m[:, c0:c1 + 1]
+        rows = (band >= 0.999).all(1) if kind == "full" else (band <= 0.001).all(1)
+        if not rows[rc]:
+            continue
+        r0 = rc - int(np.argmin(rows[rc::-1])) + 1 if not rows[0] else 0
+        r1 = rc + int(np.argmin(rows[rc:])) - 1 if not rows[-1] else h - 1
+        if (r1 - r0 + 1) * (c1 - c0 + 1) >= 0.35 * h * w:
+            return (kind, r0, r1, c0, c1)
+    return None
+
+
+def _prep_mask(alpha):
+    """Per cached (read-only) mask: its core + pre-split blend bands, each with a
+    contiguous alpha and its complement, so per-frame blending allocates nothing."""
+    hit = _CORE_CACHE.get(id(alpha))
+    if hit is not None and hit[0] is alpha:
+        return hit[1]
+    if len(_CORE_CACHE) > 4096:
+        _CORE_CACHE.clear()
+    h, w = alpha.shape
+    core = _find_core(alpha)
+    rects = [(0, h, 0, w)] if core is None else [
+        (0, core[1], 0, w), (core[2] + 1, h, 0, w),
+        (core[1], core[2] + 1, 0, core[3]), (core[1], core[2] + 1, core[4] + 1, w)]
+    bands = []
+    for ra, rb, ca, cb in rects:
+        if rb > ra and cb > ca:
+            a = np.ascontiguousarray(alpha[ra:rb, ca:cb], dtype=np.float32)
+            if a.any():
+                bands.append((ra, ca, a, 1.0 - a))
+    info = (core, bands)
+    _CORE_CACHE[id(alpha)] = (alpha, info)
+    return info
+
+
+def composite(canvas: np.ndarray, x: int, y: int, layer, alpha: np.ndarray,
+              opacity: float = 1.0) -> None:
     """Alpha-blend ``layer`` (BGR image or colour) onto canvas at (x, y) using a
-    0..1 mask. Clips to the canvas; works only on the touched ROI."""
+    0..1 mask. Clips to the canvas; works only on the touched ROI.
+
+    Speed-up for cached (read-only) masks such as shape_mask(): the solid core of
+    a shape is copied instead of blended, the empty core of a ring is skipped, and
+    the edge bands are blended with pre-computed weights. ``opacity`` scales the
+    whole mask (use it instead of ``mask * k`` to keep that fast path)."""
+    if opacity <= 0:
+        return
+    x, y = int(x), int(y)
+    if alpha.flags.writeable or alpha.ndim != 2:
+        _blend(canvas, x, y, layer, alpha if opacity >= 1 else alpha * opacity)
+        return
+    core, bands = _prep_mask(alpha)
+    img = isinstance(layer, np.ndarray)
+    H, W = canvas.shape[:2]
+    color = None if img else parse_color(layer)
+    for ra, ca, a, inv in bands:
+        bh, bw = a.shape
+        X, Y = x + ca, y + ra
+        sub = layer[ra:ra + bh, ca:ca + bw] if img else layer
+        if opacity >= 1 and X >= 0 and Y >= 0 and X + bw <= W and Y + bh <= H:
+            roi = canvas[Y:Y + bh, X:X + bw]               # fully inside: no copies
+            if img:
+                src = sub if sub.flags.c_contiguous else np.ascontiguousarray(sub)
+            else:
+                src = np.empty((bh, bw, 3), np.uint8)
+                src[:] = color
+            cv2.blendLinear(src, roi, a, inv, dst=roi)
+        else:
+            _blend(canvas, X, Y, sub, a if opacity >= 1 else a * opacity)
+    if core is not None and core[0] == "full":
+        _, r0, r1, c0, c1 = core
+        X0, Y0 = max(x + c0, 0), max(y + r0, 0)
+        X1, Y1 = min(x + c1 + 1, W), min(y + r1 + 1, H)
+        if X0 < X1 and Y0 < Y1:
+            roi = canvas[Y0:Y1, X0:X1]
+            if img:
+                src = layer[Y0 - y:Y1 - y, X0 - x:X1 - x]
+            else:
+                src = np.empty_like(roi)
+                src[:] = color
+            if opacity >= 1:
+                roi[:] = src
+            else:
+                cv2.addWeighted(np.ascontiguousarray(src), float(opacity),
+                                np.ascontiguousarray(roi), 1.0 - float(opacity), 0.0, dst=roi)
+
+
+def _blend(canvas: np.ndarray, x: int, y: int, layer, alpha: np.ndarray) -> None:
+    """Generic clipped alpha blend (any mask)."""
     h, w = alpha.shape[:2]
     H, W = canvas.shape[:2]
     x, y = int(x), int(y)
@@ -296,27 +469,33 @@ def _fit_fill(fill, w, h):
 
 def draw_shape(canvas, shape, rect, fill=None, outline=None, outline_width=2, *,
                border_radius=12, sides=6, rotation=0.0, points=None, effects=None,
-               t=None) -> Rect:
+               t=None, glow_on_outline=False) -> Rect:
     """Draw a filled and/or outlined shape with optional effects.
 
-    fill     colour (any parse_color format) or a BGR image (e.g. a gradient)
+    fill     colour (any parse_color format) or a BGR image (e.g. a gradient,
+             a camera frame - resized to fit; pass one already at ``px`` size
+             for full sharpness)
     outline  colour of the border, or None
     effects  an ``Effects`` (SECTION 3) - shadow, glow, translucency, pulse, flash
     t        time in seconds (for pulsing); defaults to time.perf_counter()
+    glow_on_outline  halo around the border ring only (fill=None "selection" frames)
 
         draw_shape(frame, "pill", (40, 40, 200, 48), fill="#00F5D4",
                    effects=Effects(glow_color="#00F5D4", shadow_alpha=.5, shadow_blur=8))
     """
-    x, y, w, h = (int(v) for v in rect)
+    x0, y0 = px(rect[0]), px(rect[1])
+    w, h = px(rect[0] + rect[2]) - x0, px(rect[1] + rect[3]) - y0
     if w <= 0 or h <= 0:
-        return (x, y, w, h)
-    kw = dict(border_radius=border_radius, sides=sides, rotation=rotation, points=points)
+        return tuple(rect)
+    br = px(border_radius)
+    kw = dict(border_radius=br, sides=sides, rotation=rotation, points=points)
     mask = shape_mask(shape, w, h, **kw)
-    omask = shape_mask(shape, w, h, outline=outline_width, **kw) if outline else None
-    key = (shape, w, h, border_radius, sides, rotation, str(points))
-    paint_mask(canvas, x, y, mask, _fit_fill(fill, w, h), effects=effects, t=t,
-               outline_mask=omask, outline_color=outline, cache_key=key)
-    return (x, y, w, h)
+    omask = shape_mask(shape, w, h, outline=max(1, px(outline_width)), **kw) if outline else None
+    key = (shape, w, h, br, sides, rotation, str(points), "o" if glow_on_outline else "")
+    paint_mask(canvas, x0, y0, mask, _fit_fill(fill, w, h), effects=_scale_fx(effects), t=t,
+               outline_mask=omask, outline_color=outline, cache_key=key,
+               glow_mask=omask if glow_on_outline and omask is not None else None)
+    return tuple(rect)
 
 
 def draw_radial_ring(canvas, center, radius, thickness, progress, color, track_color=None, *,
@@ -326,8 +505,9 @@ def draw_radial_ring(canvas, center, radius, thickness, progress, color, track_c
     Used for the 0.7 s sign-hold timer:
         draw_radial_ring(frame, (100, 100), 60, 10, hold / 0.7, "#3DDC84", "#25304A")
     """
-    cx, cy = (int(v) for v in center)
-    r, th = int(radius), int(thickness)
+    cx, cy = (px(v) for v in center)
+    r, th = px(radius), max(1, px(thickness))
+    effects = _scale_fx(effects)
     size = 2 * (r + th) + 4
     ox, oy = cx - size // 2, cy - size // 2
     c = (size // 2, size // 2)
@@ -342,9 +522,9 @@ def draw_radial_ring(canvas, center, radius, thickness, progress, color, track_c
     am = np.zeros((size, size), np.uint8)
     cv2.ellipse(am, c, (r, r), 0, start_angle, start_angle + 360.0 * p, 255, th, cv2.LINE_AA)
     for ang in (start_angle, start_angle + 360.0 * p):          # round caps
-        px = int(c[0] + r * math.cos(math.radians(ang)))
+        cap_x = int(c[0] + r * math.cos(math.radians(ang)))
         py = int(c[1] + r * math.sin(math.radians(ang)))
-        cv2.circle(am, (px, py), th // 2, 255, -1, cv2.LINE_AA)
+        cv2.circle(am, (cap_x, py), th // 2, 255, -1, cv2.LINE_AA)
     paint_mask(canvas, ox, oy, am.astype(np.float32) / 255.0, color, effects=effects, t=t)
 
 
@@ -372,7 +552,7 @@ def draw_progress_bar(canvas, rect, value, color, track_color="#25304A", *,
         fx, fy = (x, y) if horiz else (x, y + h - fh)
         fill = color
         if color_end is not None:
-            full = create_linear_gradient(w, h, color, color_end,
+            full = _gradient_cached(w, h, color, color_end,
                                           "horizontal" if horiz else 270)
             fill = full[:fh, :fw] if horiz else full[h - fh:, :fw]
         draw_shape(canvas, "rounded_rect", (fx, fy, fw, fh), fill, border_radius=br,
@@ -396,47 +576,138 @@ def draw_progress_bar(canvas, rect, value, color, track_color="#25304A", *,
 
 
 # ---- text ---------------------------------------------------------------------
+# Text is drawn with TrueType fonts through Pillow (crisp, proportional, kerned)
+# and cached as alpha masks, so a label that doesn't change costs one blend per
+# frame. Pass font=FONT (regular) or FONT_BOLD; thickness 2 = semibold,
+# thickness 3+ = bold. Without Pillow / a system font it falls back to Hershey.
 FONT = cv2.FONT_HERSHEY_DUPLEX
 FONT_BOLD = cv2.FONT_HERSHEY_TRIPLEX
 _ANCHORS = {"topleft": (0, 0), "midtop": (.5, 0), "topright": (1, 0), "midleft": (0, .5),
             "center": (.5, .5), "midright": (1, .5), "bottomleft": (0, 1),
             "midbottom": (.5, 1), "bottomright": (1, 1)}
+TTF_PX_PER_SCALE = 30           # font size in logical px for scale=1.0
+_FONT_FILES = {
+    "regular": ("segoeui.ttf", "SegoeUI.ttf", "arial.ttf", "Arial.ttf", "Helvetica.ttc",
+                "DejaVuSans.ttf", "LiberationSans-Regular.ttf"),
+    "semibold": ("seguisb.ttf", "segoeuib.ttf", "arialbd.ttf", "Arial Bold.ttf",
+                 "DejaVuSans-Bold.ttf", "LiberationSans-Bold.ttf"),
+    "bold": ("segoeuib.ttf", "arialbd.ttf", "Arial Bold.ttf", "DejaVuSans-Bold.ttf",
+             "LiberationSans-Bold.ttf"),
+}
+_FONT_DIRS = (Path("C:/Windows/Fonts"), Path.home() / "AppData/Local/Microsoft/Windows/Fonts",
+              Path("/System/Library/Fonts"), Path("/System/Library/Fonts/Supplemental"),
+              Path("/Library/Fonts"), Path("/usr/share/fonts/truetype/dejavu"),
+              Path("/usr/share/fonts/TTF"), Path("/usr/share/fonts/truetype/liberation"))
+_TEXT_CACHE: dict = {}
+
+try:
+    from PIL import Image, ImageDraw, ImageFont
+except ImportError:              # pragma: no cover - Pillow missing -> Hershey fallback
+    ImageFont = None
+
+
+@lru_cache(maxsize=None)
+def _font_path(weight: str):
+    if ImageFont is None:
+        return None
+    for name in _FONT_FILES[weight]:
+        for d in _FONT_DIRS:
+            if (d / name).exists():
+                return str(d / name)
+    return None
+
+
+@lru_cache(maxsize=256)
+def _ttf(weight: str, size: int):
+    path = _font_path(weight)
+    return ImageFont.truetype(path, size) if path else None
+
+
+def _weight(font, thickness) -> str:
+    if font == FONT_BOLD or thickness >= 3:
+        return "bold"
+    return "semibold" if thickness == 2 else "regular"
+
+
+def _text_mask(text: str, weight: str, size: int):
+    """(float mask, width px, height px) for one line, cached."""
+    key = (text, weight, size)
+    hit = _TEXT_CACHE.get(key)
+    if hit is not None:
+        return hit
+    f = _ttf(weight, size)
+    asc, desc = f.getmetrics()
+    w = int(math.ceil(f.getlength(text))) + 2
+    h = asc + desc
+    # Fonts reserve room above capitals for accents, so capitals sit low in the
+    # ascent+descent box. Shift so the cap height is centred: "center" anchors
+    # then look centred for letters, numbers and labels.
+    _, cap_top, _, cap_bot = f.getbbox("H")
+    shift = int(round(h / 2 - (cap_top + cap_bot) / 2))
+    img = Image.new("L", (max(w, 1), max(h, 1)), 0)
+    ImageDraw.Draw(img).text((1, shift), text, font=f, fill=255)
+    m = np.asarray(img, dtype=np.float32) / 255.0
+    m.setflags(write=False)
+    if len(_TEXT_CACHE) > 4000:
+        _TEXT_CACHE.clear()
+    _TEXT_CACHE[key] = (m, w, h)
+    return _TEXT_CACHE[key]
+
+
+def _ttf_ok(font, thickness) -> bool:
+    return ImageFont is not None and _font_path(_weight(font, thickness)) is not None
 
 
 def text_size(text: str, scale=0.6, thickness=1, font=FONT) -> tuple:
-    """(width, height) in pixels of a single line of text."""
-    (tw, th), base = cv2.getTextSize(str(text), font, scale, thickness)
+    """(width, height) in logical pixels of a single line of text."""
+    text = str(text)
+    if _ttf_ok(font, thickness):
+        size = max(6, int(round(scale * TTF_PX_PER_SCALE * _SCALE)))
+        _, w, h = _text_mask(text, _weight(font, thickness), size)
+        return w / _SCALE, h / _SCALE
+    (tw, th), base = cv2.getTextSize(text, font, scale, thickness)
     return tw, th + base
 
 
 def draw_text(canvas, text, pos, *, scale=0.6, color="#FFFFFF", thickness=1,
               anchor="topleft", shadow=True, font=FONT, max_width=None) -> Rect:
-    """Draw one line of ASCII text. ``anchor`` picks which point of the text box sits
-    at ``pos`` (e.g. "center"). ``max_width`` shrinks the text to fit. Returns its rect."""
+    """Draw one line of text. ``anchor`` picks which point of the text box sits
+    at ``pos`` (e.g. "center"). ``max_width`` shrinks the text to fit. Returns its
+    logical rect."""
     text = str(text)
     tw, th = text_size(text, scale, thickness, font)
     if max_width and tw > max_width:
         scale *= max_width / tw
         tw, th = text_size(text, scale, thickness, font)
     ax, ay = _ANCHORS[anchor]
-    x, y = int(pos[0] - ax * tw), int(pos[1] - ay * th)
-    base = y + th - int(th * 0.22)
+    x, y = pos[0] - ax * tw, pos[1] - ay * th
+    if _ttf_ok(font, thickness):
+        size = max(6, int(round(scale * TTF_PX_PER_SCALE * _SCALE)))
+        m, _, _ = _text_mask(text, _weight(font, thickness), size)
+        X, Y = int(round(x * _SCALE)), int(round(y * _SCALE))
+        if shadow:
+            o = max(1, int(round(_SCALE * (1 + scale))))
+            composite(canvas, X + o, Y + o, "#000000", m, opacity=0.75)
+        composite(canvas, X, Y, color, m)
+        return (x, y, tw, th)
+    # Hershey fallback (draws in canvas pixels)
+    sc = scale * _SCALE
+    th_ = max(1, int(round(thickness * _SCALE)))
+    X, base = int(x * _SCALE), int((y + th - th * 0.22) * _SCALE)
     if shadow:
-        # same thickness as the text: OpenCV widens glyph advances with thickness,
-        # so a thicker shadow would drift sideways along long strings.
-        cv2.putText(canvas, text, (x + 1, base + 1), font, scale, (0, 0, 0), thickness, cv2.LINE_AA)
-        cv2.putText(canvas, text, (x + 2, base + 2), font, scale, (0, 0, 0), thickness, cv2.LINE_AA)
-    cv2.putText(canvas, text, (x, base), font, scale, parse_color(color), thickness, cv2.LINE_AA)
+        cv2.putText(canvas, text, (X + 1, base + 1), font, sc, (0, 0, 0), th_, cv2.LINE_AA)
+    cv2.putText(canvas, text, (X, base), font, sc, parse_color(color), th_, cv2.LINE_AA)
     return (x, y, tw, th)
 
 
 def draw_dashed_rect(canvas, rect, color, dash=8, gap=6, thickness=1) -> None:
     """Dashed outline - used for layout-editor guides."""
-    x, y, w, h = (int(v) for v in rect)
+    x, y, w, h = (px(v) for v in rect)
+    dash, gap, thickness = px(dash), px(gap), max(1, px(thickness))
     col = parse_color(color)
     for (ax, ay), (bx, by) in (((x, y), (x + w, y)), ((x + w, y), (x + w, y + h)),
                                ((x + w, y + h), (x, y + h)), ((x, y + h), (x, y))):
-        length = math.hypot(bx - ax, by - ay)
+        length = max(math.hypot(bx - ax, by - ay), 1)
         n = int(length // (dash + gap)) + 1
         for i in range(n):
             s, e = i * (dash + gap) / length, min((i * (dash + gap) + dash) / length, 1.0)
@@ -550,11 +821,30 @@ def _blur_padded(mask: np.ndarray, radius: float, cache_key=None):
     return pad, b
 
 
+_FX_CACHE: dict = {}
+
+
+def _fx_alpha(key, build):
+    """Cache a finished (read-only) shadow/glow alpha so composite() can skip work."""
+    if key is None:
+        return build()
+    a = _FX_CACHE.get(key)
+    if a is None:
+        if len(_FX_CACHE) > 1024:
+            _FX_CACHE.clear()
+        a = build()
+        a.setflags(write=False)
+        _FX_CACHE[key] = a
+    return a
+
+
 def apply_shadow(canvas, x, y, mask, *, offset=(0, 6), blur=10, alpha=0.5,
                  color="#000000", cache_key=None) -> None:
     """Soft drop shadow of ``mask`` placed at (x, y) + offset."""
     pad, b = _blur_padded(mask, blur, cache_key)
-    composite(canvas, x + offset[0] - pad, y + offset[1] - pad, color, np.clip(b * alpha, 0, 1))
+    key = None if cache_key is None else ("shadow", cache_key, round(float(blur), 1), round(alpha, 2))
+    a = _fx_alpha(key, lambda: np.clip(b * alpha, 0, 1))
+    composite(canvas, x + offset[0] - pad, y + offset[1] - pad, color, a)
 
 
 def apply_glow(canvas, x, y, mask, *, color="#00F5D4", radius=14, intensity=1.0,
@@ -562,10 +852,16 @@ def apply_glow(canvas, x, y, mask, *, color="#00F5D4", radius=14, intensity=1.0,
     """Neon halo: two blur passes (tight + wide) added together around ``mask``."""
     p1, b1 = _blur_padded(mask, radius * 0.45, cache_key)
     p2, b2 = _blur_padded(mask, radius, cache_key)
-    glow = b2 * 0.9
-    off = p2 - p1
-    glow[off:off + b1.shape[0], off:off + b1.shape[1]] += b1 * 0.8
-    composite(canvas, x - p2, y - p2, color, np.clip(glow * intensity, 0, 1))
+
+    def build():
+        glow = b2 * 0.9
+        off = p2 - p1
+        glow[off:off + b1.shape[0], off:off + b1.shape[1]] += b1 * 0.8
+        return np.clip(glow * intensity, 0, 1)
+    # intensity is quantised so pulsing glows reuse ~20 cached alphas
+    q = round(intensity * 20) / 20
+    key = None if cache_key is None else ("glow", cache_key, round(float(radius), 1), q)
+    composite(canvas, x - p2, y - p2, color, _fx_alpha(key, build))
 
 
 def apply_frost(canvas, x, y, mask, radius=6) -> None:
@@ -580,28 +876,41 @@ def apply_frost(canvas, x, y, mask, radius=6) -> None:
     composite(canvas, x0, y0, blurred, mask[y0 - y:y1 - y, x0 - x:x1 - x])
 
 
+def _scale_fx(fx):
+    """Effects in logical units -> canvas pixels (blur radii, offsets)."""
+    if fx is None or _SCALE == 1.0:
+        return fx
+    return replace(fx, shadow_offset=(fx.shadow_offset[0] * _SCALE, fx.shadow_offset[1] * _SCALE),
+                   shadow_blur=fx.shadow_blur * _SCALE, glow_radius=fx.glow_radius * _SCALE,
+                   frost=fx.frost * _SCALE)
+
+
 def paint_mask(canvas, x, y, mask, fill, *, effects=None, t=None, outline_mask=None,
-               outline_color=None, cache_key=None) -> None:
+               outline_color=None, cache_key=None, glow_mask=None) -> None:
     """The heart of the renderer: paint a mask with fill + every effect, in order
-    shadow -> glow -> frost -> fill -> outline -> flash."""
+    shadow -> glow -> frost -> fill -> outline -> flash. Works in canvas pixels.
+    ``glow_mask`` (optional) makes the halo follow a different mask (e.g. the outline)."""
     fx = effects or Effects()
     t = time.perf_counter() if t is None else t
     pulse = pulse_value(t, fx.pulse_speed, fx.pulse_min, 1.0)
     if fx.shadow_alpha > 0:
-        apply_shadow(canvas, x, y, mask, offset=fx.shadow_offset, blur=max(fx.shadow_blur, 1),
+        apply_shadow(canvas, int(x), int(y), mask, offset=(int(round(fx.shadow_offset[0])),
+                                                           int(round(fx.shadow_offset[1]))),
+                     blur=max(fx.shadow_blur, 1),
                      alpha=fx.shadow_alpha * fx.alpha, color=fx.shadow_color, cache_key=cache_key)
     if fx.glow_color is not None and fx.glow_intensity > 0:
-        apply_glow(canvas, x, y, mask, color=fx.glow_color, radius=fx.glow_radius,
+        apply_glow(canvas, x, y, mask if glow_mask is None else glow_mask, color=fx.glow_color,
+                   radius=fx.glow_radius,
                    intensity=fx.glow_intensity * pulse * min(1.0, fx.alpha + 0.3), cache_key=cache_key)
     if fx.frost > 0:
         apply_frost(canvas, x, y, mask, fx.frost)
     if fill is not None:
-        composite(canvas, x, y, fill, mask * fx.alpha if fx.alpha < 1 else mask)
+        composite(canvas, x, y, fill, mask, opacity=fx.alpha)
     if outline_mask is not None and outline_color is not None:
         oa = min(1.0, fx.alpha + 0.25) * (pulse if fx.pulse_speed > 0 else 1.0)
-        composite(canvas, x, y, outline_color, outline_mask * oa)
+        composite(canvas, x, y, outline_color, outline_mask, opacity=oa)
     if fx.flash_alpha > 0:
-        composite(canvas, x, y, fx.flash_color, mask * float(np.clip(fx.flash_alpha, 0, 1)))
+        composite(canvas, x, y, fx.flash_color, mask, opacity=float(np.clip(fx.flash_alpha, 0, 1)))
 
 
 class Flash:
@@ -635,14 +944,25 @@ def flash_screen(canvas, color, alpha, rect=None, border=0) -> None:
     """Full-screen (or rect) flash. border>0 flashes only a frame of that width."""
     if alpha <= 0:
         return
-    x, y, w, h = rect if rect else (0, 0, canvas.shape[1], canvas.shape[0])
+    if rect:
+        x, y = px(rect[0]), px(rect[1])
+        w, h = px(rect[0] + rect[2]) - x, px(rect[1] + rect[3]) - y
+    else:
+        x, y, w, h = 0, 0, canvas.shape[1], canvas.shape[0]
+    border = min(px(border), w // 2, h // 2) if border else 0
+    composite(canvas, x, y, color, _flash_mask(w, h, border), opacity=float(alpha))
+
+
+@lru_cache(maxsize=64)
+def _flash_mask(w, h, border):
     if border:
         m = np.zeros((h, w), np.float32)
         m[:border, :] = m[-border:, :] = m[:, :border] = m[:, -border:] = 1.0
         m = cv2.GaussianBlur(m, (0, 0), border / 2)
     else:
         m = np.ones((h, w), np.float32)
-    composite(canvas, x, y, color, m * alpha)
+    m.setflags(write=False)
+    return m
 
 
 # =============================================================================
@@ -758,7 +1078,12 @@ class UIButton(UIWidget):
                    outline_width=2, border_radius=self.border_radius, sides=self.sides,
                    effects=fx, t=t)
         label = f"{self.icon}  {self.text}" if self.icon and self.text else (self.icon or self.text)
-        tc = self.color("text") if self.enabled else self.th().muted
+        if not self.enabled:
+            tc = self.th().muted
+        elif self.toggle and self.on:                 # lit toggles get dark text for contrast
+            tc = self.colors.get("text_on", self.th().bg)
+        else:
+            tc = self.color("text")
         draw_text(canvas, label, (x + w / 2, y + h / 2), scale=self.font_scale, color=tc,
                   anchor="center", thickness=1, max_width=w - 12, shadow=False)
 
@@ -864,6 +1189,68 @@ class UIRadialRing(UIWidget):
                       scale=0.45, color=th.muted, anchor="midtop")
 
 
+class UITextInput(UIWidget):
+    """Single-line text box. Click to focus, type, ENTER submits, ESC / click away blurs.
+    Route keys with ``ui.handle_key(cv2.waitKeyEx(...))``.
+
+        name = UITextInput("name", "Ana", rect=(20, 20, 260, 44), placeholder="your name",
+                           max_len=16, on_submit=lambda box: print(box.text))
+    """
+    clickable = True
+
+    def __init__(self, wid, text="", rect=None, *, placeholder="", max_len=32, allowed=None,
+                 on_submit=None, on_change=None, font_scale=0.6, label=None, **kw):
+        super().__init__(wid, rect, **kw)
+        self.text, self.placeholder, self.max_len = text, placeholder, max_len
+        self.allowed, self.on_submit, self.on_change = allowed, on_submit, on_change
+        self.font_scale, self.label, self.focus = font_scale, label, False
+
+    def click(self):
+        if self.enabled:
+            self.focus = True
+
+    def key(self, key: int) -> bool:
+        k = key & 0xFF if key <= 0xFF else -1
+        if k in (13, 10):                                     # ENTER
+            self.focus = False
+            if self.on_submit:
+                self.on_submit(self)
+        elif k == 27:                                         # ESC
+            self.focus = False
+        elif k == 8:                                          # BACKSPACE
+            self.text = self.text[:-1]
+            if self.on_change:
+                self.on_change(self)
+        elif 32 <= k < 127:
+            ch = chr(k)
+            if len(self.text) < self.max_len and (self.allowed is None or ch in self.allowed):
+                self.text += ch
+                if self.on_change:
+                    self.on_change(self)
+        else:
+            return False
+        return True
+
+    def draw(self, canvas, t, ui):
+        th = self.th()
+        x, y, w, h = self.rect
+        if self.label:
+            draw_text(canvas, self.label, (x + 2, y - 4), scale=0.42, color=th.muted,
+                      anchor="bottomleft", shadow=False)
+        draw_shape(canvas, "rounded_rect", (x, y, w, h), th.panel,
+                   outline=th.accent if self.focus else (th.panel_hi if not self.hovered else th.muted),
+                   outline_width=2, border_radius=10,
+                   effects=Effects(glow_color=th.accent, glow_radius=10, glow_intensity=0.6)
+                   if self.focus else None, glow_on_outline=True)
+        shown = self.text or self.placeholder
+        col = th.text if self.text else th.muted
+        r = draw_text(canvas, shown, (x + 14, y + h / 2), scale=self.font_scale, color=col,
+                      anchor="midleft", shadow=False, max_width=w - 30)
+        if self.focus and int(t * 2) % 2 == 0:
+            cx = x + 14 + (r[2] if self.text else 0) + 2
+            draw_shape(canvas, "rect", (cx, y + h * 0.25, 2, h * 0.5), th.accent)
+
+
 class UIManager:
     """Owns widgets, routes mouse events, draws everything in z-order.
 
@@ -902,8 +1289,22 @@ class UIManager:
         self.right_click_handlers.append(fn)
 
     def attach(self, window_name: str) -> None:
-        """Bind to an OpenCV window (create it first with cv2.namedWindow)."""
-        cv2.setMouseCallback(window_name, self.handle_mouse)
+        """Bind to an OpenCV window (create it first with cv2.namedWindow).
+        Mouse positions are converted from canvas pixels to logical coordinates."""
+        def cb(event, x, y, flags, param):
+            self.handle_mouse(event, int(x / _SCALE), int(y / _SCALE), flags, param)
+        cv2.setMouseCallback(window_name, cb)
+
+    def handle_key(self, key: int) -> bool:
+        """Send a key (cv2.waitKeyEx code) to the focused text input. True = consumed."""
+        w = self.focused
+        if w is None or key == -1:
+            return False
+        return w.key(key)
+
+    @property
+    def focused(self):
+        return next((w for w in self.widgets if getattr(w, "focus", False) and w.visible), None)
 
     # -- events
     def widget_at(self, x, y) -> UIWidget | None:
@@ -922,6 +1323,9 @@ class UIManager:
         for w in self.widgets:
             w.hovered = w is hit
         if event == cv2.EVENT_LBUTTONDOWN:
+            for w in self.widgets:                      # clicking elsewhere blurs text inputs
+                if getattr(w, "focus", False) and w is not hit:
+                    w.focus = False
             self._pressed = hit
             if hit is not None:
                 hit.pressed = True
@@ -1305,13 +1709,14 @@ class LayoutEditor:
 
     # -- drawing
     def draw(self, canvas, t=None):
-        H, W = canvas.shape[:2]
+        W, H = logical_size(canvas)
         if self.snap:          # faint grid
             grid = canvas.copy()
+            ph, pw = canvas.shape[:2]
             for gx in range(0, W, self.grid * 4):
-                cv2.line(grid, (gx, 0), (gx, H), (70, 70, 70), 1)
+                cv2.line(grid, (px(gx), 0), (px(gx), ph), (70, 70, 70), 1)
             for gy in range(0, H, self.grid * 4):
-                cv2.line(grid, (0, gy), (W, gy), (70, 70, 70), 1)
+                cv2.line(grid, (0, px(gy)), (pw, px(gy)), (70, 70, 70), 1)
             cv2.addWeighted(grid, 0.35, canvas, 0.65, 0, canvas)
         active = self._drag[0] if self._drag else self._hover
         for a in self.layout.editable():
@@ -1477,8 +1882,9 @@ def run_sandbox(layout_path="layout_config.json"):
                 return
 
     editor.on_right_click(detach)
+    enable_hidpi(layout.canvas_size)
     cv2.namedWindow(win, cv2.WINDOW_NORMAL)
-    cv2.resizeWindow(win, *layout.canvas_size)
+    cv2.resizeWindow(win, px(layout.canvas_size[0]), px(layout.canvas_size[1]))
     ui.attach(win)
     W, H = layout.canvas_size
     bg_cache = {}
@@ -1490,7 +1896,8 @@ def run_sandbox(layout_path="layout_config.json"):
         th = THEMES[theme_names[state["theme"]]]
         ui.theme = th
         if th.name not in bg_cache:
-            bg_cache[th.name] = create_radial_gradient(W, H, th.bg2, th.bg, center=(W * .3, H * .2))
+            bg_cache[th.name] = create_radial_gradient(px(W), px(H), th.bg2, th.bg,
+                                                       center=(px(W) * .3, px(H) * .2))
         frame = bg_cache[th.name].copy()
         # fake "camera" in the local player area
         lp = layout.get("local_player_area")

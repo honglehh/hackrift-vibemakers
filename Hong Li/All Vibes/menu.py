@@ -1,0 +1,452 @@
+"""Sign Off - main menu (OpenCV window rendered with ui_toolkit).
+
+    python main.py            (or python menu.py)
+
+Screens
+  MAIN         Learn | Play Multiplayer | Play Solo (with bots) | Quit, plus your name
+  MULTIPLAYER  Host a game | Join a game
+  HOST         room name, bot count -> starts a server on this PC and joins it
+  JOIN         live list of games found on the local network (click to join),
+               or type an address (192.168.1.20 / 192.168.1.20:8765 / ws://...)
+  SOLO         bot count + difficulty -> offline match against bots
+
+Learn opens the original trainer (game.py) in its own window and comes back to
+the menu when you close it. ESC goes back a screen (quits from MAIN).
+"""
+from __future__ import annotations
+
+import math
+import subprocess
+import sys
+import time
+
+import cv2
+import numpy as np
+
+import config
+import ui_toolkit as ui
+
+WINDOW = "Sign Off"
+W, H = 1280, 720
+SPELL = "SIGNOFF"                      # the hand on the main screen spells this
+DIFFICULTY = (("Easy", 0.7), ("Normal", 1.0), ("Hard", 1.4))
+
+
+class ServerCard(ui.UIButton):
+    """A clickable row in the JOIN list."""
+
+    def __init__(self, wid, info, rect, on_click):
+        super().__init__(wid, "", rect, on_click=on_click)
+        self.info = info
+
+    def draw(self, canvas, t, mgr):
+        th = self.th()
+        x, y, w, h = self.rect
+        inf = self.info
+        joinable = inf.get("total", 0) < inf.get("max", 10)
+        ui.draw_shape(canvas, "rounded_rect", self.rect,
+                      ui.mix(th.panel, th.accent, 0.12) if self.hovered else th.panel,
+                      outline=th.accent if self.hovered else th.panel_hi, outline_width=2,
+                      border_radius=14,
+                      effects=ui.Effects(shadow_alpha=0.4, shadow_blur=8, shadow_offset=(0, 4),
+                                         glow_color=th.accent if self.hovered else None,
+                                         glow_radius=12, glow_intensity=0.7),
+                      glow_on_outline=True)
+        ui.draw_text(canvas, inf.get("name", "?"), (x + 22, y + 12), scale=0.72, thickness=2,
+                     max_width=w - 420)
+        where = "on this computer" if inf.get("local") else f"{inf['host']}:{inf.get('port')}"
+        ui.draw_text(canvas, where, (x + 22, y + 44), scale=0.48, color=th.muted, shadow=False)
+        humans, bots = inf.get("humans", 0), inf.get("bots", 0)
+        who = f"{humans} player{'s' if humans != 1 else ''}" + (f" + {bots} bots" if bots else "")
+        ui.draw_text(canvas, who, (x + w - 190, y + h / 2), scale=0.5, anchor="midright",
+                     color=th.text, shadow=False)
+        state = inf.get("state", "?")
+        col = {"WAITING": th.good, "ACTIVE": th.warn, "FINISHED": th.accent2}.get(state, th.muted)
+        label = {"WAITING": "OPEN", "ACTIVE": "IN MATCH", "FINISHED": "OPEN"}.get(state, state)
+        ui.draw_shape(canvas, "pill", (x + w - 170, y + h / 2 - 17, 150, 34), col,
+                      effects=ui.Effects(alpha=0.9))
+        ui.draw_text(canvas, label if joinable else "FULL", (x + w - 95, y + h / 2), scale=0.5,
+                     anchor="center", color=th.bg, thickness=2, shadow=False)
+
+
+class Menu:
+    def __init__(self, camera_index=config.CAMERA_INDEX, layout_path=None, theme="CYBER_DARK"):
+        self.camera_index = camera_index
+        self.layout_path = layout_path or str(config.ROOT / "layout_config.json")
+        self.theme = ui.get_theme(theme)
+        self.ui = ui.UIManager(self.theme)
+        self.screen = "main"
+        self.pending = None               # action to run after the event callback returns
+        self.running = True
+        self.message = ("", self.theme.muted, 0.0)
+        self.bots = {"host": 0, "solo": 3}
+        self.difficulty = 1
+        self.scanner = None
+        self._cards_key = None
+        self._bg = None
+        self.poses = {}
+        try:
+            import server
+            self.poses = server.load_canonical_poses()
+        except Exception:  # noqa: BLE001 - the menu works without the animation
+            pass
+        self.show("main")
+
+    # ------------------------------------------------------------------ helpers
+    @property
+    def name(self) -> str:
+        box = self.ui.get("name")
+        if box is not None and box.text.strip():
+            config.PLAYER_NAME = box.text.strip()[:16]
+        return config.PLAYER_NAME
+
+    def say(self, text, color=None, seconds=4.0):
+        self.message = (text, color or self.theme.warn, time.perf_counter() + seconds)
+
+    def _button(self, wid, text, rect, action, *, primary=False, color=None, icon=None,
+                scale=0.62, tooltip=None, shape="pill"):
+        th = self.theme
+        col = color or (th.accent if primary else None)
+        colors = {"outline": col or th.accent}
+        if col:
+            colors.update(normal=col, hover=ui.mix(col, "#FFFFFF", 0.22), pressed=ui.mix(col, "#000000", 0.2),
+                          text=th.bg)
+        return self.ui.add(ui.UIButton(
+            wid, text, rect, shape=shape, icon=icon, colors=colors, font_scale=scale, tooltip=tooltip,
+            effects=ui.Effects(shadow_alpha=0.5, shadow_blur=12, shadow_offset=(0, 6)),
+            hover_effects=ui.Effects(glow_color=col or th.accent, glow_radius=18, glow_intensity=0.9),
+            on_click=lambda b: self._queue(action)))
+
+    def _queue(self, action):
+        self.pending = action
+
+    def _stepper(self, key, x, y, lo, hi):
+        self._button(f"{key}_minus", "-", (x, y, 56, 56), ("step", key, -1, lo, hi), scale=0.9,
+                     shape="circle")
+        self._button(f"{key}_plus", "+", (x + 176, y, 56, 56), ("step", key, +1, lo, hi), scale=0.9,
+                     shape="circle")
+
+    # ------------------------------------------------------------------ screens
+    def show(self, screen):
+        if self.scanner is not None and screen != "join":
+            self.scanner.stop()
+            self.scanner = None
+        self.screen = screen
+        self.ui.widgets.clear()
+        self._cards_key = None
+        th = self.theme
+        if screen == "main":
+            x, w = 110, 420
+            self._button("learn", "Learn", (x, 300, w, 70), ("learn",), primary=True, scale=0.8,
+                         tooltip="Practise the alphabet with hints (the trainer)")
+            self._button("multi", "Play Multiplayer", (x, 390, w, 70), ("screen", "multi"),
+                         color=th.accent2, scale=0.8, tooltip="Host or join a game on your Wi-Fi")
+            self._button("solo", "Play Solo (with bots)", (x, 480, w, 70), ("screen", "solo"),
+                         color=th.good, scale=0.8, tooltip="Offline battle against 1-9 bots")
+            self._button("quit", "Quit", (x, 575, 150, 50), ("quit",), scale=0.6)
+            self.ui.add(ui.UITextInput("name", config.PLAYER_NAME, (x + 170, 575, w - 170, 50),
+                                       placeholder="your name", max_len=16, label="YOUR NAME",
+                                       on_submit=lambda b: self._save_name()))
+        elif screen == "multi":
+            self._button("host", "Host a game", (180, 280, 420, 90), ("screen", "host"),
+                         primary=True, scale=0.85)
+            self._button("join", "Join a game", (680, 280, 420, 90), ("screen", "join"),
+                         color=th.accent2, scale=0.85)
+            self._button("back", "Back", (60, 640, 160, 50), ("screen", "main"), scale=0.6)
+        elif screen == "host":
+            self.ui.add(ui.UITextInput("room", f"{self.name}'s room", (380, 250, 520, 56),
+                                       max_len=28, label="ROOM NAME (shown to friends)"))
+            self._stepper("host", 520, 370, 0, 9)
+            self._button("go", "Start hosting", (440, 480, 400, 70), ("host",), primary=True,
+                         scale=0.8, icon=">")
+            self._button("back", "Back", (60, 640, 160, 50), ("screen", "multi"), scale=0.6)
+        elif screen == "join":
+            from network_client import LanScanner
+            self.scanner = LanScanner(interval=2.0).start()
+            self.ui.add(ui.UITextInput("addr", "", (230, 620, 520, 52), max_len=60,
+                                       placeholder="or type the host's IP, e.g. 192.168.1.20",
+                                       label="JOIN BY ADDRESS",
+                                       on_submit=lambda b: self._queue(("join_addr",))))
+            self._button("joinaddr", "Join", (770, 620, 140, 52), ("join_addr",), primary=True)
+            self._button("refresh", "Refresh", (930, 620, 150, 52), ("refresh",), scale=0.58)
+            self._button("back", "Back", (60, 620, 150, 52), ("screen", "multi"), scale=0.6)
+        elif screen == "solo":
+            self._stepper("solo", 520, 280, 1, 9)
+            for i, (label, _) in enumerate(DIFFICULTY):
+                b = self._button(f"diff{i}", label, (370 + i * 186, 420, 170, 52), ("diff", i),
+                                 scale=0.6, shape="rounded_rect")
+                b.toggle = True
+            self._button("go", "Start", (440, 520, 400, 70), ("solo",), color=th.good, scale=0.85,
+                         icon=">")
+            self._button("back", "Back", (60, 640, 160, 50), ("screen", "main"), scale=0.6)
+
+    def _save_name(self):
+        _ = self.name
+        config.save_user_settings()
+
+    # ------------------------------------------------------------------ actions
+    def run_action(self, action):
+        kind = action[0]
+        if kind == "screen":
+            self._save_name()
+            self.show(action[1])
+        elif kind == "quit":
+            self._save_name()
+            self.running = False
+        elif kind == "step":
+            _, key, d, lo, hi = action
+            self.bots[key] = max(lo, min(hi, self.bots[key] + d))
+        elif kind == "diff":
+            self.difficulty = action[1]
+        elif kind == "refresh":
+            if self.scanner:
+                self.scanner.refresh()
+        elif kind == "learn":
+            self._save_name()
+            self.launch_learn()
+        elif kind == "solo":
+            from multiplayer_ui import LocalClient
+            client = LocalClient(self.name, bots=self.bots["solo"],
+                                 bot_speed=DIFFICULTY[self.difficulty][1])
+            self.play(client, mode="solo")
+        elif kind == "host":
+            self.host_game()
+        elif kind == "join":
+            self.join(action[1], action[2])
+        elif kind == "join_addr":
+            addr = self.ui.get("addr").text.strip() if self.ui.get("addr") else ""
+            url = normalize_address(addr)
+            if not url:
+                self.say("Type the host's IP address first, e.g. 192.168.1.20")
+            else:
+                self.join(url, addr)
+
+    def launch_learn(self):
+        """Run the trainer (game.py) in its own window, then come back."""
+        self.draw_busy("Opening Learn mode...")
+        cv2.destroyWindow(WINDOW)
+        cv2.waitKey(1)
+        try:
+            subprocess.run([sys.executable, str(config.ROOT / "game.py"),
+                            "--camera", str(self.camera_index)], cwd=str(config.ROOT))
+        finally:
+            self.open()
+
+    def host_game(self):
+        import server
+        from network_client import NetworkClient
+        room_name = (self.ui.get("room").text.strip() if self.ui.get("room") else "") or \
+            f"{self.name}'s room"
+        self.draw_busy("Starting server...")
+        srv = server.BackgroundServer(bots=self.bots["host"], name=room_name).start()
+        if srv.error:
+            srv.stop()
+            msg = "Port 8765 is already in use - is another game being hosted on this PC?" \
+                if "10048" in srv.error or "in use" in srv.error else srv.error
+            self.say(f"Could not host: {msg}", self.theme.bad, 8)
+            return
+        ip = server.lan_ip()
+        try:
+            self.play(NetworkClient(srv.url, name=self.name), mode="battle",
+                      host_info=f"HOSTING \"{room_name}\" at {ip}")
+        finally:
+            srv.stop()
+        self.say("Server closed - everyone was disconnected.", self.theme.muted)
+
+    def join(self, url, label):
+        from network_client import NetworkClient
+        self.play(NetworkClient(url, name=self.name), mode="battle")
+        self.say(f"Left {label}.", self.theme.muted)
+
+    def play(self, client, mode, host_info=None):
+        import multiplayer_ui
+        if self.scanner is not None:
+            self.scanner.stop()
+            self.scanner = None
+        self.draw_busy("Starting camera + hand tracker...")
+        try:
+            multiplayer_ui.run(client, camera_index=self.camera_index, layout_path=self.layout_path,
+                               theme=self.theme.name, mode=mode, window=WINDOW,
+                               host_info=host_info, close_window=False)
+        except Exception as exc:  # noqa: BLE001 - show it and stay in the menu
+            self.say(f"Game error: {exc}", self.theme.bad, 8)
+        self.open()
+        self.show(self.screen)        # restarts the LAN scanner on the join screen
+
+    # ------------------------------------------------------------------ window + loop
+    def open(self):
+        from multiplayer_ui import open_window
+        open_window(WINDOW, W, H)
+        self.ui.attach(WINDOW)
+        self.canvas = ui.new_canvas(W, H)
+
+    def draw_busy(self, text):
+        c = self.background().copy()
+        ui.draw_text(c, "SIGN OFF", (W / 2, H / 2 - 40), scale=2.0, thickness=3,
+                     font=ui.FONT_BOLD, anchor="center", color=self.theme.accent)
+        ui.draw_text(c, text, (W / 2, H / 2 + 40), scale=0.7, anchor="center", color=self.theme.muted)
+        cv2.imshow(WINDOW, c)
+        cv2.waitKey(1)
+
+    def background(self):
+        size = (ui.px(W), ui.px(H), self.theme.name)
+        if self._bg is None or self._bg[0] != size:
+            th = self.theme
+            img = ui.create_radial_gradient(size[0], size[1], th.bg2, th.bg,
+                                            center=(size[0] * .25, size[1] * .2))
+            self._bg = (size, img)
+        return self._bg[1]
+
+    def run(self):
+        self.open()
+        while self.running:
+            now = time.perf_counter()
+            c = self.canvas
+            c[:] = self.background()
+            self.draw_screen(c, now)
+            self.ui.draw(c, now)
+            text, col, until = self.message
+            if now < until:
+                ui.draw_text(c, text, (W / 2, 690), scale=0.55, color=col, anchor="center",
+                             max_width=W - 80)
+            cv2.imshow(WINDOW, c)
+            key = cv2.waitKeyEx(15)
+            if cv2.getWindowProperty(WINDOW, cv2.WND_PROP_VISIBLE) < 1:
+                break
+            if self.ui.handle_key(key):
+                pass
+            elif key != -1 and (key & 0xFF) == 27 and key <= 0xFF:
+                if self.screen == "main":
+                    self.running = False
+                else:
+                    self.show({"host": "multi", "join": "multi"}.get(self.screen, "main"))
+            action, self.pending = self.pending, None
+            if action:
+                self.run_action(action)
+        self._save_name()
+        if self.scanner:
+            self.scanner.stop()
+        cv2.destroyAllWindows()
+
+    # ------------------------------------------------------------------ per-screen drawing
+    def title(self, c, text, sub=None):
+        th = self.theme
+        ui.draw_text(c, text, (W / 2, 120), scale=1.6, thickness=3, font=ui.FONT_BOLD,
+                     anchor="center", color=th.text)
+        if sub:
+            ui.draw_text(c, sub, (W / 2, 175), scale=0.6, anchor="center", color=th.muted,
+                         shadow=False)
+
+    def draw_screen(self, c, now):
+        th = self.theme
+        if self.screen == "main":
+            ui.draw_text(c, "Sign Off", (104, 150), scale=3.4, thickness=3, font=ui.FONT_BOLD,
+                         anchor="midleft", color=th.accent)
+            ui.draw_text(c, "Learn and battle with ASL fingerspelling", (112, 228), scale=0.66,
+                         color=th.muted, shadow=False)
+            self.draw_hand_panel(c, (700, 90, 480, 540), now)
+        elif self.screen == "multi":
+            self.title(c, "Play Multiplayer", "Up to 10 players on the same Wi-Fi network")
+            ui.draw_text(c, "Run the server on this computer.", (390, 395), scale=0.5,
+                         anchor="center", color=th.muted, shadow=False)
+            ui.draw_text(c, "Friends pick it from their Join list.", (390, 422), scale=0.5,
+                         anchor="center", color=th.muted, shadow=False)
+            ui.draw_text(c, "Find games hosted on your network,", (890, 395), scale=0.5,
+                         anchor="center", color=th.muted, shadow=False)
+            ui.draw_text(c, "or type the host's IP address.", (890, 422), scale=0.5,
+                         anchor="center", color=th.muted, shadow=False)
+        elif self.screen == "host":
+            self.title(c, "Host a game", "Your computer runs the match - keep this window open")
+            self.draw_stepper(c, "host", 520, 370, "BOTS TO FILL EMPTY SEATS")
+            import server
+            ip = server.lan_ip()
+            ui.draw_text(c, f"Friends join from the Join list, or by typing  {ip}",
+                         (W / 2, 590), scale=0.55, anchor="center", color=th.muted, shadow=False)
+        elif self.screen == "solo":
+            self.title(c, "Play Solo", "Offline battle against bots - no network needed")
+            self.draw_stepper(c, "solo", 520, 280, "NUMBER OF BOTS")
+            ui.draw_text(c, "BOT DIFFICULTY", (W / 2, 400), scale=0.45, anchor="center",
+                         color=th.muted, shadow=False)
+            for i in range(len(DIFFICULTY)):
+                self.ui.get(f"diff{i}").on = i == self.difficulty
+        elif self.screen == "join":
+            self.draw_join(c, now)
+
+    def draw_stepper(self, c, key, x, y, label):
+        th = self.theme
+        ui.draw_text(c, label, (x + 116, y - 22), scale=0.45, anchor="center", color=th.muted,
+                     shadow=False)
+        ui.draw_shape(c, "rounded_rect", (x + 66, y, 100, 56), th.panel, outline=th.panel_hi,
+                      border_radius=12)
+        ui.draw_text(c, str(self.bots[key]), (x + 116, y + 28), scale=1.1, thickness=3,
+                     font=ui.FONT_BOLD, anchor="center")
+
+    def draw_join(self, c, now):
+        th = self.theme
+        self.title(c, "Join a game", "Games hosted on your Wi-Fi appear here - click one to join")
+        servers = self.scanner.servers() if self.scanner else []
+        key = tuple((s["id"], s["host"], s.get("state"), s.get("total")) for s in servers)
+        if key != self._cards_key:                    # rebuild the clickable rows
+            self._cards_key = key
+            self.ui.widgets = [w for w in self.ui.widgets if not isinstance(w, ServerCard)]
+            for i, s in enumerate(servers[:5]):
+                label = f"{s.get('name')} ({s['host']})"
+                self.ui.add(ServerCard(f"srv{i}", s, (190, 215 + i * 78, 900, 70),
+                                       on_click=lambda b, s=s, label=label:
+                                       self._queue(("join", s["url"], label))))
+        if not servers:
+            dots = "." * (1 + int(now * 2) % 3)
+            scans = self.scanner.scans if self.scanner else 0
+            ui.draw_text(c, f"Looking for games on your network{dots}", (W / 2, 330), scale=0.7,
+                         anchor="center", color=th.text)
+            if scans >= 2:
+                for i, line in enumerate((
+                        "Nothing found yet. Check that you're on the same Wi-Fi as the host,",
+                        "and that the host allowed Python through Windows Firewall.",
+                        "You can also type the host's IP address below.")):
+                    ui.draw_text(c, line, (W / 2, 385 + i * 30), scale=0.5, anchor="center",
+                                 color=th.muted, shadow=False)
+
+    def draw_hand_panel(self, c, rect, now):
+        """Glass card with a hand fingerspelling S-I-G-N-O-F-F on a loop."""
+        th = self.theme
+        x, y, w, h = rect
+        ui.draw_shape(c, "rounded_rect", rect, ui._gradient_cached(w, h, th.panel_hi, th.panel,
+                                                                   "vertical"),
+                      outline=th.panel_hi, border_radius=26,
+                      effects=ui.Effects(shadow_alpha=0.55, shadow_blur=18, shadow_offset=(0, 10)))
+        per = 1.1
+        i = int(now / per) % len(SPELL)
+        k = min(1.0, (now % per) / 0.35)
+        k = k * k * (3 - 2 * k)
+        a, b = SPELL[i - 1], SPELL[i]
+        pa, pb = self.poses.get(a), self.poses.get(b)
+        if pa and pb:
+            from multiplayer_ui import draw_bot_skeleton
+            pts = [[(1 - k) * p[0] + k * q[0], (1 - k) * p[1] + k * q[1]] for p, q in zip(pa, pb)]
+            draw_bot_skeleton(c, (x + 40, y + 40, w - 80, h - 190), pts, th.accent)
+        # the word with the current letter highlighted
+        from multiplayer_ui import draw_word
+        draw_word(c, list(SPELL), i, (x + w / 2, y + h - 80), 1.05, th, max_width=w - 60)
+
+
+def normalize_address(text: str) -> str | None:
+    """'192.168.1.20' / '192.168.1.20:9000' / 'ws://host:port' -> ws:// URL."""
+    t = text.strip()
+    if not t:
+        return None
+    if t.startswith(("ws://", "wss://")):
+        return t
+    if ":" not in t:
+        t += ":8765"
+    return "ws://" + t
+
+
+def main():
+    from game import ensure_assets
+    ensure_assets()
+    Menu().run()
+
+
+if __name__ == "__main__":
+    main()

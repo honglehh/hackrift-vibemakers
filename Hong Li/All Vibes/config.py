@@ -49,15 +49,17 @@ DEV_SAMPLES_PER_LETTER = 60   # frames captured per R press (~2 s)
 DEV_SAMPLES_NONE = 240        # frames captured for the NONE class
 
 SETTINGS_PATH = ROOT / "user_settings.json"
+PLAYER_NAME = "Player"        # remembered from the menu's name box
 
 
 def _load_user_settings():
     import json
-    global SWAP_HANDEDNESS, REVERSE_STROKES
+    global SWAP_HANDEDNESS, REVERSE_STROKES, PLAYER_NAME
     try:
         data = json.loads(SETTINGS_PATH.read_text())
         SWAP_HANDEDNESS = bool(data.get("swap_handedness", SWAP_HANDEDNESS))
         REVERSE_STROKES = bool(data.get("reverse_strokes", REVERSE_STROKES))
+        PLAYER_NAME = str(data.get("player_name", PLAYER_NAME))[:16] or PLAYER_NAME
     except (OSError, ValueError):
         pass
 
@@ -65,7 +67,8 @@ def _load_user_settings():
 def save_user_settings():
     import json
     SETTINGS_PATH.write_text(json.dumps({"swap_handedness": SWAP_HANDEDNESS,
-                                         "reverse_strokes": REVERSE_STROKES}, indent=2))
+                                         "reverse_strokes": REVERSE_STROKES,
+                                         "player_name": PLAYER_NAME}, indent=2))
 
 # ---- Recognition: strict rejection ------------------------------------------
 CONFIDENCE_THRESHOLD = 0.7   # top-1 probability must be >= this ...
