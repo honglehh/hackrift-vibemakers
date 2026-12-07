@@ -1,0 +1,59 @@
+{
+  "Version": 1,
+  "WorkspaceRootPath": "C:\\Users\\nghl\\Desktop\\SIT Main Folder\\HackRift\\All Vibes\\",
+  "Documents": [
+    {
+      "AbsoluteMoniker": "D:0:0:{C9F3D806-7B94-4064-855D-A2B4BA2EA2A0}|All Vibes\\All Vibes.pyproj|C:\\Users\\nghl\\Desktop\\SIT Main Folder\\HackRift\\All Vibes\\All Vibes\\All_Vibes.py||{8B382828-6202-11D1-8870-0000F87579D2}",
+      "RelativeMoniker": "D:0:0:{C9F3D806-7B94-4064-855D-A2B4BA2EA2A0}|All Vibes\\All Vibes.pyproj|solutionrelative:All Vibes\\All_Vibes.py||{8B382828-6202-11D1-8870-0000F87579D2}"
+    }
+  ],
+  "DocumentGroupContainers": [
+    {
+      "Orientation": 0,
+      "VerticalTabListWidth": 256,
+      "DocumentGroups": [
+        {
+          "DockedWidth": 152,
+          "SelectedChildIndex": 3,
+          "Children": [
+            {
+              "$type": "Bookmark",
+              "Name": "ST:0:0:{1c4feeaa-4718-4aa9-859d-94ce25d182ba}"
+            },
+            {
+              "$type": "Bookmark",
+              "Name": "ST:0:0:{dcc4ea97-1c0c-482b-b205-e541c0df9728}"
+            },
+            {
+              "$type": "Bookmark",
+              "Name": "ST:0:0:{aa2115a1-9712-457b-9047-dbb71ca2cdd2}"
+            },
+            {
+              "$type": "Document",
+              "DocumentIndex": 0,
+              "Title": "All_Vibes.py",
+              "DocumentMoniker": "C:\\Users\\nghl\\Desktop\\SIT Main Folder\\HackRift\\All Vibes\\All Vibes\\All_Vibes.py",
+              "RelativeDocumentMoniker": "All Vibes\\All_Vibes.py",
+              "ToolTip": "C:\\Users\\nghl\\Desktop\\SIT Main Folder\\HackRift\\All Vibes\\All Vibes\\All_Vibes.py",
+              "RelativeToolTip": "All Vibes\\All_Vibes.py",
+              "ViewState": "AgIAAAAAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAA==",
+              "Icon": "ae27a6b0-e345-4288-96df-5eaf394ee369.002457|",
+              "WhenOpened": "2026-12-04T09:53:21.127Z",
+              "EditorCaption": ""
+            }
+          ]
+        },
+        {
+          "DockedWidth": 226,
+          "SelectedChildIndex": -1,
+          "Children": [
+            {
+              "$type": "Bookmark",
+              "Name": "ST:0:0:{a80febb4-e7e0-4147-b476-21aaf2453969}"
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}
