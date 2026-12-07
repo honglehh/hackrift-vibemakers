@@ -144,6 +144,20 @@ class MenuScreens(unittest.TestCase):
         self.m.run_action(("diff", 2))
         self.assertEqual(self.m.difficulty, 2)
 
+    def test_match_type_choice(self):
+        self.m.run_action(("screen", "solo"))
+        self.assertIsNone(self.m.ui.get("minutes_plus"))          # survival: no minutes
+        self.m.run_action(("match", "sprint"))
+        self.assertEqual(self.m.screen, "solo")
+        self.assertIsNotNone(self.m.ui.get("minutes_plus"))
+        self.m.run_action(("step", "minutes", +1, 1, 10))
+        self.assertEqual(self.m.match_settings(), {"mode": "sprint", "duration": 180.0})
+        with mock.patch("multiplayer_ui.LocalClient") as lc, mock.patch.object(self.m, "play"):
+            self.m.run_action(("solo",))
+            self.assertEqual(lc.call_args.kwargs["match_mode"], "sprint")
+            self.assertEqual(lc.call_args.kwargs["duration"], 180.0)
+        self.m.run_action(("match", "survival"))
+
     def test_join_screen_scans_and_requires_address(self):
         self.m.run_action(("screen", "join"))
         self.assertIsNotNone(self.m.scanner)
@@ -195,6 +209,76 @@ class LearnModeScaling(unittest.TestCase):
         r = g.text(surf, f2, "Hi", (100, 50), anchor="center")
         self.assertAlmostEqual(r.centerx, 100, delta=1)
         self.assertAlmostEqual(r.centery, 50, delta=1)
+
+
+class _StubWorker:
+    """Stands in for game.VisionWorker: no camera, ready at once."""
+
+    def __init__(self, *a, **kw):
+        import queue
+        import threading
+        self.events = queue.Queue()
+        self.dev_events = queue.Queue()
+        self.ready = threading.Event()
+        self.error = None
+        self.trail_letter = None
+        self._rec_label = None
+        self.stopped = False
+
+        class _Dyn:
+            def reset(self):
+                pass
+        self.dynamic = _Dyn()
+
+    def start(self):
+        self.ready.set()
+
+    def latest(self):
+        return None
+
+    def stop(self):
+        self.stopped = True
+
+    def join(self, timeout=None):
+        pass
+
+    def cancel_recording(self):
+        self._rec_label = None
+
+
+class LearnInMenuWindow(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        os.environ.setdefault("SDL_VIDEODRIVER", "dummy")
+        import game
+        cls.game = game
+
+    def test_cv_keys_map_to_pygame(self):
+        g, pg = self.game, self.game.pygame
+        self.assertEqual(g.cv_key_to_pygame(27), (pg.K_ESCAPE, False))
+        self.assertEqual(g.cv_key_to_pygame(ord("f")), (pg.K_f, False))
+        self.assertEqual(g.cv_key_to_pygame(ord("F")), (pg.K_f, True))      # Shift+F
+        self.assertEqual(g.cv_key_to_pygame(0x250000), (pg.K_LEFT, False))
+        self.assertEqual(g.cv_key_to_pygame(0x7B0000), (pg.K_F12, False))
+        self.assertEqual(g.cv_key_to_pygame(ord("2")), (pg.K_2, False))
+        self.assertIsNone(g.cv_key_to_pygame(-1))
+
+    def test_session_draws_and_esc_returns(self):
+        g, pg = self.game, self.game.pygame
+        with mock.patch.object(g, "VisionWorker", _StubWorker),                 mock.patch.object(config, "save_user_settings", lambda: None):
+            sess = g.LearnSession(camera_index=0)
+            img = g.surface_to_bgr(sess.frame(time.perf_counter()))
+            self.assertEqual(img.shape, (g.sc(g.H), g.sc(g.W), 3))
+            self.assertTrue(img.flags["C_CONTIGUOUS"])
+            self.assertEqual(tuple(int(v) for v in img[2, 2]), tuple(reversed(g.BG)))   # BGR
+            before = sess.game.target
+            sess.key(pg.K_h)
+            self.assertTrue(sess.game.show_tip_always)
+            sess.key(pg.K_ESCAPE)
+            self.assertFalse(sess.running)
+            sess.close()
+            self.assertTrue(sess.worker.stopped)
+            self.assertIsNotNone(before)
 
 
 if __name__ == "__main__":

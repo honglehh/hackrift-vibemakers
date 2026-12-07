@@ -34,11 +34,12 @@ MODE_LABELS = {"random": "Random", "lowest": "Lowest HP", "attackers": "Attacker
 class LocalClient:
     """In-process stand-in for NetworkClient: owns a server.Room, no sockets."""
 
-    def __init__(self, name="You", bots=0, bot_speed=1.0):
+    def __init__(self, name="You", bots=0, bot_speed=1.0, match_mode="survival", duration=120.0):
         import server
         self._server = server
         self.room_obj = server.Room(bots=bots, bot_speed=bot_speed,
-                                    poses=server.load_canonical_poses())
+                                    poses=server.load_canonical_poses(),
+                                    mode=match_mode, duration=duration)
         self.player_id = self.room_obj.add_player(name).id
         self.status = "offline"
         self._last = time.monotonic()
@@ -189,6 +190,35 @@ def draw_bot_skeleton(canvas, rect, pts, color="#00F5D4"):
         cv2.circle(canvas, tuple(p), (lw + 1) * 16, (255, 255, 255), -1, cv2.LINE_AA, shift=4)
 
 
+def fmt_clock(seconds: float) -> str:
+    m, sec = divmod(int(math.ceil(max(0.0, seconds))), 60)
+    return f"{m}:{sec:02d}"
+
+
+def chip(canvas, text, center, color, th, *, scale=0.45, now=0.0, pulse=False):
+    """Small dark pill with coloured text and outline (status lines in the HUD)."""
+    tw, tth = ui.text_size(text, scale)
+    w, h = tw + 28, tth + 14
+    fx = ui.Effects(alpha=0.72, glow_color=color, glow_radius=10, pulse_speed=2.5) if pulse \
+        else ui.Effects(alpha=0.72)
+    ui.draw_shape(canvas, "pill", (center[0] - w / 2, center[1] - h / 2, w, h), "#000000",
+                  outline=color, outline_width=1, effects=fx, t=now, glow_on_outline=pulse)
+    ui.draw_text(canvas, text, center, scale=scale, color=color, anchor="center", shadow=False)
+
+
+RULES_TEXT = {
+    "survival": ["Last one standing.",
+                 "Each letter adds 1.5 s to your word timer - finishing a word refills it.",
+                 "The refill shrinks: 10 s, then 7 s at 2:00, 5 s at 4:00.",
+                 "Empty timer = you bleed health until your next letter.",
+                 "Every 20 s the player in last place takes 15 damage.",
+                 "Each word you finish hits your target for 8."],
+    "sprint": ["Most words before the buzzer wins.",
+               "Nobody gets knocked out - just keep signing.",
+               "Ties go to more letters, then whoever got there first."],
+}
+
+
 def tile_order(players: list, me_id) -> list:
     """Opponents in a stable order (join order), max 9."""
     others = [p for p in players if p["player_id"] != me_id]
@@ -210,6 +240,7 @@ class BattleHUD:
         self.speller = Speller(signs)
         self.pending = None              # ((word_index, step_index), sent_at)
         self.hit_flash = ui.Flash(0.45, self.theme.bad, peak=0.55)
+        self.phase_flash = ui.Flash(0.8, self.theme.warn, peak=0.45)
         self.tile_flash: dict = {}       # player_id -> Flash
         self.banner = ("", self.theme.text, 0.0)
         self.tiles: list = []            # [(player dict, rect)] from the last draw
@@ -346,6 +377,27 @@ class BattleHUD:
         elif ev["type"] == "start":
             self.banner = ("GET READY", th.accent, now + 1.0)
             self.pending = None
+        elif ev["type"] == "phase_soon":
+            self.banner = (f"Speed up! Word timer drops to {ev['word_time']:g}s in {ev['seconds']:g}s",
+                           th.warn, now + 3.0)
+        elif ev["type"] == "phase":
+            self.banner = (f"WORD TIMER NOW {ev['word_time']:g}s", th.warn, now + 2.5)
+            self.phase_flash.trigger(th.warn, now)
+        elif ev["type"] == "pressure":
+            hit = ev["players"]
+            if me in hit:
+                self.hit_flash.trigger(th.bad, now)
+                self.banner = (f"LAST PLACE  -{ev['damage']:g}", th.bad, now + 1.8)
+            else:
+                for pid in hit:
+                    self.tile_flash.setdefault(pid, ui.Flash(0.6, th.warn, peak=0.6)).trigger(th.warn, now)
+                who = ", ".join(names.get(pid, "?") for pid in hit[:2])
+                self.banner = (f"{who} took {ev['damage']:g} for last place", th.muted, now + 1.6)
+        elif ev["type"] == "overtake":
+            if ev["player"] == me:
+                self.banner = (f"UP TO #{ev['place']}!", th.good, now + 1.4)
+            elif me in ev.get("passed", []):
+                self.banner = (f"{names.get(ev['player'], '?')} passed you", th.warn, now + 1.4)
 
     # -- drawing
     def _static_layer(self, H, W, tile_rects):
@@ -398,24 +450,37 @@ class BattleHUD:
         self._draw_local(canvas, snap, worker_error, now)
         mode = me["target_mode"] if me else "random"
         self.ui.get("mode").text = f"Target: {MODE_LABELS.get(mode, mode)}"
+        attacks = not self.room or self.room.get("mode", "survival") == "survival"
+        self.ui.get("mode").visible = attacks
         for m in ("random", "lowest", "attackers"):
             self.ui.get(f"tm_{m}").on = mode == m
+            self.ui.get(f"tm_{m}").visible = attacks
         state = self.room["state"] if self.room else "WAITING"
         self.ui.get("start").text = "Restart" if state == "FINISHED" else "Start Match"
         self.ui.get("start").enabled = state != "ACTIVE"
         self.ui.draw(canvas, now)
+        local = self.layout.get("local_player_area").rect
         a = self.hit_flash.alpha(now)
         if a > 0:
-            ui.flash_screen(canvas, th.bad, a, rect=self.layout.get("local_player_area").rect, border=36)
+            ui.flash_screen(canvas, th.bad, a, rect=local, border=36)
+        a = self.phase_flash.alpha(now)
+        if a > 0:
+            ui.flash_screen(canvas, th.warn, a, rect=local, border=28)
+        if me is not None and self._overtime(me):        # steady red pulse while bleeding
+            ui.flash_screen(canvas, th.bad, 0.18 + 0.14 * math.sin(now * 6.0), rect=local, border=30)
 
     def _draw_header(self, canvas):
         th = self.theme
-        ui.draw_text(canvas, "SIGN OFF  |  BATTLE ROYALE", (20, 22), scale=0.9, color=th.accent,
-                     thickness=2, font=ui.FONT_BOLD)
         r = self.room
+        label = (r.get("label") or "Battle Royale").upper() if r else "BATTLE ROYALE"
+        ui.draw_text(canvas, f"SIGN OFF  |  {label}", (20, 22), scale=0.9, color=th.accent,
+                     thickness=2, font=ui.FONT_BOLD)
         status = getattr(self.client, "status", "")
         if r:
-            info = f"match {r['match']}  |  {r['state'].upper()}  |  {r['alive_count']}/{r['total']} alive"
+            if r.get("mode") == "sprint":
+                info = f"match {r['match']}  |  {r['state'].upper()}  |  {r['total']} players"
+            else:
+                info = f"match {r['match']}  |  {r['state'].upper()}  |  {r['alive_count']}/{r['total']} alive"
         else:
             info = f"server: {status}"
         if self.mode == "solo":
@@ -446,39 +511,11 @@ class BattleHUD:
                          scale=0.7, anchor="center")
         me = self.me()
         r = self.room
-        # HP bar (top) - 20 s max shown as full
-        if me is not None:
-            hp = me["hp"]
-            frac = min(1.0, hp / r["rules"]["hp_start"]) if r else 0
-            low = hp < 6 and me["alive"]
-            fx = ui.Effects(glow_color=th.bad, glow_radius=12, pulse_speed=2.5) if low else None
-            ui.draw_shape(canvas, "rounded_rect", (x + 12, y + 12, 330, 40), "#000000",
-                          border_radius=12, effects=ui.Effects(alpha=0.55))
-            ui.draw_progress_bar(canvas, (x + 22, y + 34, 310, 12), frac, th.bad,
-                                 color_end=th.good, segments=20, effects=fx, t=now)
-            ui.draw_text(canvas, f"HP {hp:4.1f}s", (x + 22, y + 17), scale=0.45, color=th.text)
-            ui.draw_text(canvas, f"SCORE {me['score']}", (x + 332, y + 17), scale=0.45,
-                         color=th.warn, anchor="topright")
-            # rank badge (top right)
-            rank = (f"{r['alive_count']}/{r['total']} LEFT" if me["alive"] else f"#{me['ko_rank']}")
-            ui.draw_shape(canvas, "polygon", (x + w - 70, y + 12, 58, 58),
-                          th.accent2 if me["alive"] else th.bad, sides=6,
-                          effects=ui.Effects(shadow_alpha=0.5, shadow_blur=8, shadow_offset=(0, 4)))
-            ui.draw_text(canvas, f"#{r['alive_count']}" if me["alive"] else f"#{me['ko_rank']}",
-                         (x + w - 41, y + 41), scale=0.7, anchor="center", thickness=2,
-                         font=ui.FONT_BOLD)
-            ui.draw_text(canvas, rank, (x + w - 41, y + 76), scale=0.4, anchor="midtop",
-                         color=th.muted)
-            # who I'm targeting / who targets me
-            names = {p["player_id"]: p["name"] for p in r["players"]}
-            if me["alive"] and me["target_id"]:
-                ui.draw_text(canvas, f"TARGET: {names.get(me['target_id'], '?')}",
-                             (x + 22, y + 62), scale=0.45, color=th.bad)
-            hunters = [p["name"] for p in r["players"]
-                       if p["alive"] and p["target_id"] == me["player_id"]]
-            if hunters:
-                ui.draw_text(canvas, f"TARGETED BY {len(hunters)}: " + ", ".join(hunters[:3]),
-                             (x + 22, y + 82), scale=0.42, color=th.warn)
+        if me is not None and r is not None:
+            if r.get("mode") == "sprint":
+                self._draw_sprint_status(canvas, me, r, area.rect, now)
+            else:
+                self._draw_survival_status(canvas, me, r, area.rect, now)
         # word strip (bottom)
         sp = self.speller
         if me is not None and sp.seq:
@@ -486,6 +523,10 @@ class BattleHUD:
                           border_radius=16, effects=ui.Effects(alpha=0.6))
             draw_word(canvas, sp.seq, sp.step, (x + (w - 120) / 2, y + h - 54), 1.5, th,
                       max_width=w - 190)
+            if r is not None and r.get("mode", "survival") == "survival" and me["alive"] \
+                    and r["state"] == "ACTIVE":
+                frac, col, _ = self._fuse_look(me, r)
+                ui.draw_progress_bar(canvas, (x + 30, y + h - 90, w - 160, 6), frac, col)
             tgt = sp.target
             if tgt:
                 cx, cy, rad = x + w - 62, y + h - 54, 34
@@ -519,13 +560,23 @@ class BattleHUD:
         if r is not None:
             msg, col, sc = None, th.text, 1.2
             if r["state"] == "WAITING":
-                msg, sc = "Waiting for players - press Start Match (S)", 0.75
+                self._draw_rules_card(canvas, r, area.rect)
             elif r["state"] == "ACTIVE" and r["countdown"] > 0:
                 msg, col, sc = str(int(math.ceil(r["countdown"]))), th.accent, 3.5
             elif r["state"] == "FINISHED":
-                win = next((p["name"] for p in r["players"] if p["player_id"] == r["winner_id"]), "nobody")
-                msg = "YOU WIN!" if r["winner_id"] == self.client.player_id else f"Winner: {win}"
+                win = next((p for p in r["players"] if p["player_id"] == r["winner_id"]), None)
+                if r["winner_id"] == self.client.player_id:
+                    msg = "YOU WIN!"
+                elif win is None:
+                    msg = "Nobody survived"
+                else:
+                    msg = f"Winner: {win['name']}"
+                if r.get("mode") == "sprint" and win is not None:
+                    msg += f"  ({win['words_done']} words)"
                 col = th.warn
+                if me is not None and me.get("ko_rank") and r["winner_id"] != self.client.player_id:
+                    ui.draw_text(canvas, f"you placed #{me['ko_rank']}", (x + w / 2, y + h / 2 + 52),
+                                 scale=0.6, anchor="center", color=th.text)
             elif me is not None and not me["alive"]:
                 msg, col = f"K.O.  #{me['ko_rank']}  - spectating", th.bad
             if msg:
@@ -537,8 +588,165 @@ class BattleHUD:
                              thickness=3, anchor="center", font=ui.FONT_BOLD)
         text, col, until = self.banner
         if now < until:
-            ui.draw_text(canvas, text, (x + w / 2, y + 120), scale=0.9, color=col, thickness=2,
+            ui.draw_text(canvas, text, (x + w / 2, y + 185), scale=0.9, color=col, thickness=2,
                          anchor="center", font=ui.FONT_BOLD)
+
+    # -- status panels
+    @staticmethod
+    def _overtime(me) -> bool:
+        return bool(me.get("alive")) and me.get("fuse", 1.0) <= 0.0 and "fuse_max" in me
+
+    def _fuse_look(self, me, r):
+        """(fill 0..1, colour, low?) for the word timer."""
+        th = self.theme
+        full = max(me.get("fuse_max") or 0.0, r.get("word_time") or 10.0, 0.1)
+        fuse = me.get("fuse", 0.0)
+        frac = min(1.0, fuse / full)
+        if fuse <= 3.0:
+            return frac, th.bad, True
+        return frac, (th.warn if frac < 0.5 else th.good), False
+
+    def _draw_survival_status(self, canvas, me, r, rect, now):
+        th = self.theme
+        x, y, w, h = rect
+        playing = r["state"] == "ACTIVE" and r["countdown"] <= 0 and me["alive"]
+        ui.draw_shape(canvas, "rounded_rect", (x + 12, y + 12, 340, 84), "#000000",
+                      border_radius=12, effects=ui.Effects(alpha=0.6))
+        hp, hp_max = me["hp"], r["rules"]["hp_start"]
+        low = hp < 30 and me["alive"]
+        ui.draw_text(canvas, "HEALTH", (x + 24, y + 26), scale=0.42, color=th.muted, anchor="midleft")
+        ui.draw_text(canvas, f"{hp:.0f}", (x + 340, y + 26), scale=0.5, anchor="midright",
+                     color=th.bad if low else th.text, thickness=2)
+        ui.draw_progress_bar(canvas, (x + 24, y + 36, 316, 10), hp / hp_max, th.bad,
+                             color_end=th.good, segments=20, t=now,
+                             effects=ui.Effects(glow_color=th.bad, glow_radius=10, pulse_speed=2.5)
+                             if low else None)
+        frac, col, short = self._fuse_look(me, r)
+        over = self._overtime(me) and playing
+        ui.draw_text(canvas, "WORD TIMER", (x + 24, y + 62), scale=0.42, color=th.muted,
+                     anchor="midleft")
+        if over:
+            pulse = 0.5 + 0.5 * math.sin(now * 8)
+            ui.draw_text(canvas, f"OVERTIME  -{r['rules']['overtime']:g}/s", (x + 340, y + 62),
+                         scale=0.48, anchor="midright", color=ui.mix(th.bad, "#FFFFFF", 0.4 * pulse),
+                         thickness=2)
+            ui.draw_progress_bar(canvas, (x + 24, y + 72, 316, 12), 1.0,
+                                 ui.mix(th.bad, "#000000", 0.55 - 0.3 * pulse))
+            ui.draw_text(canvas, "sign a letter to stop the bleeding!", (x + 24, y + 108), scale=0.45,
+                         color=th.bad, anchor="midleft", thickness=2)
+        elif r["state"] != "ACTIVE":
+            ui.draw_text(canvas, f"{r.get('word_time', 10):g}s at the start", (x + 340, y + 62),
+                         scale=0.45, anchor="midright", color=th.muted)
+            ui.draw_progress_bar(canvas, (x + 24, y + 72, 316, 12), 1.0, th.panel_hi)
+        else:
+            ui.draw_text(canvas, f"{me.get('fuse', 0):.1f}s", (x + 340, y + 62), scale=0.55,
+                         anchor="midright", color=col, thickness=2)
+            ui.draw_progress_bar(canvas, (x + 24, y + 72, 316, 12), frac, col, t=now,
+                                 effects=ui.Effects(glow_color=th.bad, glow_radius=10, pulse_speed=3)
+                                 if short and playing else None)
+        # who I'm targeting / who targets me
+        names = {p["player_id"]: p["name"] for p in r["players"]}
+        ty = y + 130 if over else y + 112
+        if me["alive"] and me["target_id"]:
+            ui.draw_text(canvas, f"TARGET: {names.get(me['target_id'], '?')}", (x + 24, ty),
+                         scale=0.45, color=th.bad, anchor="midleft")
+        hunters = [p["name"] for p in r["players"] if p["alive"] and p["target_id"] == me["player_id"]]
+        if hunters:
+            ui.draw_text(canvas, f"TARGETED BY {len(hunters)}: " + ", ".join(hunters[:3]),
+                         (x + 24, ty + 20), scale=0.42, color=th.warn, anchor="midleft")
+        # rank badge
+        self._rank_badge(canvas, rect, f"#{me['place']}" if me["alive"] else f"#{me['ko_rank']}",
+                         f"{r['alive_count']}/{r['total']} LEFT" if me["alive"] else "K.O.",
+                         th.accent2 if me["alive"] else th.bad)
+        # match pace + pressure (top centre)
+        if r["state"] != "ACTIVE" or r["countdown"] > 0:
+            return
+        cx = x + 360 + (w - 80 - 360) / 2
+        nxt = r.get("next_phase")
+        if nxt:
+            soon = nxt[0] <= 10
+            chip(canvas, f"refill {r['word_time']:g}s  >  {nxt[1]:g}s in {fmt_clock(nxt[0])}",
+                 (cx, y + 28), th.warn if soon else th.muted, th, now=now, pulse=soon)
+        else:
+            chip(canvas, f"refill {r['word_time']:g}s  (final speed)", (cx, y + 28), th.bad, th)
+        pin = r.get("pressure_in")
+        if pin is not None:
+            last = r.get("last_place") or []
+            dmg = r["rules"]["pressure"]
+            if me["player_id"] in last:
+                chip(canvas, f"YOU'RE LAST  -{dmg:g} in {pin:.0f}s", (cx, y + 62), th.bad, th,
+                     now=now, pulse=True, scale=0.5)
+            elif last:
+                who = ", ".join(names.get(pid, "?") for pid in last[:2])
+                chip(canvas, f"last: {who}  -{dmg:g} in {pin:.0f}s", (cx, y + 62), th.warn, th)
+            else:
+                chip(canvas, f"everyone level - last place hit in {pin:.0f}s", (cx, y + 62),
+                     th.muted, th)
+
+    def _draw_sprint_status(self, canvas, me, r, rect, now):
+        th = self.theme
+        x, y, w, h = rect
+        ui.draw_shape(canvas, "rounded_rect", (x + 12, y + 12, 340, 84), "#000000",
+                      border_radius=12, effects=ui.Effects(alpha=0.6))
+        left = r.get("time_left", 0.0)
+        hurry = r["state"] == "ACTIVE" and r["countdown"] <= 0 and left <= 10
+        col = ui.mix(th.bad, "#FFFFFF", 0.35 * (0.5 + 0.5 * math.sin(now * 8))) if hurry else th.text
+        ui.draw_text(canvas, "TIME LEFT", (x + 24, y + 26), scale=0.42, color=th.muted, anchor="midleft")
+        ui.draw_text(canvas, fmt_clock(left), (x + 24, y + 62), scale=1.3, color=col, anchor="midleft",
+                     thickness=3, font=ui.FONT_BOLD)
+        ui.draw_text(canvas, "WORDS", (x + 340, y + 26), scale=0.42, color=th.muted, anchor="midright")
+        ui.draw_text(canvas, str(me["words_done"]), (x + 340, y + 62), scale=1.3, color=th.accent,
+                     anchor="midright", thickness=3, font=ui.FONT_BOLD)
+        dur = r.get("duration") or 1
+        ui.draw_progress_bar(canvas, (x + 24, y + 86, 316, 5), left / dur, th.bad if hurry else th.accent)
+        self._rank_badge(canvas, rect, f"#{me['place']}", f"of {r['total']}", th.accent2)
+        if r["state"] != "ACTIVE" or r["countdown"] > 0:
+            return
+        ranked = sorted(r["players"], key=lambda p: p["place"])
+        cx = x + 360 + (w - 80 - 360) / 2
+        if ranked:
+            lead = ranked[0]
+            if lead["player_id"] == me["player_id"]:
+                ahead = lead["words_done"] - (ranked[1]["words_done"] if len(ranked) > 1 else 0)
+                chip(canvas, f"YOU LEAD  (+{ahead})" if ahead else "YOU LEAD  (tied)", (cx, y + 28),
+                     th.good, th)
+            else:
+                gap = lead["words_done"] - me["words_done"]
+                if gap:
+                    text = f"leader: {lead['name']}  {lead['words_done']} words  (you -{gap})"
+                elif me["place"] == 1:
+                    text = f"tied for the lead at {lead['words_done']} words"
+                else:
+                    text = f"leader: {lead['name']}  (same words, more letters)"
+                chip(canvas, text, (cx, y + 28), th.good if me["place"] == 1 else th.warn, th)
+        if hurry:
+            chip(canvas, f"FINAL {left:.0f} SECONDS", (cx, y + 62), th.bad, th, now=now, pulse=True,
+                 scale=0.5)
+
+    def _rank_badge(self, canvas, rect, big, small, color):
+        th = self.theme
+        x, y, w, h = rect
+        ui.draw_shape(canvas, "polygon", (x + w - 70, y + 12, 58, 58), color, sides=6,
+                      effects=ui.Effects(shadow_alpha=0.5, shadow_blur=8, shadow_offset=(0, 4)))
+        ui.draw_text(canvas, big, (x + w - 41, y + 41), scale=0.7, anchor="center", thickness=2,
+                     font=ui.FONT_BOLD)
+        ui.draw_text(canvas, small, (x + w - 41, y + 76), scale=0.4, anchor="midtop", color=th.muted)
+
+    def _draw_rules_card(self, canvas, r, rect):
+        th = self.theme
+        x, y, w, h = rect
+        lines = RULES_TEXT.get(r.get("mode", "survival"), [])
+        ch = 110 + 30 * len(lines)
+        cx, cy = x + w / 2, y + h / 2 - 20
+        ui.draw_shape(canvas, "rounded_rect", (cx - 330, cy - ch / 2, 660, ch), "#000000",
+                      border_radius=18, effects=ui.Effects(alpha=0.7))
+        ui.draw_text(canvas, (r.get("label") or "").upper(), (cx, cy - ch / 2 + 34), scale=1.0,
+                     anchor="center", color=th.accent, thickness=2, font=ui.FONT_BOLD)
+        for i, line in enumerate(lines):
+            ui.draw_text(canvas, line, (cx, cy - ch / 2 + 78 + i * 30), scale=0.5, anchor="center",
+                         color=th.text if i == 0 else th.muted, max_width=620, shadow=False)
+        ui.draw_text(canvas, "press Start Match (S) when everyone is in", (cx, cy + ch / 2 - 22),
+                     scale=0.5, anchor="center", color=th.good)
 
     def _draw_opponents(self, canvas, now):
         th = self.theme
@@ -555,13 +763,15 @@ class BattleHUD:
                          color=th.muted, anchor="center")
         for p, (idx, rect, detached) in zip(opp, rects):
             self.tiles.append((p, rect))
-            self._draw_tile(canvas, p, idx, rect, p["player_id"] == my_target,
-                            me is not None and p["target_id"] == me["player_id"] and p["alive"], now)
+            attacks = self.room.get("mode", "survival") == "survival"
+            self._draw_tile(canvas, p, idx, rect, attacks and p["player_id"] == my_target,
+                            attacks and me is not None and p["target_id"] == me["player_id"]
+                            and p["alive"], now)
 
     def _draw_target_glow(self, canvas, now):
         """Pulsing red neon ring around the tile I'm attacking (drawn every frame)."""
         me = self.me()
-        if not me or not me["target_id"]:
+        if not me or not me["target_id"] or (self.room or {}).get("mode") == "sprint":
             return
         for p, rect in self.tiles:
             if p["player_id"] == me["target_id"]:
@@ -597,10 +807,25 @@ class BattleHUD:
         if p.get("detected_sign"):
             ui.draw_text(canvas, p["detected_sign"], (x + w - 10, y + 16), scale=0.5,
                          anchor="midright", color=th.accent, thickness=2)
-        # mini HP bar + word
-        hp = p["hp"] / (self.room["rules"]["hp_start"] if self.room else 20)
-        ui.draw_progress_bar(canvas, (x + 8, y + h - 14, w - 16, 7), min(1.0, hp), th.bad,
-                             color_end=th.good)
+        # mini HP bar (survival) or word count (sprint) + word
+        r = self.room or {}
+        if r.get("mode") == "sprint":
+            stat = f"#{p['place']}   {p['words_done']} words"
+            ui.draw_shape(canvas, "pill", (x + 6, y + 30, ui.text_size(stat, 0.42)[0] + 18, 20),
+                          "#000000", effects=ui.Effects(alpha=0.6))
+            ui.draw_text(canvas, stat, (x + 15, y + 40), scale=0.42, anchor="midleft",
+                         color=th.accent, thickness=2, shadow=False)
+        else:
+            hp = p["hp"] / (r["rules"]["hp_start"] if r else 100)
+            ui.draw_progress_bar(canvas, (x + 8, y + h - 14, w - 16, 7), min(1.0, hp), th.bad,
+                                 color_end=th.good)
+            if p["alive"] and p["player_id"] in (r.get("last_place") or []):
+                ui.draw_shape(canvas, "pill", (x + 6, y + 30, 46, 18), th.bad)
+                ui.draw_text(canvas, "LAST", (x + 29, y + 39), scale=0.36, anchor="center",
+                             color="#FFFFFF", thickness=2, shadow=False)
+            elif p["alive"] and p.get("fuse", 1) <= 0 and r.get("state") == "ACTIVE":
+                ui.draw_text(canvas, "OVERTIME", (x + 8, y + 32), scale=0.36, color=th.bad,
+                             anchor="topleft", thickness=2)
         if p["sequence"] and p["alive"]:
             draw_word(canvas, p["sequence"], p["step_index"], (x + w / 2, y + h - 30),
                       0.55 if not small else 0.4, th, max_width=w - 16)

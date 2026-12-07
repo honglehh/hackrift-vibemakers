@@ -15,14 +15,14 @@ python -m venv .venv
 
 `main.py` opens the **Sign Off** main menu:
 
-- **Learn** opens the trainer (`game.py`) with hints. Close it or press ESC to return to the menu.
+- **Learn** runs the trainer with hints in the same window. Press ESC to return to the menu.
 - **Play Multiplayer**:
   - **Host a game** runs the server on your computer. Name the room and pick how many bots fill empty seats.
   - **Join a game** lists games hosted on your network. Click one to join, or type the host's IP.
 - **Play Solo (with bots)** is an offline battle against 1–9 bots, on Easy, Normal or Hard.
 - **Your name** is saved to `user_settings.json`.
 
-You can still run `game.py` directly for the trainer alone.
+Every mode runs in the one "Sign Off" window, with no extra windows opening or closing. You can still run `game.py` on its own for the trainer alone.
 
 On the first run, the game:
 
@@ -128,7 +128,38 @@ Everything is in `config.py`: thresholds, hold time, buffer length, camera size,
 
 ## Battle Royale (multiplayer)
 
-Up to 10 players spell words against each other, Tetris 99 style. Each word you finish attacks another player.
+Up to 10 players spell the same words against each other. When you host a game, or start Solo, you choose one of two match types.
+
+### Survival: last one standing
+
+- **Health and word timer.** You have **100 health** and a **word timer**.
+  - Each letter you sign adds **1.5 s** to the timer.
+  - Finishing a word **refills** it.
+- **The refill shrinks** as the match goes on. You get a warning 10 s before each drop:
+
+  | Match time | Refill |
+  | --- | --- |
+  | 0:00–2:00 | 10 s |
+  | 2:00–4:00 | 7 s |
+  | 4:00–6:00 | 5 s |
+  | after 6:00 | 4 s |
+
+- **Nobody dies suddenly.** When your timer hits 0 you go into **overtime**.
+  - You lose 8 health per second until you sign your next letter.
+  - The screen pulses red and says so.
+- **Words are attacks.** Each finished word hits your target for **8** and heals you **5**.
+- **Pressure.** Every 20 s, starting at 0:30, whoever is in **last place** takes **15** damage. Last place means the fewest words, then the fewest letters.
+  - A chip at the top shows who is last and when the next hit lands.
+  - Opponent tiles are tagged **LAST**.
+- At **0 health** you are K.O. and get your final placing. The last player standing wins.
+
+A 7-player match with Normal bots lasts about 3–4 minutes.
+
+### Sprint: most words in N minutes
+
+- Pick 1–10 minutes. Nobody is knocked out.
+- The leaderboard is live. Overtakes are announced ("UP TO #2!", "Ana passed you").
+- At the buzzer, the most words wins. Ties go to more letters, then to whoever got there first.
 
 The easiest way to play is through the menu (**Play Multiplayer**, then **Host** or **Join**).
 
@@ -148,21 +179,20 @@ You can also run everything from the command line:
 # terminal 2..n - one per player (same PC or another PC on the LAN)
 .\.venv\Scripts\python main.py --mode battle --name Ana
 .\.venv\Scripts\python main.py --mode battle --name Ben --server ws://192.168.1.20:8765
+# a 3-minute sprint server
+.\.venv\Scripts\python server.py --mode sprint --minutes 3
 # offline practice against local bots, no server needed
 .\.venv\Scripts\python main.py --mode solo --bots 3
+.\.venv\Scripts\python main.py --mode solo --match sprint --minutes 2
 ```
 
 - The server listens on `ws://0.0.0.0:8765`. Press **Start Match** (or **S**) in any client to begin. A 3 s countdown follows.
-- **HP is a timer.** You start with 20 s, and it drains 1 s per second.
-- **Scoring HP:**
-  - each confirmed letter adds 0.5 s;
-  - a finished word adds 4 s and **attacks** your target for 2.5 s of damage.
-- When your HP reaches 0 you are K.O. and get a placing (#N). The last player standing wins.
+- Before the match starts, every player sees a card explaining the rules of the chosen mode.
 - Words come from the `prompts` / `prompt_sequence` tables. The server queries them once per match with `ORDER BY RANDOM()`.
 
 | Input | Action |
 | --- | --- |
-| click an opponent tile, **1–9**, **TAB** | target that opponent (manual) |
+| click an opponent tile, **1–9**, **TAB** | target that opponent (manual, Survival only) |
 | **R** / **L** / **A**, or the target buttons | target mode: Random / Lowest HP / Attackers (last player who hit you) |
 | **M** / *Target:* button | cycle target modes |
 | **F2** / *Edit Layout* | layout editor (see below) |

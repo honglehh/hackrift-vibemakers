@@ -5,12 +5,26 @@
     python server.py --bots 9 --bot-speed 1.5   # faster bots
     python server.py --name "Ana's room"        # name shown in the LAN server browser
 
-Rules (Tetris 99 style, survival time = HP):
-  * everyone starts with 20.0 s of HP, draining 1.0 s every second;
-  * each validated letter +0.5 s; each completed word +4.0 s AND a 2.5 s
-    attack on your current target;
-  * at 0.0 s you are KO'd (alive=False, ko_rank = your final placing);
-    the last survivor wins (rank 1).
+    python server.py --mode sprint --minutes 3  # most words in 3 minutes
+
+Two match modes (picked by the host):
+
+SURVIVAL (default) - last one standing
+  * You have HEALTH (100) and a WORD TIMER. Each letter adds 1.5 s to the timer;
+    finishing a word refills it. The refill shrinks as the match goes on:
+    10 s for the first 2 minutes, then 7 s, then 5 s, then 4 s (announced 10 s ahead).
+  * An empty timer never kills you outright: you lose 8 health per second
+    ("overtime") until you sign your next letter.
+  * Finishing a word attacks your target (-8 health) and heals you (+5).
+  * PRESSURE: every 20 s (first at 0:30) whoever is in last place - fewest
+    words, then fewest letters - takes 15 damage. Everyone sees who is last.
+  * 0 health = K.O. (ko_rank = your final placing); the last survivor wins.
+
+SPRINT - most words in N minutes
+  * Nobody is knocked out. Each word scores; the leaderboard is live and
+    overtakes are announced. Highest word count at the buzzer wins
+    (ties: more letters, then who got there first).
+
 Target modes: random | lowest (HP) | attackers (whoever hit you recently) |
 player (an explicit target_id). All players race through the SAME words,
 queried from asl_game.db once per match (prompts + prompt_sequence).
@@ -46,11 +60,19 @@ from dataclasses import dataclass, field
 
 import config
 
-HP_START = 20.0
-HP_DRAIN_PER_SEC = 1.0
-LETTER_BONUS = 0.5
-WORD_BONUS = 4.0
-ATTACK_DAMAGE = 2.5
+SURVIVAL, SPRINT = "survival", "sprint"
+MATCH_MODES = (SURVIVAL, SPRINT)
+HP_START = 100.0                 # health
+WORD_TIME_PHASES = ((0.0, 10.0), (120.0, 7.0), (240.0, 5.0), (360.0, 4.0))  # (from s, refill)
+PHASE_WARNING = 10.0             # announce the next refill this many seconds ahead
+LETTER_TIME = 1.5                # each letter adds this to the word timer (up to the refill)
+OVERTIME_DPS = 8.0               # health lost per second while the word timer is empty
+ATTACK_DAMAGE = 8.0
+WORD_HEAL = 5.0
+PRESSURE_FIRST = 30.0            # first "last place takes damage" tick
+PRESSURE_EVERY = 20.0
+PRESSURE_DAMAGE = 15.0
+SPRINT_SECONDS = 120.0
 COUNTDOWN_SECONDS = 3.0
 ATTACKER_MEMORY_SECONDS = 10.0
 BROADCAST_HZ = 12
@@ -71,6 +93,10 @@ class Player:
     name: str
     is_bot: bool = False
     hp: float = HP_START
+    fuse: float = 0.0              # word timer (survival)
+    fuse_max: float = 0.0          # its value at the last refill (for the ring)
+    place: int = 1                 # live standing
+    last_word_at: float = 0.0      # sprint tie-break
     score: int = 0
     word_index: int = 0
     step_index: int = 0
@@ -135,7 +161,12 @@ class Room:
     one asyncio task."""
 
     def __init__(self, words_provider=load_match_words, poses=None, bots=0, bot_speed=1.0,
-                 rng=None, countdown=COUNTDOWN_SECONDS):
+                 rng=None, countdown=COUNTDOWN_SECONDS, mode=SURVIVAL, duration=SPRINT_SECONDS):
+        self.mode = mode if mode in MATCH_MODES else SURVIVAL
+        self.duration = float(duration)
+        self.next_pressure_at = 0.0
+        self.phase_index = 0
+        self._announced: set = set()
         self.words_provider = words_provider
         self.poses = poses if poses is not None else {}
         self.rng = rng or random.Random()
@@ -193,6 +224,68 @@ class Room:
         if len(self.events) > 64:
             self.events = self.events[-64:]
 
+    # -- settings
+    def configure(self, mode=None, duration=None) -> bool:
+        """Change the match mode between matches (not while one is running)."""
+        if self.state == ACTIVE:
+            return False
+        if mode in MATCH_MODES:
+            self.mode = mode
+        if duration:
+            self.duration = float(max(30.0, min(600.0, duration)))
+        return True
+
+    def settings_label(self) -> str:
+        if self.mode == SPRINT:
+            m = self.duration / 60
+            return f"Sprint {m:g} min"
+        return "Survival"
+
+    # -- clocks
+    def elapsed(self, now: float) -> float:
+        """Seconds since GO (0 during the countdown)."""
+        return max(0.0, now - self.countdown_until) if self.state != WAITING else 0.0
+
+    def word_time(self, now: float) -> float:
+        t, cur = self.elapsed(now), WORD_TIME_PHASES[0][1]
+        for start, refill in WORD_TIME_PHASES:
+            if t >= start:
+                cur = refill
+        return cur
+
+    def next_phase(self, now: float):
+        """(seconds until the refill shrinks, new refill) or None in the last phase."""
+        t = self.elapsed(now)
+        for start, refill in WORD_TIME_PHASES:
+            if start > t:
+                return start - t, refill
+        return None
+
+    def time_left(self, now: float) -> float:
+        if self.mode != SPRINT or self.state == WAITING:
+            return 0.0
+        end = self.finished_at if self.state == FINISHED else now
+        return max(0.0, self.duration - max(0.0, end - self.countdown_until))
+
+    def standings(self, players=None) -> list:
+        """Best first. Survival: alive first, then words, letters, health.
+        Sprint: words, letters, who got there first."""
+        ps = list(players if players is not None else self.players.values())
+        if self.mode == SPRINT:
+            return sorted(ps, key=lambda p: (-p.words_done, -p.letters_done, p.last_word_at, p.id))
+        return sorted(ps, key=lambda p: (not p.alive, p.ko_rank or 0, -p.words_done,
+                                         -p.letters_done, -p.hp, p.id))
+
+    def last_place(self) -> list:
+        """Alive players tied for last (empty if everyone is level)."""
+        alive = self.alive_players()
+        if len(alive) < 2:
+            return []
+        key = lambda p: (p.words_done, p.letters_done)   # noqa: E731
+        low = min(key(p) for p in alive)
+        lows = [p for p in alive if key(p) == low]
+        return [] if len(lows) == len(alive) else lows
+
     # -- match flow
     def start(self, now: float) -> bool:
         if self.state == ACTIVE:
@@ -204,8 +297,13 @@ class Room:
         self.started_at = now
         self.countdown_until = now + self.countdown
         self.winner_id = None
+        self.next_pressure_at = self.countdown_until + PRESSURE_FIRST
+        self.phase_index = 0
+        self._announced = set()
         for p in self.players.values():
             p.hp, p.score, p.word_index, p.step_index = HP_START, 0, 0, 0
+            p.fuse = p.fuse_max = WORD_TIME_PHASES[0][1]
+            p.place, p.last_word_at = 1, 0.0
             p.alive, p.ko_rank, p.target_id = True, None, None
             p.attackers.clear()
             p.letters_done = p.words_done = p.kos = 0
@@ -213,7 +311,7 @@ class Room:
                 p.next_action_at = self.countdown_until + self.rng.uniform(*p.bot_letter_time)
         for p in self.players.values():
             p.target_id = self.resolve_target(p, now)
-        self._event(type="start", match=self.match_no, countdown=self.countdown)
+        self._event(type="start", match=self.match_no, countdown=self.countdown, mode=self.mode)
         return True
 
     def in_countdown(self, now) -> bool:
@@ -229,28 +327,33 @@ class Room:
                 or word_index != p.word_index or step_index != p.step_index):
             return False
         word = self.word_for(p)
+        refill = self.word_time(now)
         p.step_index += 1
         p.letters_done += 1
-        p.hp += LETTER_BONUS
         p.score += 10
+        if self.mode == SURVIVAL:
+            p.fuse = min(max(p.fuse, 0.0) + LETTER_TIME, max(p.fuse, refill))
         if p.step_index >= len(word["seq"]):
-            p.hp += WORD_BONUS
             p.score += 50 + 10 * len(word["seq"])
             p.words_done += 1
             p.word_index += 1
             p.step_index = 0
-            self._attack(p, now)
+            p.last_word_at = now
+            self._event(type="word", player=p.id, words=p.words_done)
+            if self.mode == SURVIVAL:
+                p.fuse = p.fuse_max = refill
+                p.hp = min(HP_START, p.hp + WORD_HEAL)
+                self._attack(p, now)
+        self._update_places(now)
         return True
 
     def _attack(self, attacker: Player, now: float) -> None:
         target = self.players.get(self.resolve_target(attacker, now) or "")
         if target is None or not target.alive:
             return
-        target.hp -= ATTACK_DAMAGE
         target.attackers[attacker.id] = now
         self._event(type="attack", **{"from": attacker.id}, to=target.id, damage=ATTACK_DAMAGE)
-        if target.hp <= 0:
-            self._ko(target, now, by=attacker)
+        self._damage(target, ATTACK_DAMAGE, now, by=attacker)
         if attacker.target_mode == "random":      # Tetris 99: random re-rolls after an attack
             attacker.target_id = None
         attacker.target_id = self.resolve_target(attacker, now)
@@ -285,6 +388,30 @@ class Room:
             return p.target_id
         return self.rng.choice(sorted(ids))
 
+    def _update_places(self, now: float) -> None:
+        """Recompute live standings; announce when someone climbs past others."""
+        before = {p.id: p.place for p in self.players.values()}
+        # live places: level players share a place (1 + how many are strictly ahead)
+        key = (lambda p: (p.words_done, p.letters_done)) if self.mode == SPRINT else             (lambda p: (p.alive, -(p.ko_rank or 0), p.words_done, p.letters_done))
+        keys = {p.id: key(p) for p in self.players.values()}
+        for p in self.players.values():
+            p.place = 1 + sum(1 for k in keys.values() if k > keys[p.id])
+        for p in self.players.values():
+            if not p.alive or p.id not in before:
+                continue
+            # passed = was ahead of p (or level with p, once both had started) and is now behind
+            passed = [o.id for o in self.players.values()
+                      if o.id != p.id and o.alive and o.id in before and o.place > p.place
+                      and (before[o.id] < before[p.id]
+                           or (before[o.id] == before[p.id] and o.letters_done > 0))]
+            if passed:
+                self._event(type="overtake", player=p.id, place=p.place, passed=passed)
+
+    def _damage(self, p: Player, amount: float, now: float, by: Player | None = None) -> None:
+        p.hp -= amount
+        if p.hp <= 0:
+            self._ko(p, now, by)
+
     def _ko(self, p: Player, now: float, by: Player | None) -> None:
         if not p.alive:
             return
@@ -296,7 +423,7 @@ class Room:
         self._event(type="ko", player=p.id, by=by.id if by else None, rank=p.ko_rank)
 
     def tick(self, now: float, dt: float) -> None:
-        """Advance the match by dt seconds (HP drain, bots, KOs, end of match)."""
+        """Advance the match by dt seconds (timers, pressure, bots, KOs, end of match)."""
         if self.state != ACTIVE:
             return
         for p in self.players.values():
@@ -304,25 +431,59 @@ class Room:
                 self._animate_bot(p, now)
         if self.in_countdown(now):
             return
-        for p in self.players.values():
-            if p.alive:
-                p.hp -= HP_DRAIN_PER_SEC * dt
-        for p in sorted(self.alive_players(), key=lambda p: p.hp):
-            if p.hp <= 0:
-                self._ko(p, now, by=None)
+        if self.mode == SURVIVAL:
+            self._tick_survival(now, dt)
         for p in list(self.players.values()):
-            if p.is_bot and p.alive and now >= p.next_action_at:
+            if p.is_bot and p.alive and now >= p.next_action_at and self.state == ACTIVE:
                 self._bot_act(p, now)
         for p in self.alive_players():
             p.target_id = self.resolve_target(p, now)
+        self._update_places(now)
+        if self.mode == SPRINT:
+            if self.elapsed(now) >= self.duration:
+                self._finish(now)
+            return
         alive = self.alive_players()
         if len(alive) <= 1 and (len(self.players) > 1 or not alive):
+            self._finish(now)
+
+    def _tick_survival(self, now: float, dt: float) -> None:
+        # refill shrinks: announce ahead, then when it happens
+        nxt = self.next_phase(now)
+        idx = sum(1 for start, _ in WORD_TIME_PHASES if self.elapsed(now) >= start) - 1
+        if idx != self.phase_index:
+            self.phase_index = idx
+            self._event(type="phase", word_time=self.word_time(now))
+        elif nxt and nxt[0] <= PHASE_WARNING and (idx + 1) not in self._announced:
+            self._announced.add(idx + 1)
+            self._event(type="phase_soon", phase=idx + 1, word_time=nxt[1], seconds=PHASE_WARNING)
+        for p in self.alive_players():
+            if p.fuse > 0:
+                p.fuse = max(0.0, p.fuse - dt)
+            else:                                   # overtime: bleed, never instant death
+                self._damage(p, OVERTIME_DPS * dt, now)
+        if now >= self.next_pressure_at:
+            self.next_pressure_at += PRESSURE_EVERY
+            losers = self.last_place()
+            if losers:
+                self._event(type="pressure", players=[p.id for p in losers], damage=PRESSURE_DAMAGE)
+                for p in losers:
+                    self._damage(p, PRESSURE_DAMAGE, now)
+
+    def _finish(self, now: float) -> None:
+        self.state = FINISHED
+        self.finished_at = now
+        ranked = self.standings()
+        if self.mode == SPRINT:
+            for i, p in enumerate(ranked, start=1):
+                p.ko_rank = p.place = i
+            self.winner_id = ranked[0].id if ranked else None
+        else:
+            alive = self.alive_players()
             if alive:
-                alive[0].ko_rank = 1
+                alive[0].ko_rank = alive[0].place = 1
                 self.winner_id = alive[0].id
-            self.state = FINISHED
-            self.finished_at = now
-            self._event(type="finish", winner=self.winner_id)
+        self._event(type="finish", winner=self.winner_id)
 
     # -- bots
     def _bot_act(self, p: Player, now: float) -> None:
@@ -363,6 +524,8 @@ class Room:
             players.append({
                 "player_id": p.id, "name": p.name, "is_bot": p.is_bot,
                 "hp": round(max(p.hp, 0.0), 2), "score": p.score, "alive": p.alive,
+                "fuse": round(p.fuse, 2), "fuse_max": p.fuse_max, "place": p.place,
+                "letters_done": p.letters_done,
                 "ko_rank": p.ko_rank, "word_index": p.word_index, "step_index": p.step_index,
                 "current_word": word["text"], "sequence": word["seq"],
                 "detected_sign": p.detected_sign, "target_id": p.target_id,
@@ -370,12 +533,22 @@ class Room:
                 "thumb": p.thumb if include_thumbs else None, "skeleton": p.skeleton,
                 "connected": p.connected,
             })
+        nxt = self.next_phase(now) if self.state == ACTIVE else None
+        active = self.state == ACTIVE and not self.in_countdown(now)
         return {"type": "room", "state": self.state, "match": self.match_no,
+                "mode": self.mode, "duration": self.duration, "label": self.settings_label(),
+                "elapsed": round(self.elapsed(now), 2), "time_left": round(self.time_left(now), 2),
+                "word_time": self.word_time(now),
+                "next_phase": [round(nxt[0], 2), nxt[1]] if nxt else None,
+                "pressure_in": round(max(0.0, self.next_pressure_at - now), 2)
+                if active and self.mode == SURVIVAL else None,
+                "last_place": [p.id for p in self.last_place()] if self.mode == SURVIVAL else [],
                 "countdown": round(max(0.0, self.countdown_until - now), 2) if self.state == ACTIVE else 0,
                 "winner_id": self.winner_id, "alive_count": len(self.alive_players()),
                 "total": len(self.players), "players": players, "events": list(self.events),
-                "rules": {"hp_start": HP_START, "drain": HP_DRAIN_PER_SEC, "letter": LETTER_BONUS,
-                          "word": WORD_BONUS, "attack": ATTACK_DAMAGE}}
+                "rules": {"hp_start": HP_START, "letter_time": LETTER_TIME, "overtime": OVERTIME_DPS,
+                          "attack": ATTACK_DAMAGE, "heal": WORD_HEAL, "pressure": PRESSURE_DAMAGE,
+                          "pressure_every": PRESSURE_EVERY}}
 
 
 # ----------------------------------------------------------------------------- network
@@ -410,7 +583,8 @@ class GameServer:
         return {"game": "signoff", "v": 1, "id": self.server_id, "name": self.name,
                 "port": self.port, "state": r.state, "humans": len(r.humans()),
                 "bots": sum(p.is_bot for p in r.players.values()),
-                "total": len(r.players), "max": MAX_PLAYERS}
+                "total": len(r.players), "max": MAX_PLAYERS, "mode": r.mode,
+                "label": r.settings_label()}
 
     def log(self, *a):
         if self.verbose:
@@ -530,8 +704,10 @@ class BackgroundServer:
     """
 
     def __init__(self, bots=0, bot_speed=1.0, port=DEFAULT_PORT, name=None, host="0.0.0.0",
-                 discovery_port=DISCOVERY_PORT, verbose=True, room=None):
-        self.room = room or Room(bots=bots, bot_speed=bot_speed, poses=load_canonical_poses())
+                 discovery_port=DISCOVERY_PORT, verbose=True, room=None, mode=SURVIVAL,
+                 duration=SPRINT_SECONDS):
+        self.room = room or Room(bots=bots, bot_speed=bot_speed, poses=load_canonical_poses(),
+                                 mode=mode, duration=duration)
         self.gs = GameServer(self.room, host, port, verbose=verbose, name=name,
                              discovery_port=discovery_port)
         self.error: str | None = None
@@ -597,11 +773,15 @@ def main():
     ap.add_argument("--no-discovery", action="store_true", help="don't answer LAN discovery")
     ap.add_argument("--bots", type=int, default=0, choices=range(0, 10), metavar="0-9")
     ap.add_argument("--bot-speed", type=float, default=1.0, help=">1 = faster bots")
+    ap.add_argument("--mode", choices=MATCH_MODES, default=SURVIVAL,
+                    help="survival: last one standing | sprint: most words in --minutes")
+    ap.add_argument("--minutes", type=float, default=SPRINT_SECONDS / 60, help="sprint length")
     args = ap.parse_args()
     if not config.DB_PATH.exists():
         import init_db
         init_db.create()
-    room = Room(bots=args.bots, bot_speed=args.bot_speed, poses=load_canonical_poses())
+    room = Room(bots=args.bots, bot_speed=args.bot_speed, poses=load_canonical_poses(),
+                mode=args.mode, duration=args.minutes * 60)
     try:
         print(f"Friends on your network can join at ws://{lan_ip()}:{args.port}")
         asyncio.run(GameServer(room, args.host, args.port, name=args.name,

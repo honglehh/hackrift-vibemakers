@@ -16,8 +16,6 @@ the menu when you close it. ESC goes back a screen (quits from MAIN).
 from __future__ import annotations
 
 import math
-import subprocess
-import sys
 import time
 
 import cv2
@@ -55,6 +53,8 @@ class ServerCard(ui.UIButton):
         ui.draw_text(canvas, inf.get("name", "?"), (x + 22, y + 12), scale=0.72, thickness=2,
                      max_width=w - 420)
         where = "on this computer" if inf.get("local") else f"{inf['host']}:{inf.get('port')}"
+        if inf.get("label"):
+            where += f"   |   {inf['label']}"
         ui.draw_text(canvas, where, (x + 22, y + 44), scale=0.48, color=th.muted, shadow=False)
         humans, bots = inf.get("humans", 0), inf.get("bots", 0)
         who = f"{humans} player{'s' if humans != 1 else ''}" + (f" + {bots} bots" if bots else "")
@@ -79,7 +79,8 @@ class Menu:
         self.pending = None               # action to run after the event callback returns
         self.running = True
         self.message = ("", self.theme.muted, 0.0)
-        self.bots = {"host": 0, "solo": 3}
+        self.bots = {"host": 0, "solo": 3, "minutes": 2}   # stepper values
+        self.match_mode = "survival"
         self.difficulty = 1
         self.scanner = None
         self._cards_key = None
@@ -128,6 +129,7 @@ class Menu:
 
     # ------------------------------------------------------------------ screens
     def show(self, screen):
+        room_text = self.ui.get("room").text if self.ui.get("room") is not None else None
         if self.scanner is not None and screen != "join":
             self.scanner.stop()
             self.scanner = None
@@ -154,10 +156,11 @@ class Menu:
                          color=th.accent2, scale=0.85)
             self._button("back", "Back", (60, 640, 160, 50), ("screen", "main"), scale=0.6)
         elif screen == "host":
-            self.ui.add(ui.UITextInput("room", f"{self.name}'s room", (380, 250, 520, 56),
+            self.ui.add(ui.UITextInput("room", room_text or f"{self.name}'s room", (380, 222, 520, 52),
                                        max_len=28, label="ROOM NAME (shown to friends)"))
-            self._stepper("host", 520, 370, 0, 9)
-            self._button("go", "Start hosting", (440, 480, 400, 70), ("host",), primary=True,
+            self._match_controls(320)
+            self._steppers("host", 0, 9, 468)
+            self._button("go", "Start hosting", (440, 548, 400, 60), ("host",), primary=True,
                          scale=0.8, icon=">")
             self._button("back", "Back", (60, 640, 160, 50), ("screen", "multi"), scale=0.6)
         elif screen == "join":
@@ -171,14 +174,50 @@ class Menu:
             self._button("refresh", "Refresh", (930, 620, 150, 52), ("refresh",), scale=0.58)
             self._button("back", "Back", (60, 620, 150, 52), ("screen", "multi"), scale=0.6)
         elif screen == "solo":
-            self._stepper("solo", 520, 280, 1, 9)
+            self._match_controls(222)
+            self._steppers("solo", 1, 9, 370)
             for i, (label, _) in enumerate(DIFFICULTY):
-                b = self._button(f"diff{i}", label, (370 + i * 186, 420, 170, 52), ("diff", i),
+                b = self._button(f"diff{i}", label, (370 + i * 186, 478, 170, 48), ("diff", i),
                                  scale=0.6, shape="rounded_rect")
                 b.toggle = True
-            self._button("go", "Start", (440, 520, 400, 70), ("solo",), color=th.good, scale=0.85,
+            self._button("go", "Start", (440, 556, 400, 64), ("solo",), color=th.good, scale=0.85,
                          icon=">")
             self._button("back", "Back", (60, 640, 160, 50), ("screen", "main"), scale=0.6)
+
+    def _match_controls(self, y):
+        """Survival / Sprint toggle row (the description is drawn in draw_match_info)."""
+        for i, (mode, label) in enumerate((("survival", "Survival"), ("sprint", "Sprint"))):
+            b = self._button(f"match_{mode}", label, (430 + i * 220, y, 200, 48), ("match", mode),
+                             scale=0.62, shape="rounded_rect")
+            b.toggle = True
+            b.on = self.match_mode == mode
+
+    def _steppers(self, key, lo, hi, y):
+        """Bot count, plus minutes for a sprint."""
+        if self.match_mode == "sprint":
+            self._stepper(key, 330, y, lo, hi)
+            self._stepper("minutes", 718, y, 1, 10)
+        else:
+            self._stepper(key, 520, y, lo, hi)
+
+    def match_settings(self) -> dict:
+        return {"mode": self.match_mode, "duration": 60.0 * self.bots["minutes"]}
+
+    def draw_match_info(self, c, y, key, label):
+        th = self.theme
+        ui.draw_text(c, "MATCH TYPE", (W / 2, y - 16), scale=0.45, anchor="center", color=th.muted,
+                     shadow=False)
+        if self.match_mode == "sprint":
+            desc = f"Most words in {self.bots['minutes']} min wins - nobody gets knocked out"
+        else:
+            desc = "Last one standing - word timer shrinks 10s > 7s > 5s, last place takes damage"
+        ui.draw_text(c, desc, (W / 2, y + 72), scale=0.5, anchor="center", color=th.text, shadow=False)
+        sy = y + 148
+        if self.match_mode == "sprint":
+            self.draw_stepper(c, key, 330, sy, label)
+            self.draw_stepper(c, "minutes", 718, sy, "MINUTES")
+        else:
+            self.draw_stepper(c, key, 520, sy, label)
 
     def _save_name(self):
         _ = self.name
@@ -198,6 +237,9 @@ class Menu:
             self.bots[key] = max(lo, min(hi, self.bots[key] + d))
         elif kind == "diff":
             self.difficulty = action[1]
+        elif kind == "match":
+            self.match_mode = action[1]
+            self.show(self.screen)              # rebuild: sprint adds a minutes stepper
         elif kind == "refresh":
             if self.scanner:
                 self.scanner.refresh()
@@ -206,8 +248,10 @@ class Menu:
             self.launch_learn()
         elif kind == "solo":
             from multiplayer_ui import LocalClient
+            ms = self.match_settings()
             client = LocalClient(self.name, bots=self.bots["solo"],
-                                 bot_speed=DIFFICULTY[self.difficulty][1])
+                                 bot_speed=DIFFICULTY[self.difficulty][1],
+                                 match_mode=ms["mode"], duration=ms["duration"])
             self.play(client, mode="solo")
         elif kind == "host":
             self.host_game()
@@ -222,15 +266,38 @@ class Menu:
                 self.join(url, addr)
 
     def launch_learn(self):
-        """Run the trainer (game.py) in its own window, then come back."""
+        """Run Learn mode (game.LearnSession) inside the menu window, then come back."""
+        import game
         self.draw_busy("Opening Learn mode...")
-        cv2.destroyWindow(WINDOW)
-        cv2.waitKey(1)
+        game.S = ui.render_scale()                 # same pixel density as the menu
+        cv2.setMouseCallback(WINDOW, lambda *a: None)   # Learn mode is keyboard-only
+        session = None
         try:
-            subprocess.run([sys.executable, str(config.ROOT / "game.py"),
-                            "--camera", str(self.camera_index)], cwd=str(config.ROOT))
+            session = game.LearnSession(self.camera_index)
+            while session.running:
+                frame = game.surface_to_bgr(session.frame(time.perf_counter()))
+                cv2.imshow(WINDOW, frame)
+                key = cv2.waitKeyEx(1)
+                if cv2.getWindowProperty(WINDOW, cv2.WND_PROP_VISIBLE) < 1:
+                    self.running = False             # window closed: quit the app
+                    break
+                mapped = game.cv_key_to_pygame(key)
+                if mapped is None:
+                    continue
+                k, shift = mapped
+                if k == game.pygame.K_F11:
+                    full = cv2.getWindowProperty(WINDOW, cv2.WND_PROP_FULLSCREEN) == cv2.WINDOW_FULLSCREEN
+                    cv2.setWindowProperty(WINDOW, cv2.WND_PROP_FULLSCREEN,
+                                          cv2.WINDOW_NORMAL if full else cv2.WINDOW_FULLSCREEN)
+                else:
+                    session.key(k, shift)
+        except Exception as exc:  # noqa: BLE001 - show it and stay in the menu
+            self.say(f"Learn mode error: {exc}", self.theme.bad, 8)
         finally:
-            self.open()
+            if session is not None:
+                session.close()
+            if self.running:
+                self.open()                          # re-attach the menu's mouse handler
 
     def host_game(self):
         import server
@@ -238,7 +305,9 @@ class Menu:
         room_name = (self.ui.get("room").text.strip() if self.ui.get("room") else "") or \
             f"{self.name}'s room"
         self.draw_busy("Starting server...")
-        srv = server.BackgroundServer(bots=self.bots["host"], name=room_name).start()
+        ms = self.match_settings()
+        srv = server.BackgroundServer(bots=self.bots["host"], name=room_name, mode=ms["mode"],
+                                      duration=ms["duration"]).start()
         if srv.error:
             srv.stop()
             msg = "Port 8765 is already in use - is another game being hosted on this PC?" \
@@ -357,15 +426,15 @@ class Menu:
                          anchor="center", color=th.muted, shadow=False)
         elif self.screen == "host":
             self.title(c, "Host a game", "Your computer runs the match - keep this window open")
-            self.draw_stepper(c, "host", 520, 370, "BOTS TO FILL EMPTY SEATS")
+            self.draw_match_info(c, 320, "host", "BOTS TO FILL EMPTY SEATS")
             import server
             ip = server.lan_ip()
             ui.draw_text(c, f"Friends join from the Join list, or by typing  {ip}",
-                         (W / 2, 590), scale=0.55, anchor="center", color=th.muted, shadow=False)
+                         (W / 2, 632), scale=0.5, anchor="center", color=th.muted, shadow=False)
         elif self.screen == "solo":
             self.title(c, "Play Solo", "Offline battle against bots - no network needed")
-            self.draw_stepper(c, "solo", 520, 280, "NUMBER OF BOTS")
-            ui.draw_text(c, "BOT DIFFICULTY", (W / 2, 400), scale=0.45, anchor="center",
+            self.draw_match_info(c, 222, "solo", "NUMBER OF BOTS")
+            ui.draw_text(c, "BOT DIFFICULTY", (W / 2, 462), scale=0.45, anchor="center",
                          color=th.muted, shadow=False)
             for i in range(len(DIFFICULTY)):
                 self.ui.get(f"diff{i}").on = i == self.difficulty

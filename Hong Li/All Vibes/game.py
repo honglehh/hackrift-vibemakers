@@ -4,7 +4,7 @@
 
 Keys: SPACE skip prompt | 1/2/3 difficulty, 0 any | M mixed, L letters, W words
       H always show tip | D debug (top-3 probabilities) | I swap left/right hand label
-      F11 fullscreen | ESC quit
+      F11 fullscreen | ESC exit (back to the menu when started from main.py)
 
 Developer mode (F12 or --dev; removed when config.DEV_TOOLS_AVAILABLE = False):
       LEFT/RIGHT pick letter (incl. NONE) | R record samples | DEL twice: clear
@@ -708,7 +708,7 @@ class Game:
             self.draw_dev_panel(surf, fonts, tip_r, now)
             text(surf, fonts.s, "DEVELOPER MODE  (scores paused)", (px, 638), ACCENT)
             text(surf, fonts.s, "Recordings are saved in asl_game.db", (px, 662), MUTED)
-            text(surf, fonts.s, "H hints  D debug  I swap hand  ESC quit", (px, 686), MUTED)
+            text(surf, fonts.s, "H hints  D debug  I swap hand  ESC exit", (px, 686), MUTED)
             return
         struggling = target and (now - self.letter_started) > config.STRUGGLE_SECONDS
         card(surf, tip_r, (44, 38, 20) if struggling else CARD)
@@ -726,13 +726,12 @@ class Game:
         mode = self.mode or "mixed"
         text(surf, fonts.s, f"level: {diff}  |  mode: {mode}", (px, 638), TEXT)
         text(surf, fonts.s, "SPACE skip   1-3/0 level   M/L/W mode", (px, 662), MUTED)
-        text(surf, fonts.s, "H hints  D debug  I swap hand  F11  ESC quit", (px, 686), MUTED)
+        text(surf, fonts.s, "H hints  D debug  I swap hand  F11  ESC exit", (px, 686), MUTED)
 
 
 # --------------------------------------------------------------------------- main
-def handle_dev_key(game: Game, event, now) -> bool:
-    """Developer-mode keys. Returns True if the key was consumed."""
-    k = event.key
+def handle_dev_key(game: Game, k: int, shift: bool, now) -> bool:
+    """Developer-mode keys (pygame key codes). Returns True if the key was consumed."""
     recording = bool(game.worker and game.worker._rec_label is not None)
     if k == pygame.K_ESCAPE and recording:
         game.worker.cancel_recording()
@@ -747,7 +746,7 @@ def handle_dev_key(game: Game, event, now) -> bool:
     elif k in (pygame.K_DELETE, pygame.K_BACKSPACE):
         game.dev_clear(now)
     elif k == pygame.K_f:
-        game.dev_set_reference(restore_default=bool(event.mod & pygame.KMOD_SHIFT))
+        game.dev_set_reference(restore_default=shift)
     elif k in (pygame.K_RETURN, pygame.K_KP_ENTER):
         game.dev_retrain()
     elif k == pygame.K_SPACE:
@@ -766,6 +765,140 @@ def ensure_assets():
         subprocess.run([sys.executable, str(config.ROOT / "train_model.py")], check=True)
 
 
+class LearnSession:
+    """Learn mode as an embeddable screen: it owns the Game and the camera thread and
+    draws each frame into an offscreen pygame Surface, so any window can host it
+    (the pygame window below, or the Sign Off menu's OpenCV window).
+
+        sess = LearnSession(camera_index=0)
+        while sess.running:
+            surf = sess.frame(time.perf_counter())      # canvas, sc(W) x sc(H)
+            ...show it...; sess.key(pygame_key, shift)  # on key presses
+        sess.close()
+    """
+
+    def __init__(self, camera_index=config.CAMERA_INDEX, difficulty=None, mode="mixed", dev=False):
+        if not pygame.font.get_init():
+            pygame.font.init()
+        args = argparse.Namespace(camera=camera_index, difficulty=difficulty, mode=mode)
+        self.game = Game(args)
+        self.classifier = SignClassifier()
+        min_conf = {k: s.min_confidence for k, s in self.game.signs.items()}
+        self.fonts = Fonts()
+        self.canvas = pygame.Surface((sc(W), sc(H)))
+        self.worker = VisionWorker(camera_index, self.classifier, min_conf)
+        self.worker.start()
+        self.game.worker = self.worker
+        self.running = True
+        self._dev_pending = bool(dev)
+
+    def frame(self, now) -> "pygame.Surface":
+        g, worker, surf, fonts = self.game, self.worker, self.canvas, self.fonts
+        if not worker.ready.is_set():
+            surf.fill(BG)
+            text(surf, fonts.l, "Starting camera + hand tracker...", (W // 2, H // 2), TEXT, "center")
+            text(surf, fonts.s, "ESC to go back", (W // 2, H // 2 + 46), MUTED, "center")
+            return surf
+        if self._dev_pending:
+            self._dev_pending = False
+            g.toggle_dev()
+        if worker.error:
+            surf.fill(BG)
+            text(surf, fonts.l, "Camera / tracker error", (W // 2, H // 2 - 40), BAD, "center")
+            text(surf, fonts.m, worker.error, (W // 2, H // 2 + 10), TEXT, "center")
+            text(surf, fonts.s, "Press ESC to go back. Try --camera 1 if you have several cameras.",
+                 (W // 2, H // 2 + 50), MUTED, "center")
+            return surf
+        events = []
+        while not worker.events.empty():
+            events.append(worker.events.get_nowait())
+        snap = worker.latest()
+        g.dev_poll()
+        g.update(snap, events, now)
+        tgt = g.target
+        worker.trail_letter = tgt if tgt in ("J", "Z") else None
+        g.draw(surf, fonts, snap, now)
+        return surf
+
+    def key(self, k: int, shift: bool = False, now=None) -> None:
+        """Handle a key press (pygame key code). ESC sets running = False."""
+        g, worker = self.game, self.worker
+        now = time.perf_counter() if now is None else now
+        if k == pygame.K_F12 and config.DEV_TOOLS_AVAILABLE:
+            if worker.ready.is_set():
+                g.toggle_dev()
+            return
+        if g.dev and worker.ready.is_set() and handle_dev_key(g, k, shift, now):
+            return
+        if k == pygame.K_ESCAPE:
+            self.running = False
+        elif not worker.ready.is_set():
+            return
+        elif k == pygame.K_SPACE:
+            g.skip()
+        elif k in (pygame.K_0, pygame.K_1, pygame.K_2, pygame.K_3):
+            g.difficulty = None if k == pygame.K_0 else int(chr(k))
+            g.next_prompt()
+        elif k in (pygame.K_m, pygame.K_l, pygame.K_w):
+            g.mode = {pygame.K_m: None, pygame.K_l: "alphabet", pygame.K_w: "word"}[k]
+            g.next_prompt()
+        elif k == pygame.K_h:
+            g.show_tip_always = not g.show_tip_always
+        elif k == pygame.K_d:
+            g.debug = not g.debug
+        elif k == pygame.K_i:
+            # Read per frame by the tracker; takes effect immediately.
+            config.SWAP_HANDEDNESS = not config.SWAP_HANDEDNESS
+            config.save_user_settings()
+            g.flash = ("Left/right hand labels swapped (saved)", WARN, now + 1.2)
+        elif k == pygame.K_v:
+            # Read every frame by the J/Z recogniser; takes effect immediately.
+            config.REVERSE_STROKES = not config.REVERSE_STROKES
+            config.save_user_settings()
+            worker.dynamic.reset()
+            g.flash = ("J/Z drawing direction flipped (saved)", WARN, now + 1.2)
+
+    def close(self) -> None:
+        self.running = False
+        self.worker.stop()
+        self.worker.join(timeout=2)
+
+
+# cv2.waitKeyEx codes (Windows, then GTK/X11) -> pygame keys, for hosting in OpenCV
+_CV_SPECIAL = {
+    27: pygame.K_ESCAPE, 13: pygame.K_RETURN, 10: pygame.K_RETURN, 32: pygame.K_SPACE,
+    8: pygame.K_BACKSPACE, 9: pygame.K_TAB,
+    0x250000: pygame.K_LEFT, 0x260000: pygame.K_UP, 0x270000: pygame.K_RIGHT,
+    0x280000: pygame.K_DOWN, 0x2E0000: pygame.K_DELETE, 0x7A0000: pygame.K_F11,
+    0x7B0000: pygame.K_F12,
+    65361: pygame.K_LEFT, 65362: pygame.K_UP, 65363: pygame.K_RIGHT, 65364: pygame.K_DOWN,
+    65535: pygame.K_DELETE, 65480: pygame.K_F11, 65481: pygame.K_F12, 65293: pygame.K_RETURN,
+    65307: pygame.K_ESCAPE, 65288: pygame.K_BACKSPACE,
+}
+
+
+def cv_key_to_pygame(key: int):
+    """Translate a cv2.waitKeyEx code into (pygame_key, shift), or None if unknown.
+    OpenCV reports no modifiers, so an upper-case letter means Shift was held."""
+    if key is None or key < 0:
+        return None
+    if key in _CV_SPECIAL:
+        return _CV_SPECIAL[key], False
+    if key <= 0xFF:
+        ch = chr(key)
+        if ch.isalpha():
+            return ord(ch.lower()), ch.isupper()
+        if 33 <= key < 127:
+            return key, False
+    return None
+
+
+def surface_to_bgr(surf) -> np.ndarray:
+    """pygame Surface -> contiguous OpenCV BGR image."""
+    rgb = pygame.surfarray.pixels3d(surf)            # (w, h, 3) view
+    return cv2.cvtColor(np.ascontiguousarray(rgb.transpose(1, 0, 2)), cv2.COLOR_RGB2BGR)
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--camera", type=int, default=config.CAMERA_INDEX)
@@ -776,19 +909,29 @@ def main():
     args = ap.parse_args()
 
     ensure_assets()
-    game = Game(args)
-    classifier = SignClassifier()
-    min_conf = {k: s.min_confidence for k, s in game.signs.items()}
-
     init_render_scale()                      # before pygame.init: DPI awareness
     pygame.init()
     pygame.display.set_caption("Sign Off - Learn")
     display = pygame.display.set_mode((sc(W), sc(H)), pygame.RESIZABLE)
-    screen = pygame.Surface((sc(W), sc(H)))  # the canvas; present() fits it to the window
-    fonts = Fonts()
     fullscreen = False
+    session = LearnSession(args.camera, args.difficulty, args.mode, getattr(args, "dev", False))
+    clock = pygame.time.Clock()
 
-    def present():
+    while session.running:
+        now = time.perf_counter()
+        for event in pygame.event.get():
+            if event.type == pygame.QUIT:
+                session.running = False
+            elif event.type == pygame.VIDEORESIZE and not fullscreen:
+                display = pygame.display.set_mode(event.size, pygame.RESIZABLE)
+            elif event.type == pygame.KEYDOWN:
+                if event.key == pygame.K_F11:
+                    fullscreen = not fullscreen
+                    display = (pygame.display.set_mode((0, 0), pygame.FULLSCREEN) if fullscreen
+                               else pygame.display.set_mode((sc(W), sc(H)), pygame.RESIZABLE))
+                else:
+                    session.key(event.key, bool(event.mod & pygame.KMOD_SHIFT), now)
+        screen = session.frame(now)
         dw, dh = display.get_size()
         if (dw, dh) == screen.get_size():
             display.blit(screen, (0, 0))
@@ -799,88 +942,9 @@ def main():
             display.blit(pygame.transform.smoothscale(screen, size),
                          ((dw - size[0]) // 2, (dh - size[1]) // 2))
         pygame.display.flip()
-    clock = pygame.time.Clock()
-
-    screen.fill(BG)
-    text(screen, fonts.l, "Loading hand tracker and camera...", (W // 2, H // 2), TEXT, "center")
-    present()
-
-    worker = VisionWorker(args.camera, classifier, min_conf)
-    worker.start()
-    worker.ready.wait(timeout=60)
-    game.worker = worker
-    if getattr(args, "dev", False):
-        game.toggle_dev()
-
-    running = True
-    while running:
-        now = time.perf_counter()
-        for event in pygame.event.get():
-            if event.type == pygame.QUIT:
-                running = False
-            elif event.type == pygame.VIDEORESIZE and not fullscreen:
-                display = pygame.display.set_mode(event.size, pygame.RESIZABLE)
-            elif event.type == pygame.KEYDOWN:
-                k = event.key
-                if k == pygame.K_F12 and config.DEV_TOOLS_AVAILABLE:
-                    game.toggle_dev()
-                    continue
-                if game.dev and handle_dev_key(game, event, now):
-                    continue
-                if k == pygame.K_ESCAPE:
-                    running = False
-                elif k == pygame.K_SPACE:
-                    game.skip()
-                elif k in (pygame.K_0, pygame.K_1, pygame.K_2, pygame.K_3):
-                    game.difficulty = None if k == pygame.K_0 else int(chr(k))
-                    game.next_prompt()
-                elif k in (pygame.K_m, pygame.K_l, pygame.K_w):
-                    game.mode = {pygame.K_m: None, pygame.K_l: "alphabet", pygame.K_w: "word"}[k]
-                    game.next_prompt()
-                elif k == pygame.K_h:
-                    game.show_tip_always = not game.show_tip_always
-                elif k == pygame.K_d:
-                    game.debug = not game.debug
-                elif k == pygame.K_i:
-                    # Read per frame by the tracker; takes effect immediately.
-                    config.SWAP_HANDEDNESS = not config.SWAP_HANDEDNESS
-                    config.save_user_settings()
-                    game.flash = ("Left/right hand labels swapped (saved)", WARN, now + 1.2)
-                elif k == pygame.K_v:
-                    # Read every frame by the J/Z recogniser; takes effect immediately.
-                    config.REVERSE_STROKES = not config.REVERSE_STROKES
-                    config.save_user_settings()
-                    worker.dynamic.reset()
-                    game.flash = ("J/Z drawing direction flipped (saved)", WARN, now + 1.2)
-                elif k == pygame.K_F11:
-                    fullscreen = not fullscreen
-                    display = (pygame.display.set_mode((0, 0), pygame.FULLSCREEN) if fullscreen
-                               else pygame.display.set_mode((sc(W), sc(H)), pygame.RESIZABLE))
-
-        if worker.error:
-            screen.fill(BG)
-            text(screen, fonts.l, "Camera / tracker error", (W // 2, H // 2 - 40), BAD, "center")
-            text(screen, fonts.m, worker.error, (W // 2, H // 2 + 10), TEXT, "center")
-            text(screen, fonts.s, "Press ESC to quit. Try --camera 1 if you have several cameras.",
-                 (W // 2, H // 2 + 50), MUTED, "center")
-            present()
-            clock.tick(20)
-            continue
-
-        events = []
-        while not worker.events.empty():
-            events.append(worker.events.get_nowait())
-        snap = worker.latest()
-        game.dev_poll()
-        game.update(snap, events, now)
-        tgt = game.target
-        worker.trail_letter = tgt if tgt in ("J", "Z") else None
-        game.draw(screen, fonts, snap, now)
-        present()
         clock.tick(60)
 
-    worker.stop()
-    worker.join(timeout=2)
+    session.close()
     pygame.quit()
 
 

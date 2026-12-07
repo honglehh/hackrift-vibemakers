@@ -2,6 +2,7 @@
 
     python main.py                                        the main menu (Learn / Multiplayer / Solo)
     python main.py --mode solo [--bots 3]                 offline: local room, optional bots
+    python main.py --mode solo --match sprint --minutes 2 offline sprint (most words in 2 min)
     python main.py --mode battle --name Ana [--server ws://localhost:8765]
     python main.py --mode classic                         the original pygame trainer (game.py)
 
@@ -25,6 +26,9 @@ def main(argv=None):
     ap.add_argument("--bots", type=int, default=3, choices=range(0, 10), metavar="0-9",
                     help="solo mode only: offline bot opponents")
     ap.add_argument("--bot-speed", type=float, default=1.0)
+    ap.add_argument("--match", choices=["survival", "sprint"], default="survival",
+                    help="solo mode: survival (last one standing) or sprint (most words)")
+    ap.add_argument("--minutes", type=float, default=2.0, help="sprint length (solo mode)")
     ap.add_argument("--camera", type=int, default=config.CAMERA_INDEX)
     ap.add_argument("--layout", default=str(config.ROOT / "layout_config.json"))
     ap.add_argument("--theme", choices=list(ui.THEMES), default="CYBER_DARK")
@@ -47,7 +51,8 @@ def main(argv=None):
 
     import multiplayer_ui
     if args.mode == "solo":
-        client = multiplayer_ui.LocalClient(name, bots=args.bots, bot_speed=args.bot_speed)
+        client = multiplayer_ui.LocalClient(name, bots=args.bots, bot_speed=args.bot_speed,
+                                            match_mode=args.match, duration=args.minutes * 60)
     else:
         from network_client import NetworkClient
         client = NetworkClient(args.server, name=name)
