@@ -6,3 +6,5 @@ joblib>=1.3
 # pygame-ce is a drop-in fork of pygame (same `import pygame`) with wheels for
 # new Python versions (incl. 3.13+). On older Pythons plain `pygame` also works.
 pygame-ce>=2.5
+# multiplayer server + client (asyncio API, websockets >= 13)
+websockets>=13

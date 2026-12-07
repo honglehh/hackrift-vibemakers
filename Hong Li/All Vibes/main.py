@@ -1,0 +1,52 @@
+"""ASL Battle Royale launcher.
+
+    python main.py --mode solo [--bots 3]                 offline: local room, optional bots
+    python main.py --mode battle --name Ana [--server ws://localhost:8765]
+    python main.py --mode classic                         the original pygame trainer (game.py)
+
+Start a server for battle mode first:  python server.py --bots 5
+Options: --camera N | --layout layout_config.json | --theme CYBER_DARK|NEON_ARCADE|CLEAN_SLATE
+"""
+from __future__ import annotations
+
+import argparse
+import sys
+
+import config
+import ui_toolkit as ui
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--mode", choices=["solo", "battle", "classic"], default="solo")
+    ap.add_argument("--name", default="Player")
+    ap.add_argument("--server", default="ws://localhost:8765")
+    ap.add_argument("--bots", type=int, default=3, choices=range(0, 10), metavar="0-9",
+                    help="solo mode only: offline bot opponents")
+    ap.add_argument("--bot-speed", type=float, default=1.0)
+    ap.add_argument("--camera", type=int, default=config.CAMERA_INDEX)
+    ap.add_argument("--layout", default=str(config.ROOT / "layout_config.json"))
+    ap.add_argument("--theme", choices=list(ui.THEMES), default="CYBER_DARK")
+    args = ap.parse_args(argv)
+
+    from game import ensure_assets
+    ensure_assets()
+
+    if args.mode == "classic":
+        import game
+        sys.argv = [sys.argv[0], "--camera", str(args.camera)]
+        game.main()
+        return
+
+    import multiplayer_ui
+    if args.mode == "solo":
+        client = multiplayer_ui.LocalClient(args.name, bots=args.bots, bot_speed=args.bot_speed)
+    else:
+        from network_client import NetworkClient
+        client = NetworkClient(args.server, name=args.name)
+    multiplayer_ui.run(client, camera_index=args.camera, layout_path=args.layout,
+                       theme=args.theme, mode=args.mode)
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,202 @@
+"""Thread-safe WebSocket client for the Battle Royale server.
+
+The OpenCV render loop must never wait on the network, so the client runs its
+own asyncio loop in a ``daemon=True`` thread and talks to the render loop only
+through lock-protected OVERWRITE slots:
+
+  * outbound telemetry: ``update_telemetry(...)`` replaces the latest values;
+    the network thread samples that slot ~12 times a second, shrinks the camera
+    frame to a 160x120 JPEG (quality 45, base64) and sends it. Old frames are
+    simply overwritten - never queued.
+  * inbound room state: every server snapshot replaces the previous one;
+    ``room()`` returns the newest (opponent thumbnails already decoded).
+  * one-off commands (letter validated, start, target) and server events
+    (attacks, KOs) are small and must not be lost, so they use *bounded*
+    deques (maxlen 64) - they can never grow without limit.
+
+    client = NetworkClient("ws://localhost:8765", name="Ana").start()
+    ...each frame:
+        client.update_telemetry(frame=bgr, detected_sign="A", hp=..., ...)
+        room = client.room()            # dict or None
+        for ev in client.pop_events(): ...
+    client.stop()
+"""
+from __future__ import annotations
+
+import asyncio
+import base64
+import json
+import threading
+import time
+from collections import deque
+
+import cv2
+import numpy as np
+
+THUMB_SIZE = (160, 120)
+JPEG_QUALITY = 45
+SEND_HZ = 12
+
+
+def encode_thumb(frame_bgr: np.ndarray, size=THUMB_SIZE, quality=JPEG_QUALITY) -> str:
+    """BGR frame -> base64 JPEG thumbnail string."""
+    small = cv2.resize(frame_bgr, size, interpolation=cv2.INTER_AREA)
+    ok, buf = cv2.imencode(".jpg", small, [cv2.IMWRITE_JPEG_QUALITY, int(quality)])
+    return base64.b64encode(buf.tobytes()).decode("ascii") if ok else ""
+
+
+def decode_thumb(b64: str) -> np.ndarray | None:
+    try:
+        data = np.frombuffer(base64.b64decode(b64), np.uint8)
+        return cv2.imdecode(data, cv2.IMREAD_COLOR)
+    except (ValueError, TypeError):
+        return None
+
+
+class NetworkClient:
+    def __init__(self, url="ws://localhost:8765", name="Player", send_hz=SEND_HZ,
+                 reconnect_seconds=2.0):
+        self.url, self.name, self.send_hz = url, name, send_hz
+        self.reconnect_seconds = reconnect_seconds
+        self.player_id: str | None = None
+        self.status = "idle"
+        self._lock = threading.Lock()
+        self._telemetry: dict = {}           # overwrite slot (render -> net)
+        self._frame: np.ndarray | None = None
+        self._room: dict | None = None       # overwrite slot (net -> render)
+        self._commands: deque = deque(maxlen=64)
+        self._events: deque = deque(maxlen=64)
+        self._thumb_cache: dict = {}         # player_id -> (b64, decoded image)
+        self._last_event_seq = 0
+        self._running = False
+        self._thread: threading.Thread | None = None
+        self.sent_packets = 0
+
+    # ------------------------------------------------------------------ render-loop API
+    def start(self) -> "NetworkClient":
+        self._running = True
+        self._thread = threading.Thread(target=self._thread_main, daemon=True, name="net")
+        self._thread.start()
+        return self
+
+    def stop(self, timeout=2.0) -> None:
+        self._running = False
+        if self._thread:
+            self._thread.join(timeout)
+
+    def update_telemetry(self, frame: np.ndarray | None = None, **fields) -> None:
+        """Overwrite the outbound slot. Cheap: no encoding happens here."""
+        with self._lock:
+            self._telemetry.update(fields)
+            if frame is not None:
+                self._frame = frame
+
+    def send_letter(self, word_index: int, step_index: int) -> None:
+        self._command({"type": "letter", "word_index": word_index, "step_index": step_index})
+
+    def request_start(self) -> None:
+        self._command({"type": "start"})
+
+    def set_target(self, mode: str | None = None, target_id: str | None = None) -> None:
+        self._command({"type": "target", "mode": mode, "target_id": target_id})
+
+    def room(self) -> dict | None:
+        """Newest server snapshot (do not mutate). Each player dict has 'thumb_img'."""
+        with self._lock:
+            return self._room
+
+    def pop_events(self) -> list:
+        with self._lock:
+            out = list(self._events)
+            self._events.clear()
+        return out
+
+    @property
+    def connected(self) -> bool:
+        return self.status == "connected"
+
+    def _command(self, msg: dict) -> None:
+        with self._lock:
+            self._commands.append(msg)
+
+    # ------------------------------------------------------------------ network thread
+    def _thread_main(self):
+        asyncio.run(self._main())
+
+    async def _main(self):
+        from websockets.asyncio.client import connect
+        while self._running:
+            self.status = "connecting"
+            try:
+                async with connect(self.url, max_size=2 ** 24, open_timeout=3) as ws:
+                    await ws.send(json.dumps({"type": "hello", "name": self.name}))
+                    self.status = "connected"
+                    tasks = [asyncio.create_task(self._sender(ws)),
+                             asyncio.create_task(self._receiver(ws))]
+                    done, pending = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+                    for t in pending:
+                        t.cancel()
+                    for t in done:
+                        if t.exception():
+                            raise t.exception()
+            except Exception as exc:  # noqa: BLE001 - keep retrying
+                self.status = f"disconnected ({type(exc).__name__})"
+            if self._running:
+                await asyncio.sleep(self.reconnect_seconds)
+        self.status = "stopped"
+
+    async def _sender(self, ws):
+        period = 1.0 / self.send_hz
+        next_t = time.perf_counter()
+        while self._running:
+            with self._lock:
+                cmds = list(self._commands)
+                self._commands.clear()
+                telemetry = dict(self._telemetry)
+                frame, self._frame = self._frame, None
+            for c in cmds:
+                await ws.send(json.dumps(c))
+            now = time.perf_counter()
+            if now >= next_t:
+                next_t = now + period
+                msg = {"type": "telemetry", **telemetry}
+                if frame is not None:
+                    # JPEG encoding happens here, off the render thread.
+                    msg["thumb"] = await asyncio.to_thread(encode_thumb, frame)
+                await ws.send(json.dumps(msg))
+                self.sent_packets += 1
+            await asyncio.sleep(min(0.02, max(0.0, next_t - time.perf_counter())))
+        await ws.close()
+
+    async def _receiver(self, ws):
+        async for raw in ws:
+            try:
+                msg = json.loads(raw)
+            except ValueError:
+                continue
+            kind = msg.get("type")
+            if kind == "welcome":
+                self.player_id = msg.get("player_id")
+            elif kind == "room":
+                self._ingest_room(msg)
+
+    def _ingest_room(self, msg: dict) -> None:
+        for p in msg.get("players", []):
+            b64 = p.pop("thumb", None)
+            pid = p.get("player_id")
+            cached = self._thumb_cache.get(pid)
+            if b64 and pid != self.player_id:
+                if cached is None or cached[0] != b64:           # decode only on change
+                    cached = (b64, decode_thumb(b64))
+                    self._thumb_cache[pid] = cached
+                p["thumb_img"] = cached[1]
+            else:
+                p["thumb_img"] = cached[1] if cached else None
+        new_events = [e for e in msg.get("events", []) if e.get("seq", 0) > self._last_event_seq]
+        if msg.get("events"):
+            self._last_event_seq = max(self._last_event_seq,
+                                       max(e.get("seq", 0) for e in msg["events"]))
+        msg["_recv_t"] = time.perf_counter()
+        with self._lock:
+            self._room = msg
+            self._events.extend(new_events)

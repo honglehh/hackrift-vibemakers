@@ -31,6 +31,12 @@ FLIP_CAMERA = False
 # (otherwise the game expects the back of your hand). The I key saves its
 # choice to user_settings.json, which overrides this default.
 SWAP_HANDEDNESS = False
+# Direction of J / Z strokes. Some webcam drivers already mirror the picture,
+# which reverses the drawing direction. True = read strokes as they appear on
+# screen (right for this machine's camera); False = assume an unmirrored
+# camera and flip them. Toggle live with V in game.py (saved to
+# user_settings.json): pick whichever lets you draw a normal Z, not a backwards one.
+REVERSE_STROKES = True
 
 # ---- Developer tools ---------------------------------------------------------
 # Dev mode (F12 in game, or `game.py --dev`) records your own samples per
@@ -47,33 +53,40 @@ SETTINGS_PATH = ROOT / "user_settings.json"
 
 def _load_user_settings():
     import json
-    global SWAP_HANDEDNESS
+    global SWAP_HANDEDNESS, REVERSE_STROKES
     try:
         data = json.loads(SETTINGS_PATH.read_text())
         SWAP_HANDEDNESS = bool(data.get("swap_handedness", SWAP_HANDEDNESS))
+        REVERSE_STROKES = bool(data.get("reverse_strokes", REVERSE_STROKES))
     except (OSError, ValueError):
         pass
 
 
 def save_user_settings():
     import json
-    SETTINGS_PATH.write_text(json.dumps({"swap_handedness": SWAP_HANDEDNESS}, indent=2))
+    SETTINGS_PATH.write_text(json.dumps({"swap_handedness": SWAP_HANDEDNESS,
+                                         "reverse_strokes": REVERSE_STROKES}, indent=2))
 
 # ---- Recognition: strict rejection ------------------------------------------
-CONFIDENCE_THRESHOLD = 0.85   # top-1 probability must be >= this ...
-MARGIN_THRESHOLD = 0.25       # ... and beat top-2 by at least this much
+CONFIDENCE_THRESHOLD = 0.7   # top-1 probability must be >= this ...
+MARGIN_THRESHOLD = 0.15       # ... and beat top-2 by at least this much
 SMOOTHING_FRAMES = 5          # probabilities are averaged over this many frames
 NONE_LABEL = "NONE"
 
 # ---- Dynamic letters (J, Z) --------------------------------------------------
-DYNAMIC_BUFFER_FRAMES = 30    # ~1 s at 30 fps
-DYNAMIC_MIN_FRAMES = 12       # shortest window that can count as a stroke
-DYNAMIC_MIN_PATH = 0.9        # minimum path length, in hand-size units
-DYNAMIC_MATCH_THRESHOLD = 0.60  # template similarity (0..1) needed to accept
-DYNAMIC_HANDSHAPE_RATIO = 0.6   # share of window frames with correct handshape
+# Drawing only starts once the letter's handshape (index pointing for Z, pinky
+# up for J) is held fairly still for DYNAMIC_ARM_SECONDS. A fist or the motion
+# of raising your hand never starts a stroke.
+DYNAMIC_ARM_SECONDS = 0.35    # hold the pointing shape this long to start drawing
+DYNAMIC_ARM_STILLNESS = 0.35  # max fingertip drift while arming (hand-size units)
+DYNAMIC_GRACE_SECONDS = 0.4   # handshape/tracking may drop out this long mid-stroke
+DYNAMIC_MAX_STROKE_SECONDS = 6.0  # no rush: a stroke can take up to this long
+DYNAMIC_MIN_FRAMES = 8        # shortest stroke (frames) that can count
+DYNAMIC_MIN_PATH = 0.7        # minimum path length, in hand-size units
+DYNAMIC_MATCH_THRESHOLD = 0.50  # template similarity (0..1) needed to accept
 
 # ---- Gameplay ----------------------------------------------------------------
-HOLD_SECONDS = 0.7            # hold the correct sign this long to advance
+HOLD_SECONDS = 0.5            # hold the correct sign this long to advance
 COOLDOWN_SECONDS = 0.35       # pause after a letter before the next can fill
 STRUGGLE_SECONDS = 5.0        # show coaching tip after this long on a letter
 POINTS_PER_LETTER = 10

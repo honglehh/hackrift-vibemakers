@@ -99,10 +99,13 @@ The 24 static letters plus `NONE` go to the classifier; J and Z go to the trajec
 | H | always show the coaching tip |
 | D | debug: top-3 probabilities and J/Z match scores |
 | I | swap the left/right hand label (the camera view shows which hand is detected; it should match the hand you're using) |
+| V | flip the J/Z drawing direction, if you find you have to draw them backwards (saved; default `REVERSE_STROKES` in `config.py`) |
 | F11 / ESC | fullscreen / quit |
 
 Doubled letters (the OO in BOOK): after each letter there is a short "get ready" pause, then hold the sign again.
-J/Z are drawn as you see them on screen. For J, draw the pinky down and then hook it toward your body. For Z, go right, then diagonally down-left, then right.
+Draw J and Z from your own point of view, as if writing in the air in front of you. This works whether or not `FLIP_CAMERA` mirrors the picture, and left-handers draw them mirrored. For J, draw the pinky down and then hook it toward your body. For Z, go right, then diagonally down-left, then right.
+
+Drawing doesn't start the moment your hand appears. First make the letter's handshape and hold it still for about 0.35 s: index finger pointing for Z, pinky up for J. The ring fills in blue while you hold, then the panel says "now draw" and a yellow trail follows your fingertip. A fist, or the motion of raising your hand, never starts a stroke. There's no rush: a stroke can take up to `DYNAMIC_MAX_STROKE_SECONDS` (6 s), and tracking dropouts up to `DYNAMIC_GRACE_SECONDS` long are ignored. The arming timings are in `config.py` (`DYNAMIC_ARM_*`).
 
 ## Tuning
 
@@ -112,14 +115,107 @@ Everything is in `config.py`: thresholds, hold time, buffer length, camera size,
 - The left/right hand label is corrected automatically to match `FLIP_CAMERA`. MediaPipe only labels hands correctly on a mirrored image.
 - If the label shown on the camera view doesn't match the hand you're using, press **I**. This flips `SWAP_HANDEDNESS` and saves it to `user_settings.json`. A wrong label makes the game expect the back of your hand, and it would also store mirrored recordings.
 
+## Battle Royale (multiplayer)
+
+Up to 10 players spell words against each other, Tetris 99 style. Each word you finish attacks another player.
+
+```powershell
+# terminal 1 - the server (0-9 animated bots fill empty seats)
+.\.venv\Scripts\python server.py --bots 5
+# terminal 2..n - one per player (same PC or another PC on the LAN)
+.\.venv\Scripts\python main.py --mode battle --name Ana
+.\.venv\Scripts\python main.py --mode battle --name Ben --server ws://192.168.1.20:8765
+# offline practice against local bots, no server needed
+.\.venv\Scripts\python main.py --mode solo --bots 3
+```
+
+- The server listens on `ws://0.0.0.0:8765`. Press **Start Match** (or **S**) in any client to begin. A 3 s countdown follows.
+- **HP is a timer.** You start with 20 s, and it drains 1 s per second.
+- **Scoring HP:**
+  - each confirmed letter adds 0.5 s;
+  - a finished word adds 4 s and **attacks** your target for 2.5 s of damage.
+- When your HP reaches 0 you are K.O. and get a placing (#N). The last player standing wins.
+- Words come from the `prompts` / `prompt_sequence` tables. The server queries them once per match with `ORDER BY RANDOM()`.
+
+| Input | Action |
+| --- | --- |
+| click an opponent tile, **1–9**, **TAB** | target that opponent (manual) |
+| **R** / **L** / **A**, or the target buttons | target mode: Random / Lowest HP / Attackers (last player who hit you) |
+| **M** / *Target:* button | cycle target modes |
+| **F2** / *Edit Layout* | layout editor (see below) |
+| **ESC** | leave the editor / quit |
+
+What the tiles show:
+- **Red glow:** the opponent you are attacking.
+- **Yellow border** and **> YOU:** that opponent is targeting you.
+- **K.O. #N:** eliminated.
+
+Humans appear as live 160×120 camera thumbnails. Bots appear as animated hand skeletons that sign their current letter.
+
+### Layout editor (F2)
+
+Every region is a named `UIArea` stored in `layout_config.json`. The regions are `local_player_area`, `opponent_matrix_area`, `toolbar_area`, `target_controls_area` and `opponent_slot_1..9`.
+
+- Drag an area's centre handle to move it. Drag the corner handle to resize it.
+- **G** toggles 10 px snapping.
+- Right-click an opponent tile to detach it into its own slot, which you can then move freely. Right-click it again to put it back in the grid.
+- Use **Save Layout** / **Reset Default** / **Exit Edit Mode** in the floating toolbar.
+
+### UI toolkit
+
+`ui_toolkit.py` is a standalone OpenCV UI library. The Battle HUD is built entirely with it. It covers:
+- themes and gradients;
+- shapes: rounded rect, pill, polygon, diamond and circle;
+- shadow, glow, frosted glass, pulse and flash effects;
+- buttons, labels, badges, bars and rings, with mouse handling;
+- the layout editor.
+
+Run it on its own for a sandbox, and to print the cookbook of copy-paste recipes:
+
+```powershell
+.\.venv\Scripts\python ui_toolkit.py
+```
+
+### How the networking stays smooth
+
+`network_client.py` runs its own asyncio loop in a daemon thread. The render loop only writes to lock-protected **overwrite slots**: the latest telemetry and camera frame. The network thread reads those slots about 12 times a second and sends:
+- a 160×120 JPEG thumbnail (quality 45, base64);
+- `player_id`, `name`, `hp`, `score`, `current_word`, `step_index`, `detected_sign`, `alive`, `target_id`.
+
+Incoming room snapshots also overwrite the previous one, and the network thread decodes the thumbnails. Commands and events use small bounded deques. A slow network therefore drops stale frames instead of building a backlog. Disconnected clients reconnect automatically.
+
+The server is the authority on letters: it accepts a `letter` only if its `word_index` / `step_index` is the one it expects.
+
+### Tests
+
+```powershell
+.\.venv\Scripts\python -m unittest discover -s tests
+```
+
+The suite needs no camera. It covers:
+- colour parsing, shape masks, ROI alpha blending, glow and shadow;
+- button hit-testing;
+- layout save, load and the editor;
+- grid maths for 1–9 opponents;
+- match rules: drain, bonuses, attacks, KO ranks, target modes and bots;
+- a real WebSocket match between two clients;
+- the HUD's spelling and targeting logic.
+
 ## Project layout
 
 ```
+main.py            launcher: --mode solo | battle | classic
+server.py          WebSocket Battle Royale server (rules in the Room class, bots)
+network_client.py  threaded WebSocket client (overwrite buffers, JPEG thumbnails)
+multiplayer_ui.py  Battle HUD, spelling logic, offline LocalClient
+ui_toolkit.py      standalone OpenCV UI toolkit + layout editor (python ui_toolkit.py)
+layout_config.json saved HUD layout (created by the editor)
+tests/             unittest suite
 config.py          settings
 init_db.py         create + seed asl_game.db
 train_model.py     train classifier (synthetic + calibration + CSVs)
 calibrate.py       guided recording of all letters (dev tool)
-game.py            the game
+game.py            the original single-player trainer (Pygame); also main.py --mode classic
 asl/
   features.py      normalisation, finger-extension helper
   handmodel.py     synthetic hand model + NONE generator

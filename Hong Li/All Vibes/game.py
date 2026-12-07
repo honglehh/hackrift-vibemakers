@@ -20,6 +20,7 @@ import subprocess
 import sys
 import threading
 import time
+import traceback
 
 import cv2
 import numpy as np
@@ -62,6 +63,7 @@ class VisionWorker(threading.Thread):
         self.classifier = classifier
         self.min_conf = min_conf
         self.dynamic = DynamicRecognizer()
+        self.trail_letter = None   # set by the game when the target is J or Z
         self.events: queue.Queue = queue.Queue()
         self.lock = threading.Lock()
         self.snapshot = None
@@ -92,48 +94,66 @@ class VisionWorker(threading.Thread):
             return
         self.ready.set()
         t0, fps, last = time.perf_counter(), 0.0, time.perf_counter()
+        last_error = None
         while self.running:
             ok, frame = cap.read()
             if not ok:
                 time.sleep(0.01)
                 continue
             now = time.perf_counter()
-            frame = prepare_frame(frame)                # config.FLIP_CAMERA
-            rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-            hands = tracker.process(rgb, int((now - t0) * 1000))
-            pred, hand, dyn_scores = None, None, {}
-            if hands:
-                hand = hands[0]
-                pred = self.classifier.predict(hand.features, self.min_conf)
-                self.dynamic.update(hand.raw, hand.features, hand.handedness)
-                dyn_scores = self.dynamic.scores()
-                event = self.dynamic.detect()
-                if event:
-                    self.events.put(event)
-                label = self._rec_label
-                if label is not None:
-                    self._rec_buf.append(hand.features.copy())
-                    if len(self._rec_buf) >= self._rec_target:
-                        self.dev_events.put((label, self._rec_buf))
-                        self._rec_label = None
-                color = (60, 220, 130) if pred.label else (0, 200, 255)
-                if self._rec_label is not None:
-                    color = (255, 70, 70)
-                draw_skeleton(rgb, hand.pixels, color=color)
-            else:
-                self.classifier.reset()
-                self.dynamic.mark_gap()
-            view = cv2.resize(rgb, CAM_RECT.size, interpolation=cv2.INTER_AREA)
+            try:
+                self._process(tracker, frame, now, t0, fps)
+            except Exception:  # noqa: BLE001 - one bad frame must not kill the camera
+                msg = traceback.format_exc()
+                if msg != last_error:          # print each distinct error once
+                    print("Vision error (frame skipped):", msg, file=sys.stderr)
+                    last_error = msg
             fps = 0.9 * fps + 0.1 / max(now - last, 1e-3)
             last = now
-            with self.lock:
-                rec = None
-                if self._rec_label is not None:
-                    rec = (self._rec_label, len(self._rec_buf), self._rec_target)
-                self.snapshot = {"t": now, "frame": view, "hand": hand, "pred": pred,
-                                 "dyn": dyn_scores, "fps": fps, "rec": rec}
         cap.release()
         tracker.close()
+
+    def _process(self, tracker, frame, now, t0, fps):
+        frame = prepare_frame(frame)                # config.FLIP_CAMERA
+        rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+        hands = tracker.process(rgb, int((now - t0) * 1000))
+        pred, hand, dyn_scores = None, None, {}
+        if hands:
+            hand = hands[0]
+            pred = self.classifier.predict(hand.features, self.min_conf)
+            self.dynamic.update(hand.raw, hand.features, hand.handedness, t=now,
+                                pixels=hand.pixels)
+            dyn_scores = self.dynamic.scores()
+            event = self.dynamic.detect()
+            if event:
+                self.events.put(event)
+            label = self._rec_label
+            if label is not None:
+                self._rec_buf.append(hand.features.copy())
+                if len(self._rec_buf) >= self._rec_target:
+                    self.dev_events.put((label, self._rec_buf))
+                    self._rec_label = None
+            color = (60, 220, 130) if pred.label else (0, 200, 255)
+            if self._rec_label is not None:
+                color = (255, 70, 70)
+            draw_skeleton(rgb, hand.pixels, color=color)
+            trail_letter = self.trail_letter
+            if trail_letter:   # show the stroke being traced for J / Z
+                pts = np.array(self.dynamic.trail(trail_letter), dtype=np.int32)
+                if len(pts) > 1:
+                    cv2.polylines(rgb, [pts.reshape(-1, 1, 2)], False, (255, 196, 60), 6, cv2.LINE_AA)
+                    cv2.circle(rgb, tuple(int(v) for v in pts[-1]), 10, (255, 196, 60), -1, cv2.LINE_AA)
+        else:
+            self.classifier.reset()
+            self.dynamic.mark_gap(now)       # brief drop-outs don't cancel a stroke
+        dyn_state = {k: self.dynamic.state(k) for k in ("J", "Z")}
+        view = cv2.resize(rgb, CAM_RECT.size, interpolation=cv2.INTER_AREA)
+        with self.lock:
+            rec = None
+            if self._rec_label is not None:
+                rec = (self._rec_label, len(self._rec_buf), self._rec_target)
+            self.snapshot = {"t": now, "frame": view, "hand": hand, "pred": pred,
+                             "dyn": dyn_scores, "dyn_state": dyn_state, "fps": fps, "rec": rec}
 
     def latest(self):
         with self.lock:
@@ -498,11 +518,13 @@ class Game:
         surf.blit(img, CAM_RECT.topleft)
         text(surf, fonts.s, f"{snap['fps']:.0f} fps", (CAM_RECT.right - 12, CAM_RECT.bottom - 10),
              MUTED, "bottomright")
-        if snap["hand"] is None and not snap.get("rec"):
-            text(surf, fonts.m, "Show one hand to the camera", (CAM_RECT.centerx, CAM_RECT.bottom - 40),
-                 WARN, "center")
+        hand = snap["hand"]
+        if hand is None:
+            if not snap.get("rec"):   # the recording bar already says "no hand"
+                text(surf, fonts.m, "Show one hand to the camera",
+                     (CAM_RECT.centerx, CAM_RECT.bottom - 40), WARN, "center")
         else:
-            text(surf, fonts.s, f"{snap['hand'].handedness} hand  (I = swap if wrong)",
+            text(surf, fonts.s, f"{hand.handedness} hand  (I = swap if wrong)",
                  (CAM_RECT.left + 12, CAM_RECT.bottom - 10), TEXT, "bottomleft")
 
     def draw_status(self, surf, fonts, snap):
@@ -577,10 +599,21 @@ class Game:
         if target:
             sign = self.signs[target]
             if sign.motion_type == "dynamic":
-                frac = (snap or {}).get("dyn", {}).get(target, 0.0) / config.DYNAMIC_MATCH_THRESHOLD
-                frac = min(frac, 1.0)
-                ring(surf, (cx, cy), 85, frac, WARN)
-                text(surf, fonts.s, "draw the motion", (cx, mid.bottom - 14), WARN, "midbottom")
+                state, arm = (snap or {}).get("dyn_state", {}).get(target, ("idle", 0.0))
+                shape = "point your index finger" if target == "Z" else "raise your pinky"
+                if state == "drawing":
+                    # ring = how close the stroke is to the template
+                    score = (snap or {}).get("dyn", {}).get(target, 0.0)
+                    ring(surf, (cx, cy), 85, min(score / config.DYNAMIC_MATCH_THRESHOLD, 1.0), WARN)
+                    msg, color = f"now draw the {target}!", WARN
+                elif state == "arming":
+                    ring(surf, (cx, cy), 85, arm, ACCENT)          # ring = hold-still progress
+                    msg, color = "hold still...", ACCENT
+                else:
+                    ring(surf, (cx, cy), 85, 0.0, ACCENT)
+                    msg, color = f"{shape} & hold still", MUTED
+                text(surf, fonts.s, msg, (cx, mid.bottom - 14), color, "midbottom")
+                text(surf, fonts.s, "backwards? press V", (cx, mid.y + 6), MUTED, "midtop")
             else:
                 frac = self.hold / config.HOLD_SECONDS
                 ring(surf, (cx, cy), 85, frac, GOOD if frac > 0 else ACCENT)
@@ -731,6 +764,12 @@ def main():
                     config.SWAP_HANDEDNESS = not config.SWAP_HANDEDNESS
                     config.save_user_settings()
                     game.flash = ("Left/right hand labels swapped (saved)", WARN, now + 1.2)
+                elif k == pygame.K_v:
+                    # Read every frame by the J/Z recogniser; takes effect immediately.
+                    config.REVERSE_STROKES = not config.REVERSE_STROKES
+                    config.save_user_settings()
+                    worker.dynamic.reset()
+                    game.flash = ("J/Z drawing direction flipped (saved)", WARN, now + 1.2)
                 elif k == pygame.K_F11:
                     pygame.display.toggle_fullscreen()
 
@@ -750,6 +789,8 @@ def main():
         snap = worker.latest()
         game.dev_poll()
         game.update(snap, events, now)
+        tgt = game.target
+        worker.trail_letter = tgt if tgt in ("J", "Z") else None
         game.draw(screen, fonts, snap, now)
         pygame.display.flip()
         clock.tick(60)
