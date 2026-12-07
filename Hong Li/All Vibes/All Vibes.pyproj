@@ -4,7 +4,7 @@
     <SchemaVersion>2.0</SchemaVersion>
     <ProjectGuid>c9f3d806-7b94-4064-855d-a2b4ba2ea2a0</ProjectGuid>
     <ProjectHome>.</ProjectHome>
-    <StartupFile>All_Vibes.py</StartupFile>
+    <StartupFile>game.py</StartupFile>
     <SearchPath>
     </SearchPath>
     <WorkingDirectory>.</WorkingDirectory>
@@ -22,6 +22,24 @@
   </PropertyGroup>
   <ItemGroup>
     <Compile Include="All_Vibes.py" />
+    <Compile Include="config.py" />
+    <Compile Include="game.py" />
+    <Compile Include="init_db.py" />
+    <Compile Include="train_model.py" />
+    <Compile Include="calibrate.py" />
+    <Compile Include="asl\__init__.py" />
+    <Compile Include="asl\classifier.py" />
+    <Compile Include="asl\datasets.py" />
+    <Compile Include="asl\db.py" />
+    <Compile Include="asl\dynamic.py" />
+    <Compile Include="asl\features.py" />
+    <Compile Include="asl\handmodel.py" />
+    <Compile Include="asl\tracker.py" />
+  </ItemGroup>
+  <ItemGroup>
+    <Folder Include="asl\" />
+    <Content Include="requirements.txt" />
+    <Content Include="README.md" />
   </ItemGroup>
   <Import Project="$(MSBuildExtensionsPath32)\Microsoft\VisualStudio\v$(VisualStudioVersion)\Python Tools\Microsoft.PythonTools.targets" />
   <!-- Uncomment the CoreCompile target to enable the Build command in

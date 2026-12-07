@@ -1,0 +1,7 @@
+.venv/
+# generated at runtime (recreated by init_db.py / train_model.py / tracker download)
+asl_game.db
+models/
+# personal hand recordings
+data/calibration.csv
+user_settings.json
