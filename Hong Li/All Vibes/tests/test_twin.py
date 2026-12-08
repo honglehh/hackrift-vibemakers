@@ -63,8 +63,19 @@ class Vocabulary(unittest.TestCase):
         self.assertEqual(twin.Turn("hi").steps(), [])
         self.assertFalse(twin.Turn("hi").signs)
         self.assertEqual(json.loads(twin.Turn("yo", "spell", "CAT").to_json()),
-                         {"say": "yo", "sign": {"mode": "spell", "word": "CAT"}})
-        self.assertIsNone(json.loads(twin.Turn("yo").to_json())["sign"])
+                         {"say": "yo", "signs": [], "expect": {"mode": "spell", "word": "CAT"}})
+        self.assertIsNone(json.loads(twin.Turn("yo").to_json())["expect"])
+        t = twin.Turn("How are you?", "sign", "GOOD", ("HOW", "YOU"))
+        self.assertEqual(json.loads(t.to_json())["signs"], ["HOW", "YOU"])
+
+    def test_phrase_is_what_the_twins_hands_do(self):
+        self.assertEqual(twin.Turn("", "spell", "CAT").phrase(), [("spell", "CAT")])         # echo: signs the word
+        self.assertEqual(twin.Turn("", "sign", "GOOD", ("HOW", "YOU")).phrase(),
+                         [("sign", "HOW"), ("sign", "YOU")])
+        self.assertEqual(twin.Turn("", "sign", "GOOD", ["HOW", "OK"]).phrase(),
+                         [("sign", "HOW"), ("spell", "OK")])                                 # no such sign: spelled
+        self.assertEqual(twin.Turn("hi").phrase(), [])
+        self.assertEqual(twin.Turn("", "sign", "GOOD", ("HOW", "YOU")).steps(), [twin.SIGN_WORDS["GOOD"].sign_id])
 
 
 def valid(turn: twin.Turn) -> bool:
@@ -81,11 +92,13 @@ class OfflineBrainTests(unittest.TestCase):
         return twin.OfflineBrain(SIGNS, random.Random(seed), style=style)
 
     def test_start_greets_by_name_and_signs_something_easy(self):
-        for style, mode, word in (("spell", "spell", "HI"), ("sign", "sign", "HELLO"),
-                                  ("both", "sign", "HELLO")):
+        for style, mode in (("spell", "spell"), ("sign", "sign")):
             t = self.brain(style).turn({"type": "start", "name": "Tze"})
-            self.assertEqual((t.mode, t.word), (mode, word), style)
+            self.assertEqual((t.mode, t.word, t.prompt), (mode, "HELLO", ("HELLO",)), style)
             self.assertIn("Tze", t.say)
+        t = self.brain("both").turn({"type": "start", "name": "Tze"})
+        self.assertIn(t.mode, ("spell", "sign"))
+        self.assertEqual((t.word, t.prompt), ("HELLO", ("HELLO",)))
 
     def test_every_pick_is_playable_and_respects_the_words_setting(self):
         for style, allowed in (("spell", {"spell"}), ("sign", {"sign"}), ("both", {"spell", "sign"})):
@@ -126,19 +139,19 @@ class OfflineBrainTests(unittest.TestCase):
     def test_reacts_to_what_you_typed(self):
         b = self.brain("sign")
         t = b.turn({"type": "chat", "text": "I'm so hungry"})
-        self.assertEqual((t.mode, t.word), ("sign", "EAT"))
+        self.assertIn("EAT", t.prompt)                               # the twin asks about food
+        self.assertTrue(t.say.endswith("Are you hungry?"))
         t = b.turn({"type": "chat", "text": "thanks a lot!"})
-        self.assertEqual(t.word, "THANK YOU")
         self.assertIn("Anytime", t.say)
-        t = self.brain("spell").turn({"type": "chat", "text": "show me cat"})
-        self.assertEqual((t.mode, t.word), ("spell", "CAT"))
+        self.assertTrue(valid(t))
         t = self.brain("both").turn({"type": "chat", "text": "show me cat"})
-        self.assertEqual(t.word, "CAT")                              # most specific word wins
-        t = self.brain("spell").turn({"type": "chat", "text": "spell me"})
-        self.assertEqual((t.mode, t.word), ("spell", "ME"))
+        self.assertIn("cat", t.say)                                  # it noticed the word
+        self.assertTrue(valid(t))
         t = self.brain("both").turn({"type": "chat", "text": "how are you?"})
         self.assertIn("great", t.say)
         self.assertTrue(valid(t))
+        self.assertEqual(self.brain("both")._mentioned("show me cat"), "CAT")      # most specific word wins
+        self.assertEqual(self.brain("spell")._mentioned("spell me"), "ME")
 
     def test_unknown_chat_still_gets_a_playable_reply(self):
         for text in ("", "asdfgh qwerty", "😀😀", "x" * 300):
@@ -148,10 +161,15 @@ class OfflineBrainTests(unittest.TestCase):
 
     def test_praise_and_retry_lines(self):
         b = self.brain("both")
+        b.turn({"type": "start", "name": "Tze"})
         t = b.turn({"type": "signed_back", "name": "Tze", "count": 1, "streak": 1})
-        self.assertTrue(valid(t) and t.say.endswith("Next one:"))
+        self.assertTrue(valid(t) and t.say.startswith("Nice to meet you!"))      # reacts to your HELLO...
+        self.assertEqual(t.prompt, ("HOW", "YOU"))                               # ...then "How are you?"
+        self.assertEqual(t.word, "GOOD")
+        self.assertTrue(t.say.endswith("How are you?"))
         t = b.turn({"type": "signed_back", "name": "Tze", "count": 5, "streak": 5})
         self.assertIn("5 in a row", t.say)
+        self.assertTrue(valid(t))
         t = b.turn({"type": "skipped", "word": "CAT"})
         self.assertTrue(valid(t) and t.say)
 
@@ -284,8 +302,9 @@ class ClaudeBrainTests(unittest.TestCase):
         et = twin.ClaudeBrain.event_text
         self.assertIn("Tze", et({"type": "start", "name": "Tze"}))
         self.assertIn("letter by letter", et({"type": "signed_back", "word": "CAT", "mode": "spell", "seconds": 7.2}))
+        self.assertIn("answered YES", et({"type": "signed_back", "word": "YES", "mode": "sign", "seconds": 2}))
         self.assertIn("whole word sign", et({"type": "signed_back", "word": "YES", "mode": "sign", "seconds": 2}))
-        self.assertIn("skipped CAT", et({"type": "skipped", "word": "CAT"}))
+        self.assertIn("answer CAT", et({"type": "skipped", "word": "CAT"}))
         self.assertEqual(et({"type": "chat", "text": " hi "}), "Player says: hi")
 
     def test_system_prompt_lists_only_allowed_modes(self):
@@ -578,8 +597,8 @@ class SessionFlow(unittest.TestCase):
         now = self.sign_letters(s, "CAT", now)
         roles = [m["role"] for m in s.convo]
         self.assertEqual(roles, ["user", "assistant", "user"])
-        self.assertEqual(json.loads(s.convo[1]["content"])["sign"]["word"], "CAT")
-        self.assertIn("signed back CAT", s.convo[2]["content"])
+        self.assertEqual(json.loads(s.convo[1]["content"])["expect"]["word"], "CAT")
+        self.assertIn("answered CAT", s.convo[2]["content"])
 
     def test_progress_for_each_kind_of_step(self):
         s, _ = self.session([twin.Turn("go", "spell", "CAT"), twin.Turn("go", "sign", "YES"),

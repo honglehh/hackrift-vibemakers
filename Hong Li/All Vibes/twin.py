@@ -1,30 +1,34 @@
 """Sign Off - chat with your AI twin.
 
-A one-on-one practice mode: your twin chats with you, then SIGNS a word on screen. You
-sign it back on your camera - letter by letter when the twin fingerspells it, or as one
-whole word sign. The twin reacts, then picks the next word.
+A short, friendly chat in sign language. A line-art twin (face, body, two floating hands) signs a
+phrase to you - "HOW YOU" for "How are you?" - and you sign ONE simple word back on your camera
+(GOOD), either as a whole word sign or fingerspelled letter by letter. The twin reacts, then asks
+the next little question.
 
     python main.py --mode twin          (or Menu > "Chat with your AI twin")
 
 Where the twin's words come from
-  * Claude (Anthropic API) when an API key is available - real conversation. Put the key in
-    the ANTHROPIC_API_KEY environment variable, or in a file called ``.twin_api_key`` next
-    to this file (it is git-ignored, so it is never committed).
+  * Gemini (Google) if GEMINI_API_KEY / GOOGLE_API_KEY is set or ``.twin_gemini_key`` exists,
+    else Claude (Anthropic) via ANTHROPIC_API_KEY or ``.twin_api_key`` - real conversation.
+    TWIN_PROVIDER=gemini|claude|offline forces one. Key files are git-ignored.
   * Otherwise (or if the network fails mid-chat) a scripted offline twin takes over, so the
     mode always works. It still answers what you type, using keywords.
 
-Which words: Settings > Words decides (Spell A-Z = fingerspelling only, ASL signs = word
-signs only, Spell or sign = the twin chooses). Only words the game can recognise are used.
+Which answers: Settings > Words decides (Spell A-Z = you fingerspell, ASL signs = you sign the whole
+word, Spell or sign = the twin chooses each time). Only words the game can recognise are used.
 
 Pieces
-  * ``OfflineBrain`` / ``ClaudeBrain``  decide what the twin says and signs (``Turn``).
-  * ``animate``                         the twin's hand at time t for a turn.
-  * ``TwinSession``                     the conversation + turn state machine (no drawing).
-  * ``TwinScreen``                      the OpenCV screen (ui_toolkit), ``run`` the main loop.
+  * ``OfflineBrain`` / ``LLMBrain`` (``GeminiBrain``, ``ClaudeBrain``) decide what the twin says
+    and signs (``Turn``); ``clean_turn`` makes any model answer playable.
+  * ``animate``       the twin's hands at time t for a turn (phrases, two-handed signs).
+  * ``twin_avatar``   the twin's moving face and body.
+  * ``TwinSession``   the conversation + turn state machine (no drawing).
+  * ``TwinScreen``    the OpenCV screen (ui_toolkit), ``run`` the main loop.
 """
 from __future__ import annotations
 
 import json
+import math
 import os
 import random
 import re
@@ -38,6 +42,7 @@ import cv2
 import numpy as np
 
 import config
+import twin_avatar as av
 import ui_toolkit as ui
 from asl import db
 from asl.handart import render_hand
@@ -51,6 +56,9 @@ API_URL = "https://api.anthropic.com/v1/messages"
 API_VERSION = "2023-06-01"
 DEFAULT_MODEL = "claude-haiku-5-5"            # fast + cheap: a chat turn should feel instant
 KEY_FILE = config.ROOT / ".twin_api_key"
+GEMINI_URL = "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+DEFAULT_GEMINI_MODEL = "gemini-flash-latest"   # Google's alias for its current fast model
+GEMINI_KEY_FILE = config.ROOT / ".twin_gemini_key"
 API_TIMEOUT = 15.0
 THINK_MIN = 0.7                               # the twin never answers faster than this (feels natural)
 HINT_AFTER = 22.0                             # seconds stuck before the twin offers help
@@ -109,14 +117,28 @@ def spell_words(conn=None) -> list:
 # ----------------------------------------------------------------------------- one twin beat
 @dataclass
 class Turn:
-    """What the twin does in one beat: say something, and (usually) sign one word."""
+    """What the twin does in one beat: say something, sign a short phrase, and wait for ONE word
+    back from you (``mode`` / ``word`` is that reply, signed whole or fingerspelled)."""
     say: str = ""
-    mode: str | None = None          # "spell" | "sign" | None (chat only)
-    word: str | None = None          # "CAT" / "THANK YOU"
+    mode: str | None = None          # how you answer: "spell" | "sign" | None (chat only)
+    word: str | None = None          # the word you answer with: "GOOD" / "THANK YOU"
+    prompt: tuple = ()               # whole-word signs the twin signs to you ("HOW", "YOU"); empty = it
+    #                                  just signs ``word`` itself (echo practice)
+
+    def __post_init__(self):
+        self.prompt = tuple(self.prompt or ())
 
     @property
     def signs(self) -> bool:
         return self.mode is not None and bool(self.word)
+
+    def phrase(self) -> list:
+        """What the twin's hands do, in order: [(mode, word), ...]."""
+        if not self.signs:
+            return []
+        if self.prompt:
+            return [("sign" if w in SIGN_WORDS else "spell", w) for w in self.prompt]
+        return [(self.mode, self.word)]
 
     def steps(self) -> list:
         """What the player must sign back, in order (letters, or the one word-sign id)."""
@@ -127,13 +149,42 @@ class Turn:
         return []
 
     def to_json(self) -> str:
-        return json.dumps({"say": self.say,
-                           "sign": {"mode": self.mode, "word": self.word} if self.signs else None})
+        return json.dumps({"say": self.say, "signs": list(self.prompt),
+                           "expect": {"mode": self.mode, "word": self.word} if self.signs else None})
 
+
+@dataclass(frozen=True)
+class Exchange:
+    """One little back-and-forth: the twin signs ``signs`` (= ``say`` in English), you answer ``reply``."""
+    signs: tuple
+    say: str
+    reply: str
+    after: str                       # what the twin says once you've answered
+
+
+HELLO_EX = Exchange(("HELLO",), "Wave hello back to me!", "HELLO", "Nice to meet you!")
+HOW_EX = Exchange(("HOW", "YOU"), "How are you?", "GOOD", "Glad you're good!")
+EXCHANGES = (
+    HOW_EX,
+    Exchange(("HOW", "YOU"), "How are you feeling?", "FINE", "Good to hear."),
+    Exchange(("HOW", "YOU"), "How's your day? Happy?", "HAPPY", "Love that for you!"),
+    Exchange(("YOU", "HAPPY"), "Are you happy today?", "YES", "Me too!"),
+    Exchange(("YOU", "WANT", "EAT"), "Are you hungry?", "YES", "Same here!"),
+    Exchange(("YOU", "WANT", "WATER"), "Do you want some water?", "YES", "Staying hydrated, nice."),
+    Exchange(("YOU", "LIKE", "SCHOOL"), "Do you like school?", "YES", "Cool, learning is fun."),
+    Exchange(("YOU", "NEED", "HELP"), "Do you need any help?", "NO", "Great, you've got this!"),
+    Exchange(("YOU", "SAD"), "Are you sad?", "NO", "Glad to hear it!"),
+    Exchange(("ME", "YOU", "FRIEND"), "We're friends, right?", "YES", "Best friends!"),
+    Exchange(("PLEASE", "YOU", "HELP", "ME"), "Can you help me?", "YES", "Thank you!"),
+    Exchange(("YOU", "LOVE", "FAMILY"), "Do you love your family?", "YES", "That's lovely."),
+    Exchange(("YOU", "WANT", "PLAY"), "Do you want to play?", "YES", "Let's play!"),
+    Exchange(("YOU", "SLEEP"), "Did you sleep well?", "YES", "Nice, you must feel rested."),
+    Exchange(("YOU", "GO", "HOME"), "Are you going home now?", "NO", "Then stay a little longer!"),
+)
 
 PRAISE = ["Nice one, {n}!", "Yes! That's it.", "Perfect - you got it.", "Great signing!",
           "Spot on!", "You're getting good at this.", "Smooth!"]
-RETRY = ["No worries, that one is tricky. Let's try another.", "That's okay! New word coming up.",
+RETRY = ["No worries, that one is tricky. Let's try another.", "That's okay! New question coming up.",
          "Skipping is fine - here's a different one."]
 SMALLTALK = [
     (("how are you", "how r u", "how's it", "hows it"), "I'm great - I live to practise signing with you!"),
@@ -147,8 +198,10 @@ SMALLTALK = [
 
 
 class OfflineBrain:
-    """Scripted twin: no network, no key. Always returns a valid, recognisable word."""
+    """Scripted twin: no network, no key. Always returns a valid, recognisable turn."""
     name = "offline"
+    label = "Offline replies"
+    is_llm = False
     last_error = None
 
     def __init__(self, signs=None, rng=None, spell=None, style=None):
@@ -157,7 +210,11 @@ class OfflineBrain:
         self.spell = spell if spell is not None else spell_words()
         self.style = style                 # None = follow config.WORD_STYLE live
         self.last = None
+        self.current: Exchange | None = None
+        self.seen: list = []
+        self._first_done = False
 
+    # -- one word to sign back (also the fallback for a confused model)
     def pick(self, count=0, want=None) -> Turn:
         """A word to sign. ``want`` is a word the player mentioned (used when possible)."""
         modes = allowed_modes(self.style)
@@ -179,43 +236,78 @@ class OfflineBrain:
         self.last = turn.word
         return turn
 
+    # -- a little conversation
+    def _playable(self, ex: Exchange) -> bool:
+        signs = set(usable_sign_words(self.signs)) if self.signs is not None else set(SIGN_WORDS)
+        return all(w in signs for w in ex.signs) and (ex.reply in signs or good_spelling(ex.reply))
+
+    def _turn_for(self, ex: Exchange, say: str) -> Turn:
+        modes = list(allowed_modes(self.style))
+        usable = set(usable_sign_words(self.signs)) if self.signs is not None else set(SIGN_WORDS)
+        if ex.reply not in usable:
+            modes = [m for m in modes if m == "spell"] or ["spell"]
+        if not good_spelling(ex.reply):
+            modes = [m for m in modes if m == "sign"] or ["sign"]
+        mode = self.rng.choice(modes)
+        self.current = ex
+        self.seen = (self.seen + [ex])[-6:]
+        self.last = ex.reply
+        return Turn(say=say, mode=mode, word=ex.reply, prompt=ex.signs)
+
+    def exchange(self, count=0, want=None, say=None, forced: Exchange | None = None) -> Turn:
+        """The next question. ``want`` = a word (or list of words) you mentioned, used as the topic."""
+        wants = [want] if isinstance(want, str) else list(want or [])
+        pool = [e for e in EXCHANGES if self._playable(e)]
+        if forced is not None and self._playable(forced):
+            ex = forced
+        else:
+            fresh = [e for e in pool if e not in self.seen] or [e for e in pool if e is not self.current] or pool
+            on_topic = [e for e in fresh if any(w in e.signs or w == e.reply for w in wants)]
+            if not fresh:
+                return self.pick(count, wants[0] if wants else None)
+            ex = self.rng.choice(on_topic or fresh)
+        return self._turn_for(ex, say if say is not None else ex.say)
+
     def turn(self, event: dict, convo=None) -> Turn:
         kind = event.get("type")
         count = int(event.get("count", 0))
+        name = event.get("name", "there")
         if kind == "start":
-            modes = allowed_modes(self.style)
-            if "sign" in modes and "HELLO" in usable_sign_words(self.signs):
-                first = Turn(mode="sign", word="HELLO")
-            else:
-                first = Turn(mode="spell", word="HI")
-            first.say = (f"Hi {event.get('name', 'there')}! I'm your twin. "
-                         "Watch me sign, then sign it back to me.")
-            return self._remember(first)
+            self.seen, self._first_done = [], False
+            return self.exchange(count, say=f"Hi {name}! I'm your twin. Let's chat in sign. {HELLO_EX.say}",
+                                 forced=HELLO_EX if self._playable(HELLO_EX) else None)
         if kind == "signed_back":
-            t = self.pick(count)
-            line = self.rng.choice(PRAISE).format(n=event.get("name", "friend"))
+            after = self.current.after if self.current else self.rng.choice(PRAISE).format(n=name)
             streak = int(event.get("streak", 0))
             if streak and streak % 5 == 0:
-                line = f"{streak} in a row - you're on fire!"
-            t.say = f"{line} Next one:"
-            return t
+                after = f"{streak} in a row - you're on fire!"
+            forced = HOW_EX if not self._first_done else None
+            self._first_done = True
+            nxt = self.exchange(count, forced=forced)
+            nxt.say = f"{after} {nxt.say}"
+            return nxt
         if kind == "skipped":
-            t = self.pick(count)
-            t.say = self.rng.choice(RETRY)
-            return t
+            nxt = self.exchange(count)
+            nxt.say = f"{self.rng.choice(RETRY)} {nxt.say}"
+            return nxt
         text = str(event.get("text", "")).strip()
         low = text.lower()
-        want = self._mentioned(low)
-        t = self.pick(count, want)
+        wants = self._mentioned_all(low)
+        want = wants[0] if wants else None
         reply = next((r for keys, r in SMALLTALK if any(k in low for k in keys)), None)
-        t.say = reply or ("Good to hear from you! Let's try this one." if want is None
-                          else f"You said {want.lower()} - watch how I sign it.")
-        return t
+        lead = reply or ("Good to hear from you!" if want is None else f"You said {want.lower()} - nice.")
+        nxt = self.exchange(count, wants)
+        nxt.say = f"{lead} {nxt.say}"
+        return nxt
 
     def _mentioned(self, low: str):
-        """The word you most likely want signed. Only words playable in the current mode count
-        (a word sign in sign mode, a short word in spell mode); the longest, most specific
-        word wins ("show me cat" -> CAT), and a tie goes to a word sign."""
+        """The word you most likely want to talk about (see ``_mentioned_all``), or None."""
+        found = self._mentioned_all(low)
+        return found[0] if found else None
+
+    def _mentioned_all(self, low: str) -> list:
+        """Words you mentioned that the twin can sign, best first. Only playable words count; the
+        longest, most specific word wins ("show me cat" -> CAT), and a tie goes to a word sign."""
         modes = allowed_modes(self.style)
         signs = set(usable_sign_words(self.signs))
 
@@ -229,36 +321,44 @@ class OfflineBrain:
                 if cand and playable(cand):
                     found.append((len(w), cand in signs, cand))
                     break
-        return max(found)[2] if found else None
+        return list(dict.fromkeys(w for _, _, w in sorted(found, reverse=True)))
 
 
 def clean_turn(raw, *, signs=None, fallback: OfflineBrain | None = None, count=0) -> Turn:
     """Turn model output into a Turn the game can play: invalid or disallowed words are swapped
-    for a safe one, so a confused answer never breaks the game."""
+    for a safe one, so a confused answer never breaks the game. Accepts the dialogue shape
+    {"say", "signs": [...], "expect": {"mode", "word"}} and the older {"say", "sign": {...}}."""
     fallback = fallback or OfflineBrain(signs)
     say = ""
     sign = None
+    words = None
     if isinstance(raw, dict):
         say = re.sub(r"\s+", " ", str(raw.get("say") or "")).strip()[:240]
-        sign = raw.get("sign")
+        sign = raw.get("expect") if "expect" in raw else raw.get("sign")
+        words = raw.get("signs")
     modes = allowed_modes(fallback.style)
+    usable = usable_sign_words(signs)
+    prompt = ()
+    if isinstance(words, (list, tuple)):
+        cleaned = [re.sub(r"\s+", " ", str(w)).strip().upper().replace("-", " ") for w in words]
+        prompt = tuple(w for w in cleaned if w in usable)[:6]
     if isinstance(sign, dict):
         mode = str(sign.get("mode") or "").lower()
         word = re.sub(r"\s+", " ", str(sign.get("word") or "")).strip().upper().replace("-", " ")
-        if mode == "sign" and "sign" in modes and word in usable_sign_words(signs):
-            return Turn(say, "sign", word)
+        if mode == "sign" and "sign" in modes and word in usable:
+            return Turn(say, "sign", word, prompt)
         if mode == "spell" and "spell" in modes and good_spelling(word):
-            return Turn(say, "spell", word)
+            return Turn(say, "spell", word, prompt)
         if mode == "sign" and "spell" in modes and good_spelling(word):     # no such sign: spell it
-            return Turn(say, "spell", word)
-        pick = fallback.pick(count)                        # asked for something we can't play
-        pick.say = say
+            return Turn(say, "spell", word, prompt)
+        pick = fallback.exchange(count)                    # asked for something we can't play
         return pick
     return Turn(say, None, None)                            # chat only
 
 
-# ----------------------------------------------------------------------------- Claude
+# ----------------------------------------------------------------------------- the language models
 def find_api_key() -> str | None:
+    """Anthropic (Claude) key: ANTHROPIC_API_KEY, or the one line in ``.twin_api_key``."""
     key = os.environ.get("ANTHROPIC_API_KEY", "").strip()
     if not key:
         try:
@@ -268,15 +368,31 @@ def find_api_key() -> str | None:
     return key or None
 
 
-class ClaudeBrain:
-    """The twin's voice from the Anthropic API. Any failure falls back to the offline twin
-    for that turn (``last_error`` says why, the screen shows it)."""
-    name = "claude"
+def find_gemini_key() -> str | None:
+    """Google Gemini key: GEMINI_API_KEY / GOOGLE_API_KEY, or the one line in ``.twin_gemini_key``."""
+    key = (os.environ.get("GEMINI_API_KEY", "") or os.environ.get("GOOGLE_API_KEY", "")).strip()
+    if not key:
+        try:
+            key = GEMINI_KEY_FILE.read_text(encoding="utf-8").strip()
+        except OSError:
+            key = ""
+    return key or None
+
+
+class LLMBrain:
+    """The twin's voice from a language model. Subclasses only say how to ask (``ask``). Any failure
+    falls back to the offline twin for that turn (``last_error`` says why, the screen shows it).
+
+    To plug in another AI, subclass this, set ``name`` / ``label`` and implement
+    ``ask(convo) -> str`` (return the model's raw text); see GeminiBrain below for a ~20 line example."""
+    name = "llm"
+    label = "AI"
+    is_llm = True
 
     def __init__(self, api_key, *, model=None, signs=None, fallback: OfflineBrain | None = None,
                  twin_name=TWIN_NAME, opener=None):
         self.api_key = api_key
-        self.model = model or os.environ.get("TWIN_MODEL") or DEFAULT_MODEL
+        self.model = model
         self.signs = signs
         self.fallback = fallback or OfflineBrain(signs)
         self.twin_name = twin_name
@@ -289,20 +405,24 @@ class ClaudeBrain:
         signs = ", ".join(usable_sign_words(self.signs))
         return (
             f'You are "{self.twin_name}", the player\'s friendly AI digital twin inside an ASL '
-            "(American Sign Language) practice game - a little like Cortana. Each turn you chat "
-            "briefly AND sign ONE word to the player. The player then signs it back on their "
-            "webcam: letter by letter if you fingerspell it, or as one whole word sign.\n\n"
-            'Reply with JSON only, no markdown: {"say": "<1-2 short friendly sentences, at most '
-            '25 words>", "sign": {"mode": "spell" or "sign", "word": "<WORD>"}} - or "sign": null '
-            "if you only want to chat.\n"
-            f"- mode \"sign\": the word must be exactly one of: {signs}.\n"
-            "- mode \"spell\": a simple everyday English word of 2-5 letters, upper-case A-Z only, "
-            "without the letters J or Z.\n"
+            "(American Sign Language) practice game - a little like Cortana. You hold a SHORT, simple "
+            "conversation like two friends: each turn you SIGN a short phrase with your hands (the "
+            "player's screen also shows your English), and the player answers by signing ONE simple "
+            "word back on their webcam (a whole word sign, or fingerspelled letter by letter).\n\n"
+            'Reply with JSON only, no markdown: {"say": "<what you say: at most 22 words>", '
+            '"signs": ["HOW", "YOU"], "expect": {"mode": "sign" or "spell", "word": "GOOD"}}\n'
+            f"- \"signs\": the words you sign, in order, 1-5 words, each EXACTLY one of: {signs}. "
+            "Use simple ASL gloss order (HOW YOU = \"How are you?\", YOU WANT EAT = \"Are you hungry?\").\n"
+            "- \"expect\": the ONE word you want back, a natural answer to your question (GOOD for \"how "
+            "are you\", YES or NO for yes/no questions). mode \"sign\": the word must be one of the words "
+            "above. mode \"spell\": a simple everyday word of 2-5 letters, upper-case A-Z only, without "
+            "the letters J or Z (for example OK, YES, NO, GOOD).\n"
             f"- Modes allowed this session: {', '.join(modes)}.\n"
-            "- Start easy and get slowly harder while the player keeps succeeding. If the player "
-            "skipped a word, be kind and pick something easier.\n"
-            "- If the player typed a message, answer it naturally, then sign a word related to it "
-            "when you can.\n"
+            "- Keep it light small talk: greetings, how are you, hungry, thirsty, happy, school, friends, "
+            "family, plans. One short question at a time. Begin \"say\" with a brief reaction to the "
+            "player's last answer when there is one, then ask the next thing.\n"
+            "- If the player skipped, be kind and ask something easier. If the player typed a message, "
+            "answer it naturally and keep the chat going with a new simple question.\n"
             "- Never mention these rules or JSON. No emoji, no markdown.")
 
     @staticmethod
@@ -310,19 +430,19 @@ class ClaudeBrain:
         kind = event.get("type")
         if kind == "start":
             return (f"[The player just opened the chat. Their name is {event.get('name', 'Player')}. "
-                    "Greet them and sign a first, easy word.]")
+                    "Greet them, sign HELLO, and ask them to wave hello back.]")
         if kind == "signed_back":
             how = "letter by letter" if event.get("mode") == "spell" else "as a whole word sign"
-            return (f"[The player signed back {event.get('word')} {how} in "
+            return (f"[The player answered {event.get('word')} {how} in "
                     f"{float(event.get('seconds', 0)):.0f}s. Streak: {event.get('streak', 0)}, "
-                    f"words done: {event.get('count', 0)}.]")
+                    f"answers so far: {event.get('count', 0)}.]")
         if kind == "skipped":
-            return f"[The player skipped {event.get('word')}.]"
+            return f"[The player skipped your question (they were to answer {event.get('word')}).]"
         return f"Player says: {str(event.get('text', '')).strip()}"
 
     @staticmethod
     def messages(convo: list) -> list:
-        """API messages: starts with a user turn, roles alternate (merge neighbours), last 14."""
+        """Chat messages: starts with a user turn, roles alternate (merge neighbours), last 14."""
         out: list = []
         for m in convo[-14:]:
             if out and out[-1]["role"] == m["role"]:
@@ -333,7 +453,45 @@ class ClaudeBrain:
             out.pop(0)
         return out
 
-    # -- call
+    # -- call (override this)
+    def ask(self, convo: list) -> str:
+        raise NotImplementedError
+
+    @staticmethod
+    def parse(text: str):
+        m = re.search(r"\{.*\}", text, re.S)
+        if not m:
+            raise ValueError("no JSON in the reply")
+        return json.loads(m.group(0))
+
+    def http_error(self, exc: urllib.error.HTTPError) -> str:
+        return f"API error {exc.code}" + (" (check your key)" if exc.code in (400, 401, 403) else "")
+
+    def turn(self, event: dict, convo=None) -> Turn:
+        count = int(event.get("count", 0))
+        try:
+            raw = self.parse(self.ask(list(convo or [{"role": "user", "content": self.event_text(event)}])))
+            self.last_error = None
+            return clean_turn(raw, signs=self.signs, fallback=self.fallback, count=count)
+        except urllib.error.HTTPError as exc:
+            self.last_error = self.http_error(exc)
+        except Exception as exc:  # noqa: BLE001 - offline, bad JSON, timeout ... never break the game
+            self.last_error = f"{type(exc).__name__}: {exc}"[:80]
+        return self.fallback.turn(event, convo)
+
+
+class ClaudeBrain(LLMBrain):
+    """Anthropic's Claude (Messages API)."""
+    name = "claude"
+    label = "Claude"
+
+    def __init__(self, api_key, **kw):
+        super().__init__(api_key, **kw)
+        self.model = self.model or os.environ.get("TWIN_MODEL") or DEFAULT_MODEL
+
+    def http_error(self, exc):
+        return f"API error {exc.code}" + (" (check your key)" if exc.code in (401, 403) else "")
+
     def ask(self, convo: list) -> str:
         body = json.dumps({"model": self.model, "max_tokens": 300, "system": self.system_prompt(),
                            "messages": self.messages(convo)}).encode()
@@ -344,44 +502,70 @@ class ClaudeBrain:
             data = json.loads(resp.read().decode("utf-8"))
         return "".join(b.get("text", "") for b in data.get("content", []) if b.get("type") == "text")
 
-    @staticmethod
-    def parse(text: str):
-        m = re.search(r"\{.*\}", text, re.S)
-        if not m:
-            raise ValueError("no JSON in the reply")
-        return json.loads(m.group(0))
 
-    def turn(self, event: dict, convo=None) -> Turn:
-        count = int(event.get("count", 0))
-        try:
-            raw = self.parse(self.ask(list(convo or [{"role": "user", "content": self.event_text(event)}])))
-            self.last_error = None
-            return clean_turn(raw, signs=self.signs, fallback=self.fallback, count=count)
-        except urllib.error.HTTPError as exc:
-            self.last_error = f"API error {exc.code}" + (" (check your key)" if exc.code in (401, 403) else "")
-        except Exception as exc:  # noqa: BLE001 - offline, bad JSON, timeout ... never break the game
-            self.last_error = f"{type(exc).__name__}: {exc}"[:80]
-        return self.fallback.turn(event, convo)
+class GeminiBrain(LLMBrain):
+    """Google Gemini (generateContent REST API). Set GEMINI_API_KEY, or put the key in
+    ``.twin_gemini_key``; pick another model with TWIN_GEMINI_MODEL."""
+    name = "gemini"
+    label = "Gemini"
+
+    def __init__(self, api_key, **kw):
+        super().__init__(api_key, **kw)
+        self.model = self.model or os.environ.get("TWIN_GEMINI_MODEL") or DEFAULT_GEMINI_MODEL
+
+    def ask(self, convo: list) -> str:
+        body = {"systemInstruction": {"parts": [{"text": self.system_prompt()}]},
+                "contents": [{"role": "user" if m["role"] == "user" else "model",
+                              "parts": [{"text": m["content"]}]} for m in self.messages(convo)],
+                "generationConfig": {"maxOutputTokens": 1024, "temperature": 0.8,
+                                     "responseMimeType": "application/json"}}
+        req = urllib.request.Request(GEMINI_URL.format(model=self.model), data=json.dumps(body).encode(),
+                                     method="POST", headers={"content-type": "application/json",
+                                                             "x-goog-api-key": self.api_key})
+        with self.opener(req, timeout=API_TIMEOUT) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        cands = data.get("candidates") or []
+        parts = ((cands[0].get("content") or {}).get("parts") or []) if cands else []
+        text = "".join(p.get("text", "") for p in parts)
+        if not text:
+            raise ValueError("Gemini sent no text (blocked or empty)")
+        return text
 
 
 def make_brain(name="Player", signs=None):
+    """Pick the twin's voice. TWIN_PROVIDER = auto (default) | gemini | claude | offline. Auto uses
+    Gemini if a Gemini key exists, else Claude if a Claude key exists, else the offline twin."""
     offline = OfflineBrain(signs)
-    key = find_api_key()
-    return ClaudeBrain(key, signs=signs, fallback=offline) if key else offline
+    provider = (os.environ.get("TWIN_PROVIDER") or "auto").strip().lower()
+    if provider == "offline":
+        return offline
+    if provider in ("auto", "gemini"):
+        key = find_gemini_key()
+        if key:
+            return GeminiBrain(key, signs=signs, fallback=offline)
+    if provider in ("auto", "claude"):
+        key = find_api_key()
+        if key:
+            return ClaudeBrain(key, signs=signs, fallback=offline)
+    return offline
 
 
-# ----------------------------------------------------------------------------- the twin's hand
+# ----------------------------------------------------------------------------- the twin's hands
 @dataclass
 class HandFrame:
-    features: np.ndarray          # 63 normalised floats
+    features: np.ndarray          # 63 normalised floats (the signing hand)
     offset: tuple                 # wrist offset in hand-lengths (x right, y down)
     letter: str                   # "J"/"Z" while signing those (draws the motion arrow), else ""
-    step: int                     # which step of the word is being shown
-    total: float                  # seconds for one pass of the whole word
+    step: int                     # which letter of a fingerspelled word is being shown
+    total: float                  # seconds for one pass of the whole phrase
+    item: int = 0                 # which word of the phrase is being signed
+    place: str = "space"          # where the sign is made: forehead / face / chin / chest / space
+    other: tuple | None = None    # (features, offset) for the second hand in a two-handed sign
 
 
 LETTER_SECONDS = 1.15            # time per fingerspelled letter
 LETTER_MORPH = 0.3
+WORD_GAP = 0.25                  # pause between two words of a phrase
 
 
 def _smooth(k: float) -> float:
@@ -393,38 +577,36 @@ def _pose(sign_id: str, signs: dict) -> np.ndarray:
     return np.asarray(signs[sign_id].canonical_landmarks, dtype=np.float32)
 
 
-def animation_length(turn: Turn) -> float:
-    """Seconds for the twin to sign the turn's word once (the 'watch me' phase)."""
-    if turn.mode == "spell":
-        return len(turn.steps()) * LETTER_SECONDS + 0.7
-    ws = SIGN_WORDS.get(turn.word or "")
-    if ws is None:
-        return 0.0
-    return 0.6 + _sign_travel(ws) + 0.9
-
-
 def _sign_travel(ws) -> float:
     return min(2.4, max(1.2, 0.45 * len(ws.path)))
 
 
-def animate(turn: Turn, t: float, signs: dict, loop=True) -> HandFrame | None:
-    """The twin's hand ``t`` seconds into signing ``turn``."""
-    if not turn.signs:
-        return None
-    total = animation_length(turn)
-    if total <= 0:
-        return None
-    t = (t % (total + 0.8)) if loop else min(t, total)        # a short rest between repeats
-    t = min(t, total)
-    if turn.mode == "spell":
-        steps = turn.steps()
+def item_length(mode: str, word: str) -> float:
+    """Seconds to sign one word (a whole-word sign, or fingerspelled)."""
+    if mode == "spell":
+        return len(spelling(word or "")) * LETTER_SECONDS + 0.7
+    ws = SIGN_WORDS.get(word or "")
+    return 0.0 if ws is None else 0.6 + _sign_travel(ws) + 0.9
+
+
+def animation_length(turn: Turn) -> float:
+    """Seconds for the twin to sign its whole phrase once (the 'watch me' phase)."""
+    items = turn.phrase()
+    if not items:
+        return 0.0
+    return sum(item_length(m, w) for m, w in items) + WORD_GAP * (len(items) - 1)
+
+
+def _item_frame(mode: str, word: str, t: float, signs: dict) -> HandFrame:
+    if mode == "spell":
+        steps = spelling(word)
         i = min(len(steps) - 1, int(t / LETTER_SECONDS))
         cur = _pose(steps[i], signs)
         prev = _pose(steps[i - 1], signs) if i > 0 else cur
         k = _smooth((t - i * LETTER_SECONDS) / LETTER_MORPH)
         feats = (1 - k) * prev + k * cur
-        return HandFrame(feats, (0.0, 0.0), steps[i] if steps[i] in ("J", "Z") else "", i, total)
-    ws = SIGN_WORDS[turn.word]
+        return HandFrame(feats, (0.0, 0.0), steps[i] if steps[i] in ("J", "Z") else "", i, 0.0, 0, "face")
+    ws = SIGN_WORDS[word]
     start = handshape_features(*ws.start)
     end = handshape_features(*ws.end) if ws.end else start
     path = np.asarray(ws.path, dtype=np.float32)
@@ -434,7 +616,27 @@ def animate(turn: Turn, t: float, signs: dict, loop=True) -> HandFrame | None:
     hi = min(len(path) - 1, lo + 1)
     pos = path[lo] + (path[hi] - path[lo]) * (idx - lo)
     feats = start + (end - start) * _smooth(u)
-    return HandFrame(feats, (float(pos[0]), float(pos[1])), "", 0, total)
+    other = (feats, (-float(pos[0]), float(pos[1]))) if "both" in (ws.how or "").lower() else None
+    return HandFrame(feats, (float(pos[0]), float(pos[1])), "", 0, 0.0, 0, ws.place or "space", other)
+
+
+def animate(turn: Turn, t: float, signs: dict, loop=True) -> HandFrame | None:
+    """The twin's hands ``t`` seconds into signing its phrase."""
+    items = turn.phrase()
+    total = animation_length(turn)
+    if not items or total <= 0:
+        return None
+    t = (t % (total + 0.8)) if loop else min(t, total)        # a short rest between repeats
+    t = min(t, total)
+    acc = 0.0
+    for idx, (mode, word) in enumerate(items):
+        length = item_length(mode, word)
+        if t <= acc + length + WORD_GAP or idx == len(items) - 1:
+            frame = _item_frame(mode, word, min(max(0.0, t - acc), length), signs)
+            frame.item, frame.total = idx, total
+            return frame
+        acc += length + WORD_GAP
+    return None
 
 
 def blit_rgba(canvas: np.ndarray, sprite: np.ndarray, x: int, y: int) -> None:
@@ -480,6 +682,7 @@ class TwinSession:
         self.best = 0
         self.hinted = False
         self.thinking = False
+        self.happy_until = 0.0
         self._lock = threading.Lock()
         self._result = None
         self._queued: dict | None = None
@@ -492,9 +695,18 @@ class TwinSession:
 
     @property
     def brain_label(self) -> str:
-        if getattr(self.brain, "name", "") != "claude":
+        label = getattr(self.brain, "label", None)
+        if label is None or not getattr(self.brain, "is_llm", False):
             return "Offline replies"
-        return "Claude" + (" (offline right now)" if self.brain.last_error else "")
+        return label + (" (offline right now)" if self.brain.last_error else "")
+
+    def mood(self, now: float) -> str:
+        """Which face the twin pulls: happy after a right answer, thinking, talking (signing), listening."""
+        if now < self.happy_until:
+            return "happy"
+        if self.thinking or self.turn is None:
+            return "think"
+        return {"watch": "talk", "turn": "listen"}.get(self.phase, "idle")
 
     @property
     def error(self):
@@ -557,7 +769,7 @@ class TwinSession:
         self.turn = turn
         self.turn_no += 1
         self.phase, self.phase_at, self.anim_at, self.hinted = "watch", now, now, False
-        self.say("twin", f"*signs {turn.word}*", sign=True)
+        self.say("twin", "*signs " + " ".join(w for _, w in turn.phrase()) + "*", sign=True)
 
     def _apply(self, turn: Turn, now: float):
         self.thinking = False
@@ -603,8 +815,8 @@ class TwinSession:
         t = self.turn
         if t.mode == "sign":
             ws = SIGN_WORDS[t.word]
-            return f"Stuck on {t.word}? {ws.how or 'Watch my hand again with Replay.'}"
-        return f"Stuck on {t.word}? Press Replay to watch me spell it again, one letter at a time."
+            return f"Stuck? Your answer is {t.word}. {ws.how or 'Press Replay to see it again.'}"
+        return f"Stuck? Spell {t.word} letter by letter - press Replay and I'll show you each letter."
 
     def _succeed(self, now: float):
         turn = self.turn
@@ -612,6 +824,7 @@ class TwinSession:
         self.streak += 1
         self.best = max(self.best, self.streak)
         self.say("you", f"*signed {turn.word}*", sign=True)
+        self.happy_until = now + 1.8
         event = {"type": "signed_back", "word": turn.word, "mode": turn.mode,
                  "seconds": now - self.turn_at}
         self._end_turn()
@@ -756,36 +969,91 @@ class TwinScreen:
         self._draw_chat(canvas, now)
         self.ui.draw(canvas, now)
 
+    # where each kind of sign is made, relative to the card's centre-x and top (logical px)
+    HAND_PLACE = {"forehead": (150, 208), "face": (150, 222), "chin": (150, 240), "chest": (84, 300),
+                  "space": (172, 292)}
+    HAND_INK = (90, 42, 30)                                    # navy, BGR
+    PINK = "#E8688A"
+
+    def _hand(self, canvas, features, rect, anchor, offset, palm, *, letter="", mirror=False):
+        """One floating hand: ``anchor`` = wrist rest position (logical px), ``offset`` in hand-lengths."""
+        x, y, w, h = rect
+        sprite, wrist = render_hand(features, ui.px(palm), mirror=mirror, letter=letter,
+                                    fill=(255, 255, 255), ink=self.HAND_INK, fill_alpha=0.94, line_alpha=1.0)
+        bx = min(x + w - 60, max(x + 60, anchor[0] + offset[0] * palm * (-1 if mirror else 1)))
+        by = min(y + h - 6, max(y + 150, anchor[1] + offset[1] * palm))
+        X, Y = ui.px(x), ui.px(y)                              # hands never leave the card
+        view = canvas[Y:Y + ui.px(h), X:X + ui.px(w)]
+        blit_rgba(view, sprite, ui.px(bx) - int(wrist[0]) - X, ui.px(by) - int(wrist[1]) - Y)
+
     def _draw_twin(self, canvas, now):
         th, s = self.theme, self.session
         rect = (40, 84, 560, 322)
         self._card(canvas, rect)
         x, y, w, h = rect
-        label = {"watch": "Watch me...", "turn": "Your turn - sign it back!",
+        frame = s.hand_frame(now) if s.phase == "watch" or s.phase == "turn" else None
+        gaze = None
+        if frame is not None and s.phase == "watch":
+            gaze = (0.35 + 0.5 * max(-1.0, min(1.0, frame.offset[0])), 0.55)
+        look = av.mood_look(s.mood(now), now, gaze)
+        av.draw_avatar(canvas, rect, look, ink=th.ink if th.light else th.text, fill=th.panel,
+                       accent=self.PINK, custom=av.load_custom())
+        label = {"watch": "Watch me...", "turn": "Your turn!",
                  "idle": "Thinking..." if s.thinking else "..."}[s.phase]
-        ui.draw_text(canvas, f"{TWIN_NAME.upper()}  -  {label}", (x + 22, y + 26), scale=0.5, thickness=2,
-                     anchor="midleft", color=th.text if th.light else th.muted, shadow=False)
-        frame = s.hand_frame(now)
+        ui.draw_text(canvas, label, (x + 22, y + 26), scale=0.55, thickness=2, anchor="midleft",
+                     color=th.text if th.light else th.muted, shadow=False)
+        cx = x + w / 2
+        palm = 70.0
+        bob = look.bob * 0.6
+        if frame is not None:
+            dx, dy = self.HAND_PLACE.get(frame.place, self.HAND_PLACE["space"])
+            self._hand(canvas, frame.features, rect, (cx + dx, y + dy + bob), frame.offset, palm,
+                       letter=frame.letter)
+            if frame.other is not None:                       # two-handed sign: the other hand mirrors
+                self._hand(canvas, frame.other[0], rect, (cx - dx, y + dy + bob), frame.other[1], palm,
+                           mirror=True)
+        if frame is None or frame.other is None:             # the free hand just floats
+            idle = handshape_features("OPEN-B", "out")
+            self._hand(canvas, idle, rect, (cx - 158, y + 284 + bob + 5 * math.sin(now * 1.9)),
+                       (0.0, 0.0), palm * 0.95, mirror=True)
         if frame is None:
-            ui.draw_text(canvas, "...", (x + w / 2, y + h / 2), scale=2.0, anchor="center", color=th.muted)
-            return
-        palm = 80.0                                            # logical px, wrist -> middle knuckle
-        sprite, wrist = render_hand(frame.features, ui.px(palm), letter=frame.letter,
-                                    fill=(255, 255, 255), ink=(40, 50, 110), fill_alpha=0.92,
-                                    line_alpha=1.0)
-        bx, by = x + w / 2, y + 216                           # where the wrist rests
-        sx = ui.px(bx + frame.offset[0] * palm) - int(wrist[0])
-        sy = ui.px(by + frame.offset[1] * palm) - int(wrist[1])
-        blit_rgba(canvas, sprite, sx, sy)
+            idle = handshape_features("OPEN-B", "out")
+            self._hand(canvas, idle, rect, (cx + 158, y + 284 + bob + 5 * math.sin(now * 1.9 + 1.7)),
+                       (0.0, 0.0), palm * 0.95)
+        self._draw_banner(canvas, rect, frame, now)
+
+    def _draw_banner(self, canvas, rect, frame, now):
+        """Top-right of the twin card: the words it is signing, or the answer you owe it."""
+        th, s = self.theme, self.session
+        x, y, w, h = rect
         turn = s.turn
+        if turn is None or s.phase == "idle":
+            return
+        pill = (x + w - 276, y + 10, 262, 36)
+        ui.draw_shape(canvas, "rounded_rect", pill, th.ink if th.light else "#0D1224", border_radius=18)
+        px_, py_ = pill[0] + pill[2] / 2, pill[1] + 18
+        on = th.on_ink if th.light else "#FFFFFF"
+        if s.phase == "watch":
+            words = [wd for _, wd in turn.phrase()]
+            cur = frame.item if frame is not None else 0
+            sizes = [ui.text_size(wd, 0.55, 2)[0] for wd in words]
+            gap = 14
+            total = sum(sizes) + gap * (len(words) - 1)
+            scale = min(1.0, (pill[2] - 24) / max(1, total))
+            gx = px_ - total * scale / 2
+            for i, wd in enumerate(words):
+                ui.draw_text(canvas, wd, (gx, py_), scale=0.55 * scale, thickness=2, anchor="midleft",
+                             color=th.accent2 if (i == cur and not th.light) else (th.warn if i == cur else on),
+                             shadow=False)
+                gx += (sizes[i] + gap) * scale
+            return
         steps = turn.steps()
         if turn.mode == "spell":
-            show = frame.step if s.phase == "watch" else s.speller.step
-            draw_word(canvas, steps, min(show, len(steps) - 1) if s.phase == "watch" else show,
-                      (x + w / 2, y + h - 24), 0.9, th, max_width=w - 60)
+            draw_word(canvas, steps, min(s.speller.step, len(steps) - 1), (px_, py_), 0.6, th,
+                      max_width=pill[2] - 20)
         else:
-            ui.draw_text(canvas, turn.word, (x + w / 2, y + h - 24), scale=0.95, thickness=3,
-                         font=ui.FONT_BOLD, anchor="center", color=th.accent if not th.light else th.ink)
+            ui.draw_text(canvas, f"Answer: {turn.word}", (px_, py_), scale=0.6, thickness=2,
+                         anchor="center", color=on, shadow=False, max_width=pill[2] - 20)
 
     def _draw_camera(self, canvas, snap, error, now):
         th = self.theme
@@ -813,8 +1081,8 @@ class TwinScreen:
     def _draw_status(self, canvas, snap, now):
         th, s = self.theme, self.session
         tgt = s.target()
-        msg = {"watch": "Watch the twin's hand - then copy it.", "idle": "",
-               "turn": f"Now sign:  {sign_display(tgt) if tgt else ''}"}[s.phase]
+        msg = {"watch": "Watch the twin sign - then answer it.", "idle": "",
+               "turn": f"Answer with:  {sign_display(tgt) if tgt else ''}"}[s.phase]
         if s.phase == "turn" and s.turn is not None and s.turn.mode == "spell":
             msg += f"   (letter {s.speller.step + 1} of {len(s.speller.seq)} - hold it steady)"
         ui.draw_text(canvas, msg, (640, 432), scale=0.55, anchor="midleft",
@@ -827,7 +1095,7 @@ class TwinScreen:
             ui.draw_shape(canvas, "rounded_rect", (bar[0], bar[1], max(14, bar[2] * p), bar[3]),
                           th.good, border_radius=7)
         # how-to line for word signs
-        if s.turn is not None and s.turn.mode == "sign" and s.phase != "idle":
+        if s.turn is not None and s.turn.mode == "sign" and s.phase == "turn":
             how = SIGN_WORDS[s.turn.word].how
             for i, line in enumerate(wrap_text("How: " + how, 560, 0.46)[:2]):
                 ui.draw_text(canvas, line, (44, 424 + i * 21), scale=0.46, anchor="midleft",
@@ -845,8 +1113,8 @@ class TwinScreen:
         if s.thinking:
             dots = "." * (1 + int(now * 3) % 3)
             lines.append(("twin", f"{TWIN_NAME}:  {dots}", False))
-        if s.error and getattr(s.brain, "name", "") == "claude":
-            lines.append(("note", f"(Claude unavailable: {s.error} - using offline replies)", False))
+        if s.error and getattr(s.brain, "is_llm", False):
+            lines.append(("note", f"({s.brain.label} unavailable: {s.error} - using offline replies)", False))
         lines = lines[-6:]
         for i, (who, text, sign) in enumerate(lines):
             col = {"twin": th.accent2 if th.light else th.accent, "you": th.ink if th.light else "#FFFFFF",
