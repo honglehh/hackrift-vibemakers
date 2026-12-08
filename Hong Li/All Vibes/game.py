@@ -159,6 +159,9 @@ class VisionWorker(threading.Thread):
             clips = {}
         self.words = WordSignRecognizer(clips)
         self.sign_target = None    # set by the game when the target is a word sign
+        self.sign_extra = ()       # more word signs to listen for at the same time (any one finishes the
+                                   # turn, e.g. the Digital Friend asking "GOOD or BAD?"); no guide is drawn
+        self._extra_guides: dict = {}
         self.sign_quiet = False    # True: the sign is only a shortcut (spell or sign) -
                                    # watch for it but don't draw the "put your hand here" ring
         self.sign_refs: dict = {}  # sign_id -> reference start hand (from the DB)
@@ -256,6 +259,11 @@ class VisionWorker(threading.Thread):
                     self.events.put(ev)
                     if self.guide is not None:
                         self.guide.reset()
+            for extra in self.sign_extra:
+                if self._clip is None and self.words.has_yours(extra):
+                    ev = self.words.detect(extra, source="yours")
+                    if ev:
+                        self.events.put(ev)
             clip = self._clip
             if clip is not None and clip["start"] <= now <= clip["end"]:
                 clip["frames"].append(frame_rec)
@@ -331,6 +339,16 @@ class VisionWorker(threading.Thread):
                 self.face = self.face_tracker.process(rgb, int((now - t0) * 1000), now)
         mirror = DynamicRecognizer._signer_mirror(hand.handedness) if hand is not None else False
         st = self.guide.update(hand, self.face, now, mirror)
+        for extra in self.sign_extra:             # the other answers on offer: tracked, never drawn
+            g = self._extra_guides.get(extra)
+            if g is None:
+                g = self._extra_guides[extra] = SignGuide(extra, self.sign_refs.get(extra))
+            if g.update(hand, self.face, now, mirror).stage == "done":
+                self.events.put(WordSignResult(extra, 1.0))
+                g.reset()
+                self.words.reset()
+        for gone in [k for k in self._extra_guides if k not in self.sign_extra]:
+            del self._extra_guides[gone]
         if st.stage == "done":
             self.events.put(WordSignResult(tgt, 1.0))
             self.guide.reset()

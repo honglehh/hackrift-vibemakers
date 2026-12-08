@@ -20,9 +20,10 @@ python -m venv .venv
   - **Host a game** runs the server on your computer. Name the room, pick the match type, and choose how many bots fill empty seats and how good they are. You get a **room code**.
   - **Join a game:** type the host's room code (for example `R2M0-256A`).
   - **Just me + bots (offline):** the same setup screen as Host, but nothing goes on the network. Pick the match type, 1–9 bots and their difficulty, then **Start match**.
-- **Chat with your Digital Friend** is a short, friendly chat in sign language. A line-art friend (curly hair, glasses) signs a short phrase to you with two floating hands, for example HOW YOU ("How are you?"), and you sign ONE simple word back on your camera (GOOD). The screen always tells you which word to answer with. You can also type to it.
-  - Answers are a whole word sign or fingerspelled letter by letter, depending on Settings > **Words**.
-  - Works out of the box with built-in scripted chat (hello, how are you, hungry, happy, school, friends...).
+- **Chat with your Digital Friend** is a short, friendly chat in sign language. A line-art friend (curly hair, glasses) asks you a short question in plain English. The question is shown above its head and it signs every word that has a sign with two floating hands, lighting up each word as it signs it (for example "How are you?"). Small words that ASL leaves out ("are", "do", "to") are shown but not signed, and long sentences scroll sideways. You then sign back **any one** of the answers shown (for example GOOD, BAD or FINE) on your camera. You can also type to it.
+  - **It branches.** Every answer gets its own reaction and leads somewhere different: GOOD gets cheer and a question about your day, BAD gets sympathy and an offer to help, and so on. Each time you get a few different answers to choose from, and a fresh topic comes up when a thread ends, so no two chats go the same way.
+  - Answers are a whole word sign or fingerspelled letter by letter, depending on Settings > **Words**. Some answers (TIRED, OK, MOM) have no sign, so they only show up when fingerspelling is allowed.
+  - Works out of the box with the built-in script (`friend_script.py`: hello, how are you, hungry, school, family, friends...). Add your own topics there: each one is a few lines.
   - Optional: for free-form AI chat, Claude can be plugged in (`ANTHROPIC_API_KEY`, or the key on one line in a git-ignored `.friend_api_key` file next to `main.py`). Without a key it just uses the scripted chat.
   - **Your own look:** drop a transparent PNG called `friend_avatar.png` next to `main.py` and it replaces the drawn character (it just bobs gently). A prompt for an image AI: *"Simple flat line-art character, front view, head and shoulders, curly dark hair, round glasses, light stubble, grey t-shirt, thick navy outline, white fill, plain transparent background, hands NOT visible, PNG."*
 - **Settings** has these options:
@@ -401,6 +402,7 @@ The suite needs no camera. It covers:
 main.py            launcher: Sign Off menu (default) | --mode solo | friend | battle | classic
 menu.py            main menu: Learn, Multiplayer (Host/Join/offline bots), Digital Friend, Settings
 friend.py          Digital Friend chat mode: scripted (or optional Claude) brain, two signing hands
+friend_script.py   the friend's branching conversation (topics, answers, reactions)
 friend_avatar.py   the friend's moving line-art face and body
 server.py          WebSocket Battle Royale server (rules in the Room class, bots)
 network_client.py  threaded WebSocket client (overwrite buffers, JPEG thumbnails)

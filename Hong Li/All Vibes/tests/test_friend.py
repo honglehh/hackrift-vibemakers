@@ -63,7 +63,7 @@ class Vocabulary(unittest.TestCase):
         self.assertEqual(friend.Turn("hi").steps(), [])
         self.assertFalse(friend.Turn("hi").signs)
         self.assertEqual(json.loads(friend.Turn("yo", "spell", "CAT").to_json()),
-                         {"say": "yo", "signs": [], "expect": {"mode": "spell", "word": "CAT"}})
+                         {"say": "yo", "signs": [], "expect": [{"mode": "spell", "word": "CAT"}]})
         self.assertIsNone(json.loads(friend.Turn("yo").to_json())["expect"])
         t = friend.Turn("How are you?", "sign", "GOOD", ("HOW", "YOU"))
         self.assertEqual(json.loads(t.to_json())["signs"], ["HOW", "YOU"])
@@ -140,18 +140,14 @@ class OfflineBrainTests(unittest.TestCase):
         b = self.brain("sign")
         t = b.turn({"type": "chat", "text": "I'm so hungry"})
         self.assertIn("EAT", t.prompt)                               # the friend asks about food
-        self.assertTrue(t.say.endswith("Are you hungry?"))
+        self.assertTrue(t.say.startswith("Food sounds good!"))
         t = b.turn({"type": "chat", "text": "thanks a lot!"})
         self.assertIn("Anytime", t.say)
         self.assertTrue(valid(t))
-        t = self.brain("both").turn({"type": "chat", "text": "show me cat"})
-        self.assertIn("cat", t.say)                                  # it noticed the word
-        self.assertTrue(valid(t))
         t = self.brain("both").turn({"type": "chat", "text": "how are you?"})
         self.assertIn("great", t.say)
+        self.assertEqual(t.prompt, ("HOW", "YOU"))
         self.assertTrue(valid(t))
-        self.assertEqual(self.brain("both")._mentioned("show me cat"), "CAT")      # most specific word wins
-        self.assertEqual(self.brain("spell")._mentioned("spell me"), "ME")
 
     def test_unknown_chat_still_gets_a_playable_reply(self):
         for text in ("", "asdfgh qwerty", "😀😀", "x" * 300):
@@ -162,10 +158,11 @@ class OfflineBrainTests(unittest.TestCase):
     def test_praise_and_retry_lines(self):
         b = self.brain("both")
         b.turn({"type": "start", "name": "Tze"})
-        t = b.turn({"type": "signed_back", "name": "Tze", "count": 1, "streak": 1})
-        self.assertTrue(valid(t) and t.say.startswith("Nice to meet you!"))      # reacts to your HELLO...
+        t = b.turn({"type": "signed_back", "name": "Tze", "count": 1, "streak": 1, "word": "HELLO",
+                    "reaction": "Hello, {name}! It's really nice to meet you.", "next": "how"})
+        self.assertTrue(valid(t) and t.say.startswith("Hello, Tze! It's really nice to meet you."))
         self.assertEqual(t.prompt, ("HOW", "YOU"))                               # ...then "How are you?"
-        self.assertEqual(t.word, "GOOD")
+        self.assertTrue(2 <= len(t.words()) <= 3, t.words())                      # a real choice of answers
         self.assertTrue(t.say.endswith("How are you?"))
         t = b.turn({"type": "signed_back", "name": "Tze", "count": 5, "streak": 5})
         self.assertIn("5 in a row", t.say)
@@ -213,7 +210,7 @@ class CleanTurn(unittest.TestCase):
         t = friend.clean_turn({"say": "  just   chatting  ", "sign": None}, signs=SIGNS, fallback=self.fb())
         self.assertEqual((t.say, t.mode, t.word), ("just chatting", None, None))
         self.assertFalse(friend.clean_turn("nonsense", signs=SIGNS, fallback=self.fb()).signs)
-        self.assertEqual(len(friend.clean_turn({"say": "x" * 999}, signs=SIGNS, fallback=self.fb()).say), 240)
+        self.assertEqual(len(friend.clean_turn({"say": "x" * 999}, signs=SIGNS, fallback=self.fb()).say), 300)
 
 
 class FakeResponse:
@@ -522,7 +519,7 @@ class SessionFlow(unittest.TestCase):
         s.update(None, [], 100.0 + friend.THINK_MIN + 0.01)
         self.assertFalse(s.thinking)
         self.assertEqual(s.phase, "watch")
-        self.assertEqual([m.text for m in s.log], ["hey", "*signs CAT*"])
+        self.assertEqual([m.text for m in s.log], ["hey"])      # the friend's words, not a sign gloss
 
     def test_watch_then_your_turn_then_success_then_next_word(self):
         s, brain = self.session([friend.Turn("Hello!", "spell", "CAT"), friend.Turn("Great!", "sign", "YES")])
@@ -667,7 +664,7 @@ class SessionFlow(unittest.TestCase):
         now = self.sign_letters(s, "CAT", now)
         roles = [m["role"] for m in s.convo]
         self.assertEqual(roles, ["user", "assistant", "user"])
-        self.assertEqual(json.loads(s.convo[1]["content"])["expect"]["word"], "CAT")
+        self.assertEqual(json.loads(s.convo[1]["content"])["expect"][0]["word"], "CAT")
         self.assertIn("answered CAT", s.convo[2]["content"])
 
     def test_progress_for_each_kind_of_step(self):
@@ -820,6 +817,7 @@ class FakeWorker:
         self.stopped = False
         self.sign_refs = {}
         self.trail_letter = self.sign_target = self.sign_quiet = None
+        self.sign_extra = ()
 
     def start(self):
         pass

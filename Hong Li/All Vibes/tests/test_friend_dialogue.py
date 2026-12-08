@@ -11,11 +11,13 @@ from pathlib import Path
 from unittest import mock
 
 import numpy as np
+from types import SimpleNamespace
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import config  # noqa: E402
 import friend  # noqa: E402
 import friend_avatar as av  # noqa: E402
+import friend_script as sc  # noqa: E402
 import ui_toolkit as ui  # noqa: E402
 from asl import db  # noqa: E402
 
@@ -29,73 +31,198 @@ def style(s):
 
 
 def playable(t: friend.Turn) -> bool:
-    ok_reply = (t.mode == "sign" and t.word in friend.SIGN_WORDS) or (t.mode == "spell" and friend.good_spelling(t.word))
-    return bool(ok_reply and all(w in friend.SIGN_WORDS and friend.SIGN_WORDS[w].sign_id in SIGNS for w in t.prompt))
+    """Every answer on offer can be recognised, and everything the friend signs is a known sign."""
+    def ok(o):
+        return ((o.mode == "sign" and o.word in friend.SIGN_WORDS and friend.SIGN_WORDS[o.word].sign_id in SIGNS)
+                or (o.mode == "spell" and friend.good_spelling(o.word)))
+    return bool(t.options and all(ok(o) for o in t.options)
+                and all(w in friend.SIGN_WORDS and friend.SIGN_WORDS[w].sign_id in SIGNS for w in t.prompt))
+
+
+def answer(brain, turn, rng, name="Tze", count=1, streak=1):
+    """What the session sends the brain when you sign one of the turn's answers (picked at random)."""
+    opt = rng.choice(turn.options)
+    return brain.turn({"type": "signed_back", "name": name, "count": count, "streak": streak,
+                       "word": opt.word, "mode": opt.mode, "reaction": opt.say, "next": opt.next}), opt
+
+
+def ask(brain, node_id, name="Tze"):
+    return brain.topic(0, node_id, "", name)
+
+
+class ScriptData(unittest.TestCase):
+    def test_the_script_has_no_dangling_links(self):
+        self.assertEqual(sc.check(), [])
+
+    def test_phrases_use_up_to_five_known_signs(self):
+        lengths = set()
+        for node in sc.NODES.values():
+            lengths.add(len(node.signs))
+            self.assertTrue(1 <= len(node.signs) <= 5, node.id)
+            for w in node.signs:
+                self.assertIn(w, friend.SIGN_WORDS, node.id)
+                self.assertIn(friend.SIGN_WORDS[w].sign_id, SIGNS, node.id)
+        self.assertGreaterEqual(max(lengths), 4)                        # longer phrases are used...
+        self.assertIn(1, lengths)                                       # ...and so are short ones
+        self.assertGreaterEqual(len(lengths), 4)
+
+    def test_every_node_is_a_real_choice_with_a_reaction_each(self):
+        for node in sc.NODES.values():
+            words = [r.word for r in node.replies]
+            self.assertEqual(len(words), len(set(words)), node.id)
+            if node.id != "hello":
+                self.assertGreaterEqual(len(words), 2, node.id)
+            reactions = [r.say for r in node.replies]
+            self.assertEqual(len(reactions), len(set(reactions)), node.id)   # each answer has its own reply
+            for r in node.replies:
+                self.assertTrue(friend.SIGN_WORDS.get(r.word) or friend.good_spelling(r.word), (node.id, r.word))
+
+    def test_the_english_is_natural_and_complete(self):
+        lines = [n.say for n in sc.NODES.values()] + [r.say for n in sc.NODES.values() for r in n.replies]
+        lines += list(sc.PRAISE) + list(sc.RETRY) + list(sc.BRIDGES) + [t for _, t, _ in sc.TYPED]
+        for line in lines:
+            self.assertTrue(line[0].isupper(), line)
+            self.assertIn(line[-1], ".!?", line)
+            self.assertNotIn("*", line)
+            self.assertLessEqual(len(line.split()), 22, line)
+        for node in sc.NODES.values():                                  # a question the player can answer
+            self.assertTrue(any(c in node.say for c in "?!."), node.id)
+
+    def test_the_script_branches_in_many_directions(self):
+        targets = {r.next for n in sc.NODES.values() for r in n.replies}
+        self.assertGreater(len(targets - {None}), 10)
+        for node in sc.NODES.values():
+            places = {r.next for r in node.replies}
+            if node.id in ("how", "good_day", "hub", "who_home", "sleep_well", "like_school"):
+                self.assertGreaterEqual(len(places), 3, node.id)        # answers go to different places
 
 
 class Script(unittest.TestCase):
-    def test_every_exchange_is_playable_and_short(self):
-        for ex in friend.EXCHANGES + (friend.HELLO_EX,):
-            self.assertTrue(1 <= len(ex.signs) <= 5, ex)
-            for w in ex.signs:
-                self.assertIn(w, friend.SIGN_WORDS, ex)
-                self.assertIn(friend.SIGN_WORDS[w].sign_id, SIGNS, ex)
-            self.assertIn(ex.reply, friend.SIGN_WORDS, ex)
-            self.assertTrue(friend.good_spelling(ex.reply), ex)        # can be answered either way
-            self.assertLess(len(ex.say.split()), 12, ex)
-            self.assertTrue(ex.after)
+    def brain(self, s="sign", seed=1):
+        return friend.OfflineBrain(SIGNS, random.Random(seed), style=s)
 
-    def test_how_are_you_is_answered_with_good(self):
-        self.assertEqual((friend.HOW_EX.signs, friend.HOW_EX.say, friend.HOW_EX.reply),
-                         (("HOW", "YOU"), "How are you?", "GOOD"))
-
-    def test_conversation_starts_hello_then_how_are_you_then_varies(self):
-        b = friend.OfflineBrain(SIGNS, random.Random(1), style="sign")
+    def test_the_chat_opens_with_hello_then_asks_how_you_are(self):
+        b = self.brain()
         t = b.turn({"type": "start", "name": "Tze"})
-        self.assertEqual((t.prompt, t.word), (("HELLO",), "HELLO"))
-        t = b.turn({"type": "signed_back", "name": "Tze", "count": 1, "streak": 1})
-        self.assertEqual((t.prompt, t.word), (("HOW", "YOU"), "GOOD"))
-        seen = [t.say]
-        for i in range(2, 30):
-            t = b.turn({"type": "signed_back", "name": "Tze", "count": i, "streak": i % 4})
-            self.assertTrue(playable(t), t)
-            self.assertEqual(t.mode, "sign")
-            self.assertTrue(t.prompt)
-            seen.append(t.say)
-        self.assertGreater(len(set(seen)), 8)                          # lots of different questions
-        for a, c in zip(seen, seen[1:]):
-            self.assertNotEqual(a, c)
+        self.assertEqual((t.prompt, t.words()), (("HELLO",), ["HELLO"]))
+        self.assertIn("Tze", t.say)
+        self.assertIn("Digital Friend", t.say)
+        t, _ = answer(b, t, random.Random(0))
+        self.assertTrue(t.say.startswith("Hello, Tze!"), t.say)         # reacts to the hello...
+        self.assertEqual(t.prompt, ("HOW", "YOU"))                       # ...then asks how you are
+        self.assertTrue(t.say.endswith("How are you?"))
+        self.assertTrue(2 <= len(t.options) <= 3)
+
+    def test_different_answers_lead_to_different_conversations(self):
+        b = self.brain("sign")
+        seen = {}
+        for word, nxt in (("GOOD", "good_day"), ("BAD", "bad_day"), ("SAD", "sad_help"), ("FINE", "hub")):
+            ask(b, "how")
+            t = b.turn({"type": "signed_back", "name": "Tze", "word": word, "mode": "sign",
+                        "reaction": next(r.say for r in sc.NODES["how"].replies if r.word == word),
+                        "next": nxt})
+            self.assertEqual(t.prompt, sc.NODES[nxt].signs, word)
+            seen[word] = t.say
+        self.assertEqual(len(set(seen.values())), 4)
+        self.assertIn("sorry", seen["BAD"].lower())                      # a bad day gets sympathy
+        self.assertIn("glad", seen["GOOD"].lower())                      # a good one gets cheer
+
+    def test_every_turn_offers_a_few_answers_and_plays(self):
+        for style_ in ("sign", "spell", "both"):
+            b = self.brain(style_, seed=7)
+            t = b.turn({"type": "start", "name": "Tze"})
+            rng = random.Random(11)
+            asked = set()
+            for i in range(300):
+                self.assertTrue(playable(t), (style_, t))
+                self.assertLessEqual(len(t.options), sc.MAX_CHOICES)
+                words = t.words()
+                self.assertEqual(len(words), len(set(words)))
+                if i > 0:                                                # (the hello is the only 1-answer ask)
+                    self.assertGreaterEqual(len(words), 2, (style_, t))
+                asked.add(t.prompt)
+                t, _ = answer(b, t, rng, count=i, streak=i % 4)
+            self.assertGreater(len(asked), 18, style_)                   # a wide variety of questions
+
+    def test_no_two_runs_follow_the_same_line(self):
+        runs = set()
+        for seed in range(8):
+            b, rng = self.brain("sign", seed), random.Random(seed)
+            t, path = b.turn({"type": "start", "name": "Tze"}), []
+            for i in range(8):
+                t, opt = answer(b, t, rng)
+                path.append(opt.word)
+            runs.add(tuple(path))
+        self.assertGreater(len(runs), 5)
 
     def test_it_reacts_to_your_answer_before_asking_the_next_thing(self):
-        b = friend.OfflineBrain(SIGNS, random.Random(2), style="sign")
-        b.turn({"type": "start", "name": "Tze"})
-        b.turn({"type": "signed_back", "name": "Tze", "count": 1, "streak": 1})   # now asking HOW YOU
-        t = b.turn({"type": "signed_back", "name": "Tze", "count": 2, "streak": 2})
-        self.assertTrue(t.say.startswith(friend.HOW_EX.after), t.say)
+        b = self.brain("sign", seed=2)
+        t = ask(b, "how")
+        for opt in t.options:
+            t2 = b.turn({"type": "signed_back", "name": "Tze", "word": opt.word, "mode": "sign",
+                         "reaction": opt.say, "next": opt.next})
+            self.assertTrue(t2.say.startswith(opt.say.replace("{name}", "Tze")), (opt.word, t2.say))
+            ask(b, "how")
+
+    def test_a_streak_gets_a_cheer(self):
+        b = self.brain()
+        ask(b, "how")
+        t = b.turn({"type": "signed_back", "name": "Tze", "word": "GOOD", "reaction": "Nice.", "streak": 5})
+        self.assertIn("5 in a row", t.say)
 
     def test_reply_mode_follows_the_words_setting(self):
         for s, allowed in (("spell", {"spell"}), ("sign", {"sign"}), ("both", {"spell", "sign"})):
-            b = friend.OfflineBrain(SIGNS, random.Random(3), style=s)
-            modes = {b.exchange(i).mode for i in range(60)}
+            b = self.brain(s, seed=3)
+            modes = {o.mode for i in range(80) for o in b.topic(i).options}
             self.assertEqual(modes, allowed, s)
         b = friend.OfflineBrain(SIGNS, random.Random(3))
         with style("spell"):
-            self.assertEqual({b.exchange(i).mode for i in range(20)}, {"spell"})
+            self.assertEqual({o.mode for i in range(30) for o in b.topic(i).options}, {"spell"})
 
-    def test_missing_signs_in_the_database_exclude_that_exchange(self):
-        few = {k: v for k, v in SIGNS.items() if k != friend.SIGN_WORDS["EAT"].sign_id}
+    def test_spelled_only_answers_need_fingerspelling_to_be_allowed(self):
+        def offered(s):
+            b = self.brain(s, seed=4)
+            return {w for _ in range(60) for w in ask(b, "how").words()}
+        self.assertFalse({"TIRED", "OK"} & offered("sign"))
+        self.assertTrue({"TIRED", "OK"} & offered("spell"))
+        self.assertFalse({"THANK YOU", "FAMILY"} & offered("spell"))     # can't be spelled in 2-5 letters
+
+    def test_missing_signs_in_the_database_are_never_used(self):
+        few = {k: v for k, v in SIGNS.items() if k not in (friend.SIGN_WORDS["EAT"].sign_id,
+                                                           friend.SIGN_WORDS["GOOD"].sign_id)}
         b = friend.OfflineBrain(few, random.Random(4), style="sign")
-        for i in range(80):
-            self.assertNotIn("EAT", b.exchange(i).prompt)
+        rng = random.Random(4)
+        t = b.turn({"type": "start", "name": "Tze"})
+        for i in range(120):
+            self.assertNotIn("EAT", t.prompt)
+            self.assertNotIn("GOOD", t.words())
+            t, _ = answer(b, t, rng, count=i)
 
     def test_typing_a_topic_steers_the_next_question(self):
-        b = friend.OfflineBrain(SIGNS, random.Random(5), style="sign")
+        b = self.brain("sign", seed=5)
         t = b.turn({"type": "chat", "text": "water"})
         self.assertIn("WATER", t.prompt)
         t = b.turn({"type": "chat", "text": "i love my family"})
         self.assertIn("FAMILY", t.prompt)
+        t = b.turn({"type": "chat", "text": "I'm so tired today"})
+        self.assertEqual(t.prompt, sc.NODES["sleep_well"].signs)
+        self.assertTrue(t.say.startswith("Sounds like you could use some rest."))
         t = b.turn({"type": "chat", "text": "zzzz qqqq"})
         self.assertTrue(playable(t))
+        self.assertTrue(t.say.startswith("Thanks for telling me that!"))
+
+    def test_hi_does_not_match_inside_other_words(self):
+        b = self.brain("sign", seed=5)
+        t = b.turn({"type": "chat", "text": "this is a nightmare"})       # "hi" is in "this", not a greeting
+        self.assertTrue(t.say.startswith("Thanks for telling me that!"), t.say)
+
+    def test_skipping_gets_a_kind_line_and_a_new_question(self):
+        b = self.brain("sign", seed=6)
+        t = ask(b, "how")
+        t2 = b.turn({"type": "skipped", "word": t.word})
+        self.assertTrue(any(t2.say.startswith(r) for r in sc.RETRY), t2.say)
+        self.assertNotEqual(t2.prompt, t.prompt)
+        self.assertTrue(playable(t2))
 
 
 class CleanDialogue(unittest.TestCase):
@@ -131,7 +258,7 @@ class CleanDialogue(unittest.TestCase):
     def test_limits_and_chat_only(self):
         t = friend.clean_turn({"signs": ["YOU"] * 20, "expect": {"mode": "sign", "word": "YES"}},
                             signs=SIGNS, fallback=self.fb())
-        self.assertEqual(len(t.prompt), 6)
+        self.assertEqual(len(t.prompt), 5)
         t = friend.clean_turn({"say": "just chatting", "signs": ["YOU"], "expect": None}, signs=SIGNS, fallback=self.fb())
         self.assertEqual((t.say, t.mode), ("just chatting", None))
         t = friend.clean_turn({"signs": "HOW YOU", "expect": {"mode": "sign", "word": "YES"}},
@@ -358,7 +485,7 @@ class SessionAndScreen(unittest.TestCase):
     def test_the_log_shows_every_word_signed(self):
         self.s.start(0.0)
         self.s.update(None, [], 1.0)
-        self.assertEqual([m.text for m in self.s.log], ["How are you?", "*signs HOW YOU*"])
+        self.assertEqual([m.text for m in self.s.log], ["How are you?"])      # natural English, no gloss line
 
     def test_the_hint_names_the_answer(self):
         self.s.start(0.0)
@@ -426,3 +553,208 @@ class SessionAndScreen(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class MultiAnswer(unittest.TestCase):
+    """Any one of the offered answers finishes the turn, and the friend reacts to THAT answer."""
+
+    def make(self, turn):
+        brain = mock.Mock(spec=["turn", "label", "is_llm", "last_error", "name"])
+        brain.label, brain.is_llm, brain.last_error, brain.name = "Offline replies", False, None, "x"
+        self.events = []
+
+        def reply(event, convo=None):
+            self.events.append(event)
+            return turn if len(self.events) == 1 else friend.Turn("Next one!", "sign", "YES", ("YOU", "HAPPY"))
+        brain.turn.side_effect = reply
+        s = friend.FriendSession(brain, SIGNS, name="Tze", threaded=False)
+        s.start(0.0)
+        s.update(None, [], 1.0)
+        s.update(None, [], 1.0 + friend.animation_length(s.turn) + 0.1)
+        self.assertEqual(s.phase, "turn")
+        return s
+
+    @staticmethod
+    def snap(t):
+        return {"t": t, "pred": None, "sign_score": 0.0, "dyn_state": {}}
+
+    def sign_turn(self):
+        return friend.Turn("How are you today?", prompt=("HOW", "YOU"), options=(
+            friend.Option("GOOD", "sign", "Wonderful!", "good_day"),
+            friend.Option("BAD", "sign", "Oh no, I'm sorry.", "bad_day"),
+            friend.Option("FINE", "sign", "Fine is fine.", "hub")))
+
+    def test_the_turn_listens_for_every_answer(self):
+        s = self.make(self.sign_turn())
+        self.assertEqual(s.turn.words(), ["GOOD", "BAD", "FINE"])
+        self.assertEqual(len(s.spellers), 3)
+        self.assertEqual(s.vision_targets(), ("GOOD", ("BAD", "FINE")))   # the camera watches for all three
+
+    def test_signing_the_second_answer_works_and_is_reported(self):
+        s = self.make(self.sign_turn())
+        s.update(self.snap(20.0), [SimpleNamespace(letter="BAD", score=1.0)], 20.0)
+        self.assertEqual(s.phase, "idle")
+        self.assertEqual(s.signed, 1)
+        ev = self.events[-1]
+        self.assertEqual((ev["type"], ev["word"], ev["mode"]), ("signed_back", "BAD", "sign"))
+        self.assertEqual((ev["reaction"], ev["next"]), ("Oh no, I'm sorry.", "bad_day"))
+        self.assertIn("*signed BAD*", [m.text for m in s.log])
+
+    def test_an_answer_that_was_not_offered_is_ignored(self):
+        s = self.make(self.sign_turn())
+        s.update(self.snap(20.0), [SimpleNamespace(letter="YES", score=1.0)], 20.0)
+        self.assertEqual((s.phase, s.signed), ("turn", 0))
+
+    def test_spelled_answers_are_matched_letter_by_letter(self):
+        turn = friend.Turn("Are you hungry?", prompt=("YOU", "WANT", "EAT"), options=(
+            friend.Option("YES", "spell", "Let's eat!", "drink_q"), friend.Option("NO", "spell", "Okay.", None)))
+        s = self.make(turn)
+        t = 30.0
+        for letter in "NO":
+            for _ in range(int(config.HOLD_SECONDS / 0.05) + 3):
+                t += 0.05
+                s.update({"t": t, "pred": SimpleNamespace(label=letter), "sign_score": 0.0, "dyn_state": {}}, [], t)
+            t += config.COOLDOWN_SECONDS + 0.05
+            s.update({"t": t, "pred": None, "sign_score": 0.0, "dyn_state": {}}, [], t)
+        self.assertEqual(self.events[-1]["word"], "NO")
+        self.assertEqual(self.events[-1]["mode"], "spell")
+
+    def test_mixed_answers_each_use_their_own_form(self):
+        turn = friend.Turn("Did you sleep well?", prompt=("YOU", "SLEEP", "GOOD"), options=(
+            friend.Option("GOOD", "sign"), friend.Option("OK", "spell")))
+        s = self.make(turn)
+        self.assertEqual(s.vision_targets(), ("GOOD", ()))                # only the sign needs the word-sign tracker
+
+    def test_the_screen_lists_the_answers(self):
+        s = self.make(self.sign_turn())
+        screen = friend.FriendScreen(s, "FESTIVAL")
+        canvas = ui.new_canvas(1280, 720)
+        snap = {"t": 21.0, "frame": np.zeros((480, 854, 3), np.uint8), "pred": None, "sign_score": 0.0,
+                "dyn_state": {}}
+        screen.draw(canvas, snap, None, 21.0)                              # must not raise
+
+    def test_the_hint_lists_every_answer(self):
+        s = self.make(self.sign_turn())
+        s.update(None, [], 30.0 + friend.HINT_AFTER + 5)
+        note = [m for m in s.log if m.who == "note"][0].text
+        self.assertIn("GOOD or BAD or FINE", note)
+
+    def test_a_json_turn_from_a_model_offers_several_answers(self):
+        t = friend.clean_turn({"say": "How are you today?", "signs": ["HOW", "YOU"],
+                               "expect": [{"mode": "sign", "word": "good"}, {"mode": "sign", "word": "bad"},
+                                          {"mode": "sign", "word": "GOOD"}, {"mode": "spell", "word": "ok"},
+                                          {"mode": "sign", "word": "fine"}]},
+                              signs=SIGNS, fallback=friend.OfflineBrain(SIGNS, random.Random(1), style="both"))
+        self.assertEqual(t.words(), ["GOOD", "BAD", "OK"])                  # no repeats, at most three
+        self.assertEqual(json.loads(t.to_json())["expect"][2], {"mode": "spell", "word": "OK"})
+        one = friend.clean_turn({"signs": ["HOW"], "expect": {"mode": "sign", "word": "YES"}},
+                                signs=SIGNS, fallback=friend.OfflineBrain(SIGNS, random.Random(1)))
+        self.assertEqual(one.words(), ["YES"])                              # the old one-answer shape still works
+
+
+class Caption(unittest.TestCase):
+    """The sentence is shown above the friend's head and every word that has a sign is signed."""
+
+    def test_the_whole_sentence_is_signed_word_by_word(self):
+        node = sc.NODES["good_day"]
+        self.assertEqual(node.say, "Do you go to school or work?")
+        self.assertEqual(node.signs, ("YOU", "GO", "SCHOOL", "WORK"))
+        self.assertEqual([(t.text, t.gloss) for t in sc.NODES["how"].tokens],
+                         [("How", "HOW"), ("are", None), ("you?", "YOU")])
+        self.assertEqual(sc.NODES["ily"].signs, ("I LOVE YOU",))             # a phrase is one sign
+        self.assertEqual(sc.tokens("Do you want water or milk?")[3].gloss, "WATER")
+
+    def test_only_small_words_are_left_unsigned(self):
+        for node in sc.NODES.values():
+            for t in node.tokens:
+                word = t.text.strip("?!.,:").lower()
+                self.assertTrue(t.gloss or word in sc.UNSIGNED, (node.id, t.text))
+            self.assertLessEqual(len(node.say.split()), 7, node.id)         # short questions
+
+    def test_every_gloss_is_a_sign_the_game_knows(self):
+        for gloss in set(sc.GLOSS.values()) | set(sc.PHRASE_GLOSS.values()):
+            self.assertIn(gloss, friend.SIGN_WORDS, gloss)
+
+    def test_a_turn_carries_its_caption_in_order(self):
+        b = friend.OfflineBrain(SIGNS, random.Random(1), style="sign")
+        t = b.topic(0, "good_day", "Nice!", "Tze")
+        self.assertEqual(t.shown()[0], ("Do", None))
+        self.assertEqual([g for _, g in t.shown() if g], list(t.prompt))     # signs follow the sentence
+        self.assertTrue(t.say.startswith("Nice! Do you go to school or work?"))
+
+    def test_the_chat_can_say_more_than_the_hands_sign(self):
+        b = friend.OfflineBrain(SIGNS, random.Random(1), style="sign")
+        t = b.topic(0, "hello", "", "Tze")
+        self.assertEqual(t.say, "Hi Tze! I'm your Digital Friend. Wave hello back!")
+        self.assertEqual((t.prompt, t.shown()), (("HELLO",), [("Hello!", "HELLO")]))
+
+    def test_a_turn_without_a_caption_falls_back_to_its_signs(self):
+        self.assertEqual(friend.Turn("x", "sign", "YES", ("HOW", "YOU")).shown(), [("HOW", "HOW"), ("YOU", "YOU")])
+
+    def test_a_model_asks_in_english_and_the_signs_follow(self):
+        t = friend.clean_turn({"say": "Quick question: do you go to school or work?",
+                               "ask": "Do you go to school or work?",
+                               "expect": [{"mode": "sign", "word": "SCHOOL"}, {"mode": "sign", "word": "WORK"}]},
+                              signs=SIGNS, fallback=friend.OfflineBrain(SIGNS, random.Random(1)))
+        self.assertEqual(t.prompt, ("YOU", "GO", "SCHOOL", "WORK"))
+        self.assertEqual(t.shown()[0], ("Do", None))
+        t = friend.clean_turn({"say": "x", "ask": "Do you like pizza?", "signs": ["YOU", "LIKE"],
+                               "expect": {"mode": "sign", "word": "YES"}},
+                              signs=SIGNS, fallback=friend.OfflineBrain(SIGNS, random.Random(1)))
+        self.assertEqual(t.prompt, ("YOU", "LIKE"))                           # PIZZA has no sign: old signs list wins
+
+    def screen(self, node_id):
+        b = friend.OfflineBrain(SIGNS, random.Random(1), style="sign")
+        s = friend.FriendSession(b, SIGNS, name="Tze", threaded=False)
+        s.turn, s.phase, s.turn_no, s.phase_at, s.anim_at = b.topic(0, node_id, "", "Tze"), "watch", 1, 0.0, 0.0
+        return s, friend.FriendScreen(s, "FESTIVAL")
+
+    def test_the_caption_is_drawn_while_signing_and_follows_the_hands(self):
+        s, screen = self.screen("good_day")
+        canvas = ui.new_canvas(1280, 720)
+        snap = {"t": 1.0, "frame": np.zeros((480, 854, 3), np.uint8), "pred": None, "sign_score": 0.0, "dyn_state": {}}
+        shots = []
+        for t in np.linspace(0.2, friend.animation_length(s.turn) - 0.2, 8):
+            screen.draw(canvas, snap, None, float(t))
+            shots.append(canvas[90:125, 60:580].copy())
+        self.assertGreater(len({sh.tobytes() for sh in shots}), 4)             # the lit-up word moves along
+
+    def test_a_long_sentence_scrolls_sideways_and_keeps_the_signed_word_in_view(self):
+        s, screen = self.screen("good_day")
+        tokens = [(w, "YOU" if i % 2 == 0 else None) for i, w in enumerate("Do you really want to go to school or to work today my friend".split())]
+        s.turn.caption = tuple(tokens)
+        sizes, gap = screen._caption_layout(s.turn.shown())
+        total = sum(sizes) + gap * (len(sizes) - 1)
+        avail = 560 - 28 - 36
+        self.assertGreater(total, avail)
+        start = screen._caption_offset(1, total, avail, 40.0, 0.0)
+        later = 0.0
+        for k in range(1, 40):
+            later = screen._caption_offset(1, total, avail, total - 40.0, k * 0.1)
+        self.assertEqual(start, 0.0)
+        self.assertGreater(later, total - avail - 5)                            # glided to the end
+        self.assertEqual(screen._caption_offset(1, 100.0, avail, 50.0, 9.0), 0.0)   # short ones never move
+        canvas = ui.new_canvas(1280, 720)
+        snap = {"t": 1.0, "frame": np.zeros((480, 854, 3), np.uint8), "pred": None, "sign_score": 0.0, "dyn_state": {}}
+        screen.draw(canvas, snap, None, 5.0)                                    # draws without error
+
+    def test_the_chat_is_big_and_bold(self):
+        self.assertGreaterEqual(friend.CHAT_SCALE, 0.7)
+        self.assertGreaterEqual(friend.CHAT_THICK, 2)
+
+    def test_the_chat_lines_stay_inside_the_box(self):
+        text_h = ui.text_size("Ágjpqy|", friend.CHAT_SCALE, friend.CHAT_THICK, ui.FONT_BOLD)[1]
+        first, last = friend.CHAT_TOP, friend.CHAT_TOP + (friend.CHAT_LINES - 1) * friend.CHAT_STEP
+        self.assertGreaterEqual(first - text_h / 2, 10)                       # room above the first line
+        self.assertLessEqual(last + text_h / 2 + 10, friend.CHAT_H)           # and below the last one
+        self.assertGreaterEqual(friend.CHAT_STEP, text_h + 4)                 # lines don't touch
+
+    def test_the_longest_chat_line_fits_across_the_box(self):
+        s, screen = self.screen("good_day")
+        s.log = [friend.Msg("friend", "I'm sorry you feel sad. I'm glad you're here with me. " * 4)]
+        canvas = ui.new_canvas(1280, 720)
+        snap = {"t": 1.0, "frame": np.zeros((480, 854, 3), np.uint8), "pred": None, "sign_score": 0.0, "dyn_state": {}}
+        screen.draw(canvas, snap, None, 1.0)
+        who_w = ui.text_size("Friend:  ", friend.CHAT_SCALE, friend.CHAT_THICK, ui.FONT_BOLD)[0]
+        for line in friend.wrap_text(s.log[0].text, 1120 - who_w, friend.CHAT_SCALE, friend.CHAT_THICK, ui.FONT_BOLD):
+            self.assertLessEqual(ui.text_size("Friend:  " + line, friend.CHAT_SCALE, friend.CHAT_THICK, ui.FONT_BOLD)[0], 1130)

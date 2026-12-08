@@ -43,6 +43,7 @@ import numpy as np
 
 import config
 import friend_avatar as av
+import friend_script as sc
 import ui_toolkit as ui
 from asl import db
 from asl.handart import render_hand
@@ -58,6 +59,8 @@ DEFAULT_MODEL = "claude-haiku-5-5"            # fast + cheap: a chat turn should
 KEY_FILE = config.ROOT / ".friend_api_key"
 API_TIMEOUT = 15.0
 THINK_MIN = 0.7                               # the friend never answers faster than this (feels natural)
+CHAT_LINES, CHAT_STEP, CHAT_TOP, CHAT_H = 4, 34, 32, 160      # lines shown, line spacing, first line, box height
+CHAT_SCALE, CHAT_THICK = 0.72, 2              # the chat box at the bottom: big and bold so it's easy to read
 HINT_AFTER = 22.0                             # seconds stuck before the friend offers help
 
 # ----------------------------------------------------------------------------- vocabulary
@@ -65,15 +68,6 @@ SIGN_WORDS = {ws.word: ws for ws in WORD_SIGNS}          # "THANK YOU" -> WordSi
 FALLBACK_SPELL = ["CAT", "DOG", "SUN", "HAT", "CUP", "BIG", "BAD", "SAD", "YES", "NO", "ME", "YOU",
                   "GO", "EAT", "BOY", "HOW", "WHO", "WHY", "BOOK", "FISH", "GOOD", "HOME", "LOVE",
                   "HELP", "MORE", "NAME", "PLAY", "STOP", "WANT", "WATER", "HAPPY", "MILK"]
-# what a player might type -> a word to sign back at them
-ALIASES = {"hi": "HELLO", "hey": "HELLO", "hello": "HELLO", "thanks": "THANK YOU",
-           "thank": "THANK YOU", "mom": "MOTHER", "mum": "MOTHER", "mommy": "MOTHER",
-           "dad": "FATHER", "daddy": "FATHER", "hungry": "EAT", "food": "EAT", "thirsty": "DRINK",
-           "tired": "SLEEP", "bed": "SLEEP", "glad": "HAPPY", "great": "GOOD", "nice": "GOOD",
-           "awesome": "GOOD", "unhappy": "SAD", "cry": "SAD", "toilet": "BATHROOM",
-           "restroom": "BATHROOM", "loo": "BATHROOM", "friends": "FRIEND", "buddy": "FRIEND",
-           "love": "LOVE", "ily": "I LOVE YOU", "bye": "GO", "goodbye": "GO"}
-
 
 def allowed_modes(style: str | None = None) -> tuple:
     """Settings > Words: spell -> fingerspell only; sign -> word signs only; both -> either."""
@@ -112,22 +106,56 @@ def spell_words(conn=None) -> list:
 
 
 # ----------------------------------------------------------------------------- one friend beat
+@dataclass(frozen=True)
+class Option:
+    """One answer you may give (signed whole, or fingerspelled), with the friend's reaction to it."""
+    word: str
+    mode: str = "sign"               # "sign" | "spell"
+    say: str = ""                    # what the friend says when you pick this one
+    next: str | None = None          # which script node follows (None = a fresh topic)
+
+    def steps(self) -> list:
+        """What you must sign for this answer, in order (letters, or the one word-sign id)."""
+        if self.mode == "spell":
+            return spelling(self.word)
+        if self.mode == "sign" and self.word in SIGN_WORDS:
+            return [SIGN_WORDS[self.word].sign_id]
+        return []
+
+
 @dataclass
 class Turn:
-    """What the friend does in one beat: say something, sign a short phrase, and wait for ONE word
-    back from you (``mode`` / ``word`` is that reply, signed whole or fingerspelled)."""
+    """What the friend does in one beat: say something, sign a short phrase (up to 5 signs), and wait
+    for you to answer with ANY of ``options`` (each signed whole or fingerspelled). ``mode`` / ``word``
+    are the first option, which is also what a one-answer turn expects."""
     say: str = ""
     mode: str | None = None          # how you answer: "spell" | "sign" | None (chat only)
-    word: str | None = None          # the word you answer with: "GOOD" / "THANK YOU"
+    word: str | None = None          # the first answer: "GOOD" / "THANK YOU"
     prompt: tuple = ()               # whole-word signs the friend signs to you ("HOW", "YOU"); empty = it
     #                                  just signs ``word`` itself (echo practice)
+    options: tuple = ()              # every answer you may give (the first is mode/word)
+    caption: tuple = ()              # the sentence shown above its head: ((word as shown, sign made or None), ...)
 
     def __post_init__(self):
         self.prompt = tuple(self.prompt or ())
+        self.caption = tuple((str(t), g) for t, g in (self.caption or ()))
+        opts = tuple(self.options or ())
+        if self.mode and self.word and not any(o.word == self.word and o.mode == self.mode for o in opts):
+            opts = (Option(self.word, self.mode),) + opts
+        if opts and not (self.mode and self.word):
+            self.mode, self.word = opts[0].mode, opts[0].word
+        self.options = opts
 
     @property
     def signs(self) -> bool:
-        return self.mode is not None and bool(self.word)
+        return bool(self.options)
+
+    def shown(self) -> list:
+        """The sentence shown above the friend's head: [(word, sign or None), ...]. Words that have a sign
+        are signed in this order; small words ("are", "to") are shown but not signed."""
+        if self.caption:
+            return list(self.caption)
+        return [(w, w) for w in self.prompt]
 
     def phrase(self) -> list:
         """What the friend's hands do, in order: [(mode, word), ...]."""
@@ -138,64 +166,21 @@ class Turn:
         return [(self.mode, self.word)]
 
     def steps(self) -> list:
-        """What the player must sign back, in order (letters, or the one word-sign id)."""
-        if self.mode == "spell":
-            return spelling(self.word or "")
-        if self.mode == "sign" and self.word in SIGN_WORDS:
-            return [SIGN_WORDS[self.word].sign_id]
-        return []
+        """What the player must sign back for the first answer (letters, or the word-sign id)."""
+        return self.options[0].steps() if self.options else []
+
+    def words(self) -> list:
+        """Every answer you may give, as plain words: ["GOOD", "BAD"]."""
+        return [o.word for o in self.options]
 
     def to_json(self) -> str:
         return json.dumps({"say": self.say, "signs": list(self.prompt),
-                           "expect": {"mode": self.mode, "word": self.word} if self.signs else None})
-
-
-@dataclass(frozen=True)
-class Exchange:
-    """One little back-and-forth: the friend signs ``signs`` (= ``say`` in English), you answer ``reply``."""
-    signs: tuple
-    say: str
-    reply: str
-    after: str                       # what the friend says once you've answered
-
-
-HELLO_EX = Exchange(("HELLO",), "Wave hello back to me!", "HELLO", "Nice to meet you!")
-HOW_EX = Exchange(("HOW", "YOU"), "How are you?", "GOOD", "Glad you're good!")
-EXCHANGES = (
-    HOW_EX,
-    Exchange(("HOW", "YOU"), "How are you feeling?", "FINE", "Good to hear."),
-    Exchange(("HOW", "YOU"), "How's your day? Happy?", "HAPPY", "Love that for you!"),
-    Exchange(("YOU", "HAPPY"), "Are you happy today?", "YES", "Me too!"),
-    Exchange(("YOU", "WANT", "EAT"), "Are you hungry?", "YES", "Same here!"),
-    Exchange(("YOU", "WANT", "WATER"), "Do you want some water?", "YES", "Staying hydrated, nice."),
-    Exchange(("YOU", "LIKE", "SCHOOL"), "Do you like school?", "YES", "Cool, learning is fun."),
-    Exchange(("YOU", "NEED", "HELP"), "Do you need any help?", "NO", "Great, you've got this!"),
-    Exchange(("YOU", "SAD"), "Are you sad?", "NO", "Glad to hear it!"),
-    Exchange(("ME", "YOU", "FRIEND"), "We're friends, right?", "YES", "Best friends!"),
-    Exchange(("PLEASE", "YOU", "HELP", "ME"), "Can you help me?", "YES", "Thank you!"),
-    Exchange(("YOU", "LOVE", "FAMILY"), "Do you love your family?", "YES", "That's lovely."),
-    Exchange(("YOU", "WANT", "PLAY"), "Do you want to play?", "YES", "Let's play!"),
-    Exchange(("YOU", "SLEEP"), "Did you sleep well?", "YES", "Nice, you must feel rested."),
-    Exchange(("YOU", "GO", "HOME"), "Are you going home now?", "NO", "Then stay a little longer!"),
-)
-
-PRAISE = ["Nice one, {n}!", "Yes! That's it.", "Perfect - you got it.", "Great signing!",
-          "Spot on!", "You're getting good at this.", "Smooth!"]
-RETRY = ["No worries, that one is tricky. Let's try another.", "That's okay! New question coming up.",
-         "Skipping is fine - here's a different one."]
-SMALLTALK = [
-    (("how are you", "how r u", "how's it", "hows it"), "I'm great - I live to practise signing with you!"),
-    (("your name", "who are you", "what are you"), "I'm your friend - I sign, you sign back. Simple!"),
-    (("thank", "thanks"), "Anytime! That's what a friend is for."),
-    (("bye", "goodbye", "see you"), "See you soon! Come back and we'll practise more."),
-    (("hard", "difficult", "tough"), "It gets easier fast - keep your hand steady and slow."),
-    (("easy", "boring"), "Easy? Let's see how you do with the next one."),
-    (("fun", "cool", "nice"), "I'm glad you're having fun!"),
-]
+                           "expect": [{"mode": o.mode, "word": o.word} for o in self.options] or None})
 
 
 class OfflineBrain:
-    """Scripted friend: no network, no key. Always returns a valid, recognisable turn."""
+    """Scripted friend: no network, no key. It walks the branching script in ``friend_script``, so
+    every answer leads somewhere of its own, and it always returns a valid, recognisable turn."""
     name = "offline"
     label = "Offline replies"
     is_llm = False
@@ -207,9 +192,8 @@ class OfflineBrain:
         self.spell = spell if spell is not None else spell_words()
         self.style = style                 # None = follow config.WORD_STYLE live
         self.last = None
-        self.current: Exchange | None = None
-        self.seen: list = []
-        self._first_done = False
+        self.current: sc.Node | None = None
+        self.seen: list = []               # ids of the last few topics (so they don't repeat)
 
     # -- one word to sign back (also the fallback for a confused model)
     def pick(self, count=0, want=None) -> Turn:
@@ -233,124 +217,141 @@ class OfflineBrain:
         self.last = turn.word
         return turn
 
-    # -- a little conversation
-    def _playable(self, ex: Exchange) -> bool:
-        signs = set(usable_sign_words(self.signs)) if self.signs is not None else set(SIGN_WORDS)
-        return all(w in signs for w in ex.signs) and (ex.reply in signs or good_spelling(ex.reply))
+    # -- the branching script
+    def _options(self, node, mode, usable) -> list:
+        out = []
+        for rep in node.replies:
+            if mode == "sign" and rep.word in usable:
+                out.append(Option(rep.word, "sign", rep.say, rep.next))
+            elif mode == "spell" and good_spelling(rep.word):
+                out.append(Option(rep.word, "spell", rep.say, rep.next))
+        return out
 
-    def _turn_for(self, ex: Exchange, say: str) -> Turn:
+    def _plan(self, node):
+        """(mode, options) to ask this node with, or None when the game can't play it (a sign it
+        can't recognise, or no answer that fits Settings > Words)."""
+        usable = set(usable_sign_words(self.signs))
+        if not all(w in usable for w in node.signs):
+            return None
         modes = list(allowed_modes(self.style))
-        usable = set(usable_sign_words(self.signs)) if self.signs is not None else set(SIGN_WORDS)
-        if ex.reply not in usable:
-            modes = [m for m in modes if m == "spell"] or ["spell"]
-        if not good_spelling(ex.reply):
-            modes = [m for m in modes if m == "sign"] or ["sign"]
-        mode = self.rng.choice(modes)
-        self.current = ex
-        self.seen = (self.seen + [ex])[-6:]
-        self.last = ex.reply
-        return Turn(say=say, mode=mode, word=ex.reply, prompt=ex.signs)
+        self.rng.shuffle(modes)
+        plans = [(m, self._options(node, m, usable)) for m in modes]
+        plans = [p for p in plans if p[1]]
+        if not plans:
+            return None
+        mode, opts = ([p for p in plans if len(p[1]) >= 2] or plans)[0]      # prefer a real choice
+        if len(opts) > sc.MAX_CHOICES:
+            keep = sorted(self.rng.sample(range(len(opts)), sc.MAX_CHOICES))
+            opts = [opts[i] for i in keep]
+        return mode, opts
 
-    def exchange(self, count=0, want=None, say=None, forced: Exchange | None = None) -> Turn:
-        """The next question. ``want`` = a word (or list of words) you mentioned, used as the topic."""
-        wants = [want] if isinstance(want, str) else list(want or [])
-        pool = [e for e in EXCHANGES if self._playable(e)]
-        if forced is not None and self._playable(forced):
-            ex = forced
-        else:
-            fresh = [e for e in pool if e not in self.seen] or [e for e in pool if e is not self.current] or pool
-            on_topic = [e for e in fresh if any(w in e.signs or w == e.reply for w in wants)]
-            if not fresh:
-                return self.pick(count, wants[0] if wants else None)
-            ex = self.rng.choice(on_topic or fresh)
-        return self._turn_for(ex, say if say is not None else ex.say)
+    def _ask(self, node, lead, name) -> Turn | None:
+        plan = self._plan(node)
+        if plan is None:
+            return None
+        _, opts = plan
+        self.current = node
+        self.seen = (self.seen + [node.id])[-8:]
+        self.last = opts[0].word
+        say = " ".join(p for p in (lead, node.chat.replace("{name}", name)) if p)
+        return Turn(say=say, mode=opts[0].mode, word=opts[0].word, prompt=node.signs, options=tuple(opts),
+                    caption=tuple((t.text, t.gloss) for t in node.tokens))
+
+    def topic(self, count=0, node_id=None, lead="", name="there", bridge=True) -> Turn:
+        """The next question: the script node you were sent to if it can be played, otherwise a fresh
+        topic that hasn't come up lately. ``lead`` = the friend's reaction to what you just did."""
+        tried = []
+        if node_id in sc.NODES:
+            tried.append((sc.NODES[node_id], lead))
+        pool = [sc.NODES[i] for i in sc.STARTERS if sc.NODES[i] is not self.current]
+        fresh = [n for n in pool if n.id not in self.seen] or pool
+        self.rng.shuffle(fresh)
+        gap = f"{lead} {self.rng.choice(sc.BRIDGES)}" if (lead and bridge) else lead
+        tried += [(n, gap) for n in fresh]
+        tried += [(n, gap) for n in sc.NODES.values()]
+        for node, say in tried:
+            turn = self._ask(node, say, name)
+            if turn is not None:
+                return turn
+        return self.pick(count)
+
+    def _typed(self, low: str, name: str):
+        """What to say about a message you typed, and the node it leads to."""
+        for keys, text, nxt in sc.TYPED:
+            if any(re.search(rf"\b{re.escape(k)}" + ("" if len(k) >= 4 else r"\b"), low) for k in keys):
+                return text.replace("{name}", name), nxt
+        return "Thanks for telling me that!", None
 
     def turn(self, event: dict, convo=None) -> Turn:
         kind = event.get("type")
         count = int(event.get("count", 0))
         name = event.get("name", "there")
         if kind == "start":
-            self.seen, self._first_done = [], False
-            return self.exchange(count, say=f"Hi {name}! I'm your friend. Let's chat in sign. {HELLO_EX.say}",
-                                 forced=HELLO_EX if self._playable(HELLO_EX) else None)
+            self.seen, self.current = [], None
+            return self.topic(count, "hello", name=name)
         if kind == "signed_back":
-            after = self.current.after if self.current else self.rng.choice(PRAISE).format(n=name)
+            lead = (event.get("reaction") or self.rng.choice(sc.PRAISE)).replace("{name}", name)
             streak = int(event.get("streak", 0))
             if streak and streak % 5 == 0:
-                after = f"{streak} in a row - you're on fire!"
-            forced = HOW_EX if not self._first_done else None
-            self._first_done = True
-            nxt = self.exchange(count, forced=forced)
-            nxt.say = f"{after} {nxt.say}"
-            return nxt
+                lead += f" That's {streak} in a row, you're on fire!"
+            return self.topic(count, event.get("next"), lead, name)
         if kind == "skipped":
-            nxt = self.exchange(count)
-            nxt.say = f"{self.rng.choice(RETRY)} {nxt.say}"
-            return nxt
-        text = str(event.get("text", "")).strip()
-        low = text.lower()
-        wants = self._mentioned_all(low)
-        want = wants[0] if wants else None
-        reply = next((r for keys, r in SMALLTALK if any(k in low for k in keys)), None)
-        lead = reply or ("Good to hear from you!" if want is None else f"You said {want.lower()} - nice.")
-        nxt = self.exchange(count, wants)
-        nxt.say = f"{lead} {nxt.say}"
-        return nxt
+            return self.topic(count, None, self.rng.choice(sc.RETRY), name, bridge=False)
+        lead, nxt = self._typed(str(event.get("text", "")).strip().lower(), name)
+        return self.topic(count, nxt, lead, name)
 
-    def _mentioned(self, low: str):
-        """The word you most likely want to talk about (see ``_mentioned_all``), or None."""
-        found = self._mentioned_all(low)
-        return found[0] if found else None
 
-    def _mentioned_all(self, low: str) -> list:
-        """Words you mentioned that the friend can sign, best first. Only playable words count; the
-        longest, most specific word wins ("show me cat" -> CAT), and a tie goes to a word sign."""
-        modes = allowed_modes(self.style)
-        signs = set(usable_sign_words(self.signs))
-
-        def playable(word):
-            return ("sign" in modes and word in signs) or ("spell" in modes and good_spelling(word))
-
-        found = []                                           # (length of what you typed, is a sign, word)
-        for w in re.findall(r"[a-z']+", low):
-            for cand in (ALIASES.get(w), w.upper() if w.upper() in SIGN_WORDS else None,
-                         w.upper() if w.upper() in self.spell else None):
-                if cand and playable(cand):
-                    found.append((len(w), cand in signs, cand))
-                    break
-        return list(dict.fromkeys(w for _, _, w in sorted(found, reverse=True)))
+def _option(mode, word, modes, usable):
+    """A playable Option for a (mode, word) the model asked for, or None."""
+    mode = str(mode or "").lower()
+    word = re.sub(r"\s+", " ", str(word or "")).strip().upper().replace("-", " ")
+    if mode == "sign" and "sign" in modes and word in usable:
+        return Option(word, "sign")
+    if mode == "spell" and "spell" in modes and good_spelling(word):
+        return Option(word, "spell")
+    if mode == "sign" and "spell" in modes and good_spelling(word):          # no such sign: spell it
+        return Option(word, "spell")
+    return None
 
 
 def clean_turn(raw, *, signs=None, fallback: OfflineBrain | None = None, count=0) -> Turn:
     """Turn model output into a Turn the game can play: invalid or disallowed words are swapped
     for a safe one, so a confused answer never breaks the game. Accepts the dialogue shape
-    {"say", "signs": [...], "expect": {"mode", "word"}} and the older {"say", "sign": {...}}."""
+    {"say", "signs": [...], "expect": [{"mode", "word"}, ...]} (one answer may be a plain object)
+    and the older {"say", "sign": {...}}."""
     fallback = fallback or OfflineBrain(signs)
     say = ""
-    sign = None
+    expect = None
     words = None
+    ask = ""
     if isinstance(raw, dict):
-        say = re.sub(r"\s+", " ", str(raw.get("say") or "")).strip()[:240]
-        sign = raw.get("expect") if "expect" in raw else raw.get("sign")
+        say = re.sub(r"\s+", " ", str(raw.get("say") or "")).strip()[:300]
+        expect = raw.get("expect") if "expect" in raw else raw.get("sign")
         words = raw.get("signs")
+        ask = re.sub(r"\s+", " ", str(raw.get("ask") or "")).strip()[:120]
     modes = allowed_modes(fallback.style)
     usable = usable_sign_words(signs)
-    prompt = ()
-    if isinstance(words, (list, tuple)):
+    prompt, caption = (), ()
+    toks = sc.tokens(ask) if ask else ()
+    if toks and all(t.gloss in usable for t in toks if t.gloss) and any(t.gloss for t in toks):
+        prompt = tuple(t.gloss for t in toks if t.gloss)[:sc.MAX_SIGNS]    # sign the question word by word
+        caption = tuple((t.text, t.gloss) for t in toks)
+    elif isinstance(words, (list, tuple)):
         cleaned = [re.sub(r"\s+", " ", str(w)).strip().upper().replace("-", " ") for w in words]
-        prompt = tuple(w for w in cleaned if w in usable)[:6]
-    if isinstance(sign, dict):
-        mode = str(sign.get("mode") or "").lower()
-        word = re.sub(r"\s+", " ", str(sign.get("word") or "")).strip().upper().replace("-", " ")
-        if mode == "sign" and "sign" in modes and word in usable:
-            return Turn(say, "sign", word, prompt)
-        if mode == "spell" and "spell" in modes and good_spelling(word):
-            return Turn(say, "spell", word, prompt)
-        if mode == "sign" and "spell" in modes and good_spelling(word):     # no such sign: spell it
-            return Turn(say, "spell", word, prompt)
-        pick = fallback.exchange(count)                    # asked for something we can't play
-        return pick
-    return Turn(say, None, None)                            # chat only
+        prompt = tuple(w for w in cleaned if w in usable)[:sc.MAX_SIGNS]
+    if expect is None:
+        return Turn(say, None, None)                         # chat only
+    items = expect if isinstance(expect, (list, tuple)) else [expect]
+    options = []
+    for item in items:
+        if isinstance(item, dict):
+            opt = _option(item.get("mode"), item.get("word"), modes, usable)
+            if opt is not None and all(o.word != opt.word for o in options):
+                options.append(opt)
+    if options:
+        options = options[:sc.MAX_CHOICES]
+        return Turn(say, options[0].mode, options[0].word, prompt, tuple(options), caption)
+    return fallback.topic(count)                             # asked for something we can't play
 
 
 # ----------------------------------------------------------------------------- the language models
@@ -389,24 +390,30 @@ class LLMBrain:
     def system_prompt(self) -> str:
         modes = allowed_modes(self.fallback.style)
         signs = ", ".join(usable_sign_words(self.signs))
+        glosses = ", ".join(sorted(set(sc.GLOSS)))
         return (
             f'You are "{self.friend_name}", the player\'s friendly AI digital friend inside an ASL '
-            "(American Sign Language) practice game - a little like Cortana. You hold a SHORT, simple "
-            "conversation like two friends: each turn you SIGN a short phrase with your hands (the "
-            "player's screen also shows your English), and the player answers by signing ONE simple "
-            "word back on their webcam (a whole word sign, or fingerspelled letter by letter).\n\n"
-            'Reply with JSON only, no markdown: {"say": "<what you say: at most 22 words>", '
-            '"signs": ["HOW", "YOU"], "expect": {"mode": "sign" or "spell", "word": "GOOD"}}\n'
-            f"- \"signs\": the words you sign, in order, 1-5 words, each EXACTLY one of: {signs}. "
-            "Use simple ASL gloss order (HOW YOU = \"How are you?\", YOU WANT EAT = \"Are you hungry?\").\n"
-            "- \"expect\": the ONE word you want back, a natural answer to your question (GOOD for \"how "
-            "are you\", YES or NO for yes/no questions). mode \"sign\": the word must be one of the words "
-            "above. mode \"spell\": a simple everyday word of 2-5 letters, upper-case A-Z only, without "
-            "the letters J or Z (for example OK, YES, NO, GOOD).\n"
+            "(American Sign Language) practice game - a little like Cortana. You chat like two friends "
+            "in short, natural, correct English. Each turn you SIGN one short question with your hands "
+            "(it is shown in English above your head), and the player answers by signing one of a few "
+            "simple words back on their webcam (a whole word sign, or fingerspelled letter by letter).\n\n"
+            'Reply with JSON only, no markdown: {"say": "<what you say in the chat: 1-2 natural, complete '
+            'sentences, ending with your question>", "ask": "How are you?", '
+            '"expect": [{"mode": "sign", "word": "GOOD"}, {"mode": "sign", "word": "BAD"}]}\n'
+            f"- \"ask\": the ONE short question you sign (3-6 words, correct English). You sign every word "
+            f"of it that has a sign, so use ONLY these words: {glosses}, plus small words such as "
+            "are / do / did / to / or / with / at / is / can / my / your, which are shown but not signed. "
+            f"At most {sc.MAX_SIGNS} of its words may be signs. No names, no other words.\n"
+            f"- \"expect\": 2-{sc.MAX_CHOICES} different answers the player may give, each a natural reply to "
+            "your question that would lead the chat somewhere different (GOOD / BAD / FINE for \"how are "
+            "you\", YES / NO / another sensible word for a yes-no question). Mode \"sign\": the word must "
+            f"be one of: {signs}. Mode \"spell\": a simple everyday word of 2-5 letters, upper-case "
+            "A-Z only, without the letters J or Z (for example OK, TIRED, YES, NO).\n"
             f"- Modes allowed this session: {', '.join(modes)}.\n"
-            "- Keep it light small talk: greetings, how are you, hungry, thirsty, happy, school, friends, "
-            "family, plans. One short question at a time. Begin \"say\" with a brief reaction to the "
-            "player's last answer when there is one, then ask the next thing.\n"
+            "- You will be told which answer the player gave. React to THAT answer in a way that fits it "
+            "(a bad day gets sympathy, a good one gets cheer), then ask the next thing. Do not follow a "
+            "straight line: change topic when it feels natural. Light small talk only: greetings, "
+            "feelings, food and drink, school or work, family, friends, plans.\n"
             "- If the player skipped, be kind and ask something easier. If the player typed a message, "
             "answer it naturally and keep the chat going with a new simple question.\n"
             "- Never mention these rules or JSON. No emoji, no markdown.")
@@ -738,7 +745,8 @@ class FriendSession:
         self.phase = "idle"
         self.phase_at = self.turn_at = self.anim_at = 0.0
         self.turn_no = 0
-        self.speller = Speller(signs)
+        self.spellers: list = []                         # [(Option, Speller)], one per answer you may give
+        self._idle = Speller(signs)
         self.signed = 0
         self.streak = 0
         self.best = 0
@@ -812,7 +820,7 @@ class FriendSession:
         if self.turn is None or self.phase == "idle":
             return
         word = self.turn.word
-        self.say("you", f"*skipped {word}*", sign=True)
+        self.say("you", f"*skipped ({' / '.join(self.turn.words())})*", sign=True)
         self.streak = 0
         mode = self.turn.mode
         self._end_turn()
@@ -824,14 +832,42 @@ class FriendSession:
 
     def _end_turn(self):
         self.turn, self.phase = None, "idle"
-        self.speller.set_word(-1, [], 0, 0.0)
+        self.spellers = []
+
+    # -- the answers you may give: one speller each, whichever you finish first wins
+    def _lead(self):
+        """(Option, Speller) furthest along, or None. Ties go to the first answer."""
+        best = None
+        for opt, sp in self.spellers:
+            if best is None or (sp.step, sp.hold) > (best[1].step, best[1].hold):
+                best = (opt, sp)
+        return best
+
+    @property
+    def speller(self) -> Speller:
+        lead = self._lead()
+        return lead[1] if lead else self._idle
+
+    def vision_targets(self):
+        """(primary, extras): the word-sign ids the camera thread should watch for right now."""
+        if self.phase != "turn":
+            return None, ()
+        ids = []
+        for _, sp in self.spellers:
+            t = sp.target
+            if t and len(t) > 1 and t not in ids:
+                ids.append(t)
+        lead = self.target()
+        primary = lead if lead in ids else (ids[0] if ids else None)
+        return primary, tuple(i for i in ids if i != primary)
 
     # -- turn flow
     def _begin(self, turn: Turn, now: float):
         self.turn = turn
         self.turn_no += 1
         self.phase, self.phase_at, self.anim_at, self.hinted = "watch", now, now, False
-        self.say("friend", "*signs " + " ".join(w for _, w in turn.phrase()) + "*", sign=True)
+        if not turn.say:
+            self.say("friend", "*signs " + " ".join(w for _, w in turn.phrase()) + "*", sign=True)
 
     def _apply(self, turn: Turn, now: float):
         self.thinking = False
@@ -860,35 +896,45 @@ class FriendSession:
         if self.phase == "watch":
             if now - self.phase_at >= animation_length(self.turn):
                 self.phase, self.turn_at = "turn", now
-                self.speller.set_word(self.turn_no, self.turn.steps(), 0, now)
+                self.spellers = []
+                for opt in self.turn.options:
+                    sp = Speller(self.signs)
+                    sp.set_word(self.turn_no, opt.steps(), 0, now)
+                    self.spellers.append((opt, sp))
             return
         if self.phase != "turn":
             return
-        if self.speller.update(snap, dyn_events, now):
-            self.speller.advance(now)
-            if self.speller.step >= len(self.speller.seq):
-                self._succeed(now)
-                return
+        for opt, sp in list(self.spellers):
+            if sp.update(snap, dyn_events, now):
+                sp.advance(now)
+                if sp.step >= len(sp.seq):
+                    self._succeed(now, opt)
+                    return
         if not self.hinted and now - self.turn_at > HINT_AFTER:
             self.hinted = True
             self.say("note", self._hint())
 
     def _hint(self) -> str:
         t = self.turn
-        if t.mode == "sign":
-            ws = SIGN_WORDS[t.word]
-            return f"Stuck? Your answer is {t.word}. {ws.how or 'Press Replay to see it again.'}"
-        return f"Stuck? Spell {t.word} letter by letter - press Replay and I'll show you each letter."
+        words = " or ".join(t.words())
+        first = t.options[0]
+        if first.mode == "sign":
+            ws = SIGN_WORDS[first.word]
+            return f"Stuck? Answer with {words}. For {first.word}: {ws.how or 'press Replay to see me sign again.'}"
+        return f"Stuck? Spell {words} letter by letter. Press Replay and I'll show you each letter."
 
-    def _succeed(self, now: float):
+    def _succeed(self, now: float, opt: Option | None = None):
         turn = self.turn
+        if opt is None:
+            lead = self._lead()
+            opt = lead[0] if lead else turn.options[0]
         self.signed += 1
         self.streak += 1
         self.best = max(self.best, self.streak)
-        self.say("you", f"*signed {turn.word}*", sign=True)
+        self.say("you", f"*signed {opt.word}*", sign=True)
         self.happy_until = now + 1.8
-        event = {"type": "signed_back", "word": turn.word, "mode": turn.mode,
-                 "seconds": now - self.turn_at}
+        event = {"type": "signed_back", "word": opt.word, "mode": opt.mode, "reaction": opt.say,
+                 "next": opt.next, "seconds": now - self.turn_at}
         self._end_turn()
         self.request(event, now)
 
@@ -913,11 +959,11 @@ class FriendSession:
 
 
 # ----------------------------------------------------------------------------- the screen
-def wrap_text(text: str, max_w: float, scale=0.5, thickness=1) -> list:
+def wrap_text(text: str, max_w: float, scale=0.5, thickness=1, font=ui.FONT) -> list:
     lines, cur = [], ""
     for word in text.split():
         trial = (cur + " " + word).strip()
-        if cur and ui.text_size(trial, scale, thickness)[0] > max_w:
+        if cur and ui.text_size(trial, scale, thickness, font)[0] > max_w:
             lines.append(cur)
             cur = word
         else:
@@ -1058,10 +1104,6 @@ class FriendScreen:
         look = av.mood_look(s.mood(now), now, gaze)
         av.draw_avatar(canvas, rect, look, ink=th.ink if th.light else th.text, fill=th.panel,
                        accent=self.PINK, custom=av.load_custom())
-        label = {"watch": "Watch me...", "turn": "Your turn!",
-                 "idle": "Thinking..." if s.thinking else "..."}[s.phase]
-        ui.draw_text(canvas, label, (x + 22, y + 26), scale=0.55, thickness=2, anchor="midleft",
-                     color=th.text if th.light else th.muted, shadow=False)
         cx = x + w / 2
         bob = look.bob * 0.6
         bounce = 5 * math.sin(now * 1.9)                      # the resting hands float a little
@@ -1113,38 +1155,86 @@ class FriendScreen:
             cv2.fillConvexPoly(roi, tri, hot, cv2.LINE_AA)
         canvas[Y:Y + Hp, X:X + Wp] = roi
 
+    CAPTION_SCALE = 0.74                      # the sentence above the friend's head
+
+    def _caption_layout(self, tokens):
+        """[(text, width)] for the caption words and the gap between them."""
+        sizes = [ui.text_size(t, self.CAPTION_SCALE, 2, ui.FONT_BOLD)[0] for t, _ in tokens]
+        return sizes, 12
+
+    def _caption_offset(self, turn_no, total, avail, centre, now):
+        """How far the caption is scrolled (px). Sentences that fit stay put; long ones glide so the word
+        being signed stays in view."""
+        if total <= avail:
+            self._cap = None
+            return 0.0
+        cap = getattr(self, "_cap", None)
+        if cap is None or cap["turn"] != turn_no:
+            cap = self._cap = {"turn": turn_no, "off": 0.0, "t": now}
+        want = max(0.0, min(total - avail, centre - avail / 2)) if centre is not None else cap["off"]
+        k = min(1.0, max(0.0, now - cap["t"]) * 5.0)
+        cap["off"] += (want - cap["off"]) * k
+        cap["t"] = now
+        return cap["off"]
+
     def _draw_banner(self, canvas, rect, frame, now):
-        """Top-right of the friend card: the words it is signing, or the answer you owe it."""
+        """Above the friend's head: the sentence it is signing, word by word (the word being signed is
+        lit up; long sentences scroll sideways), or the answers you may give."""
         th, s = self.theme, self.session
         x, y, w, h = rect
         turn = s.turn
         if turn is None or s.phase == "idle":
+            if s.phase == "idle":
+                ui.draw_text(canvas, "Thinking..." if s.thinking else "...", (x + 22, y + 26), scale=0.55,
+                             thickness=2, anchor="midleft", color=th.text if th.light else th.muted,
+                             shadow=False)
             return
-        pill = (x + w - 276, y + 10, 262, 36)
-        ui.draw_shape(canvas, "rounded_rect", pill, th.ink if th.light else "#0D1224", border_radius=18)
-        px_, py_ = pill[0] + pill[2] / 2, pill[1] + 18
+        pill = (x + 14, y + 6, w - 28, 34)
+        ui.draw_shape(canvas, "rounded_rect", pill, th.ink if th.light else "#0D1224", border_radius=17)
+        px_, py_ = pill[0] + pill[2] / 2, pill[1] + 17
         on = th.on_ink if th.light else "#FFFFFF"
         if s.phase == "watch":
-            words = [wd for _, wd in turn.phrase()]
-            cur = frame.item if frame is not None else 0
-            sizes = [ui.text_size(wd, 0.55, 2)[0] for wd in words]
-            gap = 14
-            total = sum(sizes) + gap * (len(words) - 1)
-            scale = min(1.0, (pill[2] - 24) / max(1, total))
-            gx = px_ - total * scale / 2
-            for i, wd in enumerate(words):
-                ui.draw_text(canvas, wd, (gx, py_), scale=0.55 * scale, thickness=2, anchor="midleft",
-                             color=th.accent2 if (i == cur and not th.light) else (th.warn if i == cur else on),
-                             shadow=False)
-                gx += (sizes[i] + gap) * scale
+            tokens = turn.shown()
+            sizes, gap = self._caption_layout(tokens)
+            total = sum(sizes) + gap * (len(sizes) - 1)
+            avail = pill[2] - 36
+            signed = -1                                    # which word the hands are signing right now
+            if frame is not None and frame.item >= 0:
+                seen = -1
+                for i, (_, g) in enumerate(tokens):
+                    seen += g is not None
+                    if seen == frame.item:
+                        signed = i
+                        break
+            starts, cx = [], 0.0
+            for sz in sizes:
+                starts.append(cx)
+                cx += sz + gap
+            centre = starts[signed] + sizes[signed] / 2 if signed >= 0 else None
+            off = self._caption_offset(s.turn_no, total, avail, centre, now)
+            left = px_ - (total if total <= avail else avail) / 2
+            for i, (text, g) in enumerate(tokens):
+                tx = left + starts[i] - off
+                if tx < pill[0] + 16 or tx + sizes[i] > pill[0] + pill[2] - 16:
+                    continue                               # scrolled out of the bar
+                if i == signed:
+                    ui.draw_shape(canvas, "rounded_rect", (tx - 7, py_ - 15, sizes[i] + 14, 30),
+                                  th.warn, border_radius=11)
+                    col = "#1A2142"
+                else:
+                    col = on if g is not None else "#9FA8D6"
+                ui.draw_text(canvas, text, (tx, py_), scale=self.CAPTION_SCALE, thickness=2,
+                             font=ui.FONT_BOLD, anchor="midleft", color=col, shadow=False)
             return
-        steps = turn.steps()
-        if turn.mode == "spell":
+        words = turn.words()
+        if len(words) == 1 and turn.options[0].mode == "spell":
+            steps = turn.steps()
             draw_word(canvas, steps, min(s.speller.step, len(steps) - 1), (px_, py_), 0.6, th,
                       max_width=pill[2] - 20)
         else:
-            ui.draw_text(canvas, f"Answer: {turn.word}", (px_, py_), scale=0.6, thickness=2,
-                         anchor="center", color=on, shadow=False, max_width=pill[2] - 20)
+            label = "Answer: " if len(words) == 1 else "Pick: "
+            ui.draw_text(canvas, label + "  /  ".join(words), (px_, py_), scale=0.7, thickness=2,
+                         font=ui.FONT_BOLD, anchor="center", color=on, shadow=False, max_width=pill[2] - 24)
 
     def _draw_camera(self, canvas, snap, error, now):
         th = self.theme
@@ -1172,10 +1262,14 @@ class FriendScreen:
     def _draw_status(self, canvas, snap, now):
         th, s = self.theme, self.session
         tgt = s.target()
-        msg = {"watch": "Watch the friend sign - then answer it.", "idle": "",
-               "turn": f"Answer with:  {sign_display(tgt) if tgt else ''}"}[s.phase]
-        if s.phase == "turn" and s.turn is not None and s.turn.mode == "spell":
-            msg += f"   (letter {s.speller.step + 1} of {len(s.speller.seq)} - hold it steady)"
+        msg = {"watch": "Watch your friend sign - then answer.", "idle": "",
+               "turn": ""}[s.phase]
+        if s.phase == "turn" and s.turn is not None:
+            words = s.turn.words()
+            msg = ("Answer with:  " if len(words) == 1 else "Answer with any one:  ") + "  /  ".join(words)
+            lead = s._lead()
+            if lead is not None and lead[0].mode == "spell" and lead[1].step > 0:
+                msg += f"   (letter {lead[1].step + 1} of {len(lead[1].seq)})"
         ui.draw_text(canvas, msg, (640, 432), scale=0.55, anchor="midleft",
                      color=th.text if th.light else "#FFFFFF", shadow=False, max_width=600)
         p = s.progress(snap)
@@ -1186,34 +1280,36 @@ class FriendScreen:
             ui.draw_shape(canvas, "rounded_rect", (bar[0], bar[1], max(14, bar[2] * p), bar[3]),
                           th.good, border_radius=7)
         # how-to line for word signs
-        if s.turn is not None and s.turn.mode == "sign" and s.phase == "turn":
-            how = SIGN_WORDS[s.turn.word].how
-            for i, line in enumerate(wrap_text("How: " + how, 560, 0.46)[:2]):
-                ui.draw_text(canvas, line, (44, 424 + i * 21), scale=0.46, anchor="midleft",
-                             color=th.text if th.light else th.muted, shadow=False)
+        if s.turn is not None and s.phase == "turn":
+            hows = [o for o in s.turn.options if o.mode == "sign"][:2]
+            for i, o in enumerate(hows):
+                line = wrap_text(f"{o.word}: {SIGN_WORDS[o.word].how}", 700, 0.44)[0]
+                ui.draw_text(canvas, line, (44, 424 + i * 21), scale=0.44, anchor="midleft",
+                             color=th.text if th.light else th.muted, shadow=False, max_width=560)
 
     def _draw_chat(self, canvas, now):
         th, s = self.theme, self.session
-        rect = (40, 472, 1200, 160)
+        rect = (40, 472, 1200, CHAT_H)
         self._card(canvas, rect, radius=18)
         lines = []                                              # (who, text) wrapped, newest last
         for m in s.log[-14:]:
             who = {"friend": FRIEND_NAME, "you": "You", "note": "Tip"}[m.who]
-            for i, line in enumerate(wrap_text(m.text, 1130, 0.5)):
+            room = 1120 - ui.text_size(f"{who}:  ", CHAT_SCALE, CHAT_THICK, ui.FONT_BOLD)[0]   # after the name
+            for i, line in enumerate(wrap_text(m.text, room, CHAT_SCALE, CHAT_THICK, ui.FONT_BOLD)):
                 lines.append((m.who, (f"{who}:  " if i == 0 else "      ") + line, m.sign))
         if s.thinking:
             dots = "." * (1 + int(now * 3) % 3)
             lines.append(("friend", f"{FRIEND_NAME}:  {dots}", False))
         if s.error and getattr(s.brain, "is_llm", False):
             lines.append(("note", f"({s.brain.label} unavailable: {s.error} - using offline replies)", False))
-        lines = lines[-6:]
+        lines = lines[-CHAT_LINES:]
         for i, (who, text, sign) in enumerate(lines):
             col = {"friend": th.accent2 if th.light else th.accent, "you": th.ink if th.light else "#FFFFFF",
                    "note": th.warn}[who]
             if sign:
                 col = th.muted if not th.light else th.accent2
-            ui.draw_text(canvas, text, (62, rect[1] + 24 + i * 24), scale=0.5, anchor="midleft",
-                         color=col, shadow=False, max_width=1130)
+            ui.draw_text(canvas, text, (62, rect[1] + CHAT_TOP + i * CHAT_STEP), scale=CHAT_SCALE, thickness=CHAT_THICK,
+                         font=ui.FONT_BOLD, anchor="midleft", color=col, shadow=False, max_width=1130)
 
 
 def run(*, name=None, camera_index=config.CAMERA_INDEX, theme=ui.DEFAULT_THEME, window=WINDOW,
@@ -1244,9 +1340,10 @@ def run(*, name=None, camera_index=config.CAMERA_INDEX, theme=ui.DEFAULT_THEME, 
                 events.append(worker.events.get_nowait())
             snap = worker.latest()
             session.update(snap, events, now)
-            tgt = session.target()                              # tell the vision thread what to watch for
-            worker.trail_letter = tgt if tgt in ("J", "Z") else None
-            worker.sign_target = tgt if (tgt and len(tgt) > 1) else None
+            primary, extra = session.vision_targets()           # tell the vision thread what to watch for
+            worker.trail_letter = None
+            worker.sign_target = primary
+            worker.sign_extra = extra
             worker.sign_quiet = False
             screen.draw(canvas, snap, worker.error, now)
             cv2.imshow(window, canvas)
