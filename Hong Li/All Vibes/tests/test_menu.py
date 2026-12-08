@@ -1,4 +1,4 @@
-"""Main menu (menu.py), LAN discovery, text input, HiDPI render scale and the
+"""Main menu (menu.py), room codes, text input, HiDPI render scale and the
 Learn-mode (game.py) scaling helpers. No camera or window needed."""
 import os
 import sys
@@ -17,43 +17,59 @@ import server  # noqa: E402
 import ui_toolkit as ui  # noqa: E402
 
 
-class Addresses(unittest.TestCase):
-    def test_normalize_address(self):
-        self.assertEqual(menu.normalize_address("192.168.1.20"), "ws://192.168.1.20:8765")
-        self.assertEqual(menu.normalize_address(" 10.0.0.5:9000 "), "ws://10.0.0.5:9000")
-        self.assertEqual(menu.normalize_address("ws://host:1"), "ws://host:1")
-        self.assertIsNone(menu.normalize_address("   "))
+class RoomCodes(unittest.TestCase):
+    def test_round_trip_and_format(self):
+        for ip in ("192.168.1.20", "172.20.10.12", "10.0.0.1", "127.0.0.1"):
+            code = network_client.room_code(ip)
+            self.assertRegex(code, r"^[0-9A-Z]{4}-[0-9A-Z]{4}$")
+            self.assertEqual(network_client.parse_code(code), ip)
+            # forgiving input: lower case, no dash, spaces, O/I/L look-alikes
+            loose = code.lower().replace("-", " ").replace("0", "o").replace("1", "l")
+            self.assertEqual(network_client.parse_code(loose), ip)
+
+    def test_every_single_typo_is_rejected(self):
+        code = network_client.room_code("192.168.1.20").replace("-", "")
+        for i in range(len(code)):
+            for ch in network_client.CODE_ALPHABET:
+                typo = code[:i] + ch + code[i + 1:]
+                if typo != code:
+                    self.assertIsNone(network_client.parse_code(typo), typo)
+
+    def test_join_url(self):
+        code = network_client.room_code("192.168.1.20")
+        self.assertEqual(network_client.join_url(code), "ws://192.168.1.20:8765")
+        self.assertEqual(network_client.join_url("192.168.1.20"), "ws://192.168.1.20:8765")
+        self.assertEqual(network_client.join_url(" 10.0.0.5:9000 "), "ws://10.0.0.5:9000")
+        self.assertEqual(network_client.join_url("ws://host:1"), "ws://host:1")
+        for bad in ("", "   ", "hello", "ABCD-EFG", "999.1.1.1"):
+            self.assertIsNone(network_client.join_url(bad), bad)
 
 
-class Discovery(unittest.TestCase):
-    def test_background_server_is_discovered_as_local(self):
-        srv = server.BackgroundServer(bots=2, name="Test room", port=0, discovery_port=0,
-                                      verbose=False)
-        # port=0 / discovery_port=0 -> ephemeral ports, read back after start
-        srv.start(timeout=5)
+class Hosting(unittest.TestCase):
+    def test_probe_describes_a_running_server(self):
+        srv = server.BackgroundServer(bots=2, name="Test room", port=0, verbose=False).start(timeout=5)
         try:
             self.assertIsNone(srv.error)
-            dport = srv.gs.discovery_port
-            found = network_client.discover_servers(timeout=0.6, port=dport, targets=["127.0.0.1"])
-            mine = [s for s in found if s["id"] == srv.gs.server_id]
-            self.assertEqual(len(mine), 1)
-            s = mine[0]
-            self.assertEqual(s["name"], "Test room")
-            self.assertEqual(s["bots"], 2)
-            self.assertTrue(s["local"])
-            self.assertEqual(s["url"], f"ws://127.0.0.1:{srv.port}")
+            info = network_client.probe_server(f"ws://127.0.0.1:{srv.port}")
+            self.assertEqual(info["name"], "Test room")
+            self.assertEqual(info["bots"], 2)
+            self.assertEqual(info["state"], "WAITING")
         finally:
             srv.stop()
+        self.assertIsNone(network_client.probe_server(f"ws://127.0.0.1:{srv.port}", timeout=0.5))
 
     def test_port_in_use_reports_error(self):
-        a = server.BackgroundServer(bots=0, port=0, discovery_port=0, verbose=False).start(timeout=5)
+        a = server.BackgroundServer(bots=0, port=0, verbose=False).start(timeout=5)
         try:
-            b = server.BackgroundServer(bots=0, port=a.port, discovery_port=0, verbose=False)
+            b = server.BackgroundServer(bots=0, port=a.port, verbose=False)
             b.start(timeout=5)
             self.assertIsNotNone(b.error)
             b.stop()
         finally:
             a.stop()
+
+    def test_room_code_is_this_machines_address(self):
+        self.assertEqual(network_client.parse_code(server.room_code()), server.lan_ip())
 
 
 class TextInput(unittest.TestCase):
@@ -120,11 +136,11 @@ class MenuScreens(unittest.TestCase):
         self.m = menu.Menu()
 
     def tearDown(self):
-        self.m.show("main")                                   # stops any LAN scanner
+        self.m.show("main")
 
     def test_main_screen_buttons_in_order(self):
         ids = [w.id for w in self.m.ui.widgets]
-        for wid in ("learn", "multi", "solo", "quit", "name"):
+        for wid in ("learn", "multi", "solo", "settings", "quit", "name"):
             self.assertIn(wid, ids)
         y = {w.id: w.rect[1] for w in self.m.ui.widgets}
         self.assertLess(y["learn"], y["multi"])
@@ -158,22 +174,65 @@ class MenuScreens(unittest.TestCase):
             self.assertEqual(lc.call_args.kwargs["duration"], 180.0)
         self.m.run_action(("match", "survival"))
 
-    def test_join_screen_scans_and_requires_address(self):
+    def test_join_by_code(self):
         self.m.run_action(("screen", "join"))
-        self.assertIsNotNone(self.m.scanner)
-        with mock.patch.object(self.m, "join") as join:
-            self.m.run_action(("join_addr",))
-            join.assert_not_called()                          # empty box -> hint only
-            self.assertIn("IP", self.m.message[0])
-            self.m.ui.get("addr").text = "192.168.1.20"
-            self.m.run_action(("join_addr",))
-            join.assert_called_once_with("ws://192.168.1.20:8765", "192.168.1.20")
-        self.m.run_action(("screen", "multi"))
-        self.assertIsNone(self.m.scanner)
+        box = self.m.ui.get("code")
+        self.assertTrue(box.focus)                               # type straight away
+        code = network_client.room_code("192.168.1.20")
+        with mock.patch.object(self.m, "join") as join, \
+                mock.patch("network_client.probe_server") as probe:
+            self.m.run_action(("join_code",))
+            join.assert_not_called()                             # empty box -> hint only
+            box.text = "R2M0-256B"                               # one typo
+            self.m.run_action(("join_code",))
+            join.assert_not_called()
+            probe.assert_not_called()                            # bad codes never touch the network
+            self.assertIn("doesn't look right", self.m.message[0])
+            probe.return_value = None                            # valid code, nobody there
+            box.text = code
+            self.m.run_action(("join_code",))
+            join.assert_not_called()
+            self.assertIn("No game found", self.m.message[0])
+            probe.return_value = {"name": "Ana's room", "total": 3, "max": 10}
+            self.m.run_action(("join_code",))
+            join.assert_called_once_with("ws://192.168.1.20:8765", "Ana's room")
+
+    def test_typed_code_is_upper_cased(self):
+        self.m.run_action(("screen", "join"))
+        box = self.m.ui.get("code")
+        for ch in "r2m0":
+            box.key(ord(ch))
+        self.assertEqual(box.text, "R2M0")
+
+    def test_settings_screen(self):
+        self.m.run_action(("screen", "settings"))
+        self.assertIsNotNone(self.m.ui.get("layout"))
+        before = config.SWAP_HANDEDNESS
+        try:
+            self.m.run_action(("toggle_cfg", "SWAP_HANDEDNESS"))
+            self.assertEqual(config.SWAP_HANDEDNESS, not before)
+            self.assertEqual(self.m.ui.get("cfg_SWAP_HANDEDNESS").on, not before)
+        finally:
+            config.SWAP_HANDEDNESS = before
+        with mock.patch.object(self.m, "edit_layout") as edit:
+            self.m.run_action(("layout",))
+            edit.assert_called_once()
+
+    def test_difficulty_presets(self):
+        self.assertEqual([d[0] for d in menu.DIFFICULTY], ["Easy", "Medium", "Hard"])
+        self.assertEqual([d[1] for d in menu.DIFFICULTY],
+                         [server.BOT_SPEEDS[k] for k in ("easy", "medium", "hard")])
+        self.m.run_action(("screen", "host"))
+        self.assertIsNotNone(self.m.ui.get("diff0"))             # host picks bot skill too
+        self.m.run_action(("diff", 0))
+        with mock.patch("server.BackgroundServer") as bs:
+            bs.return_value.start.return_value.error = "stop here"
+            self.m.run_action(("host",))
+            self.assertEqual(bs.call_args.kwargs["bot_speed"], server.BOT_SPEEDS["easy"])
 
     def test_screens_render(self):
         c = ui.new_canvas(1280, 720)
-        for scr in ("main", "multi", "host", "solo", "join"):
+        for scr in ("main", "multi", "host", "solo", "join", "settings"):
             self.m.show(scr)
             c[:] = 0
             self.m.draw_screen(c, time.perf_counter())

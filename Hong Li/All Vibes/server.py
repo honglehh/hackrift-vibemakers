@@ -2,8 +2,8 @@
 
     python server.py                 # ws://0.0.0.0:8765, humans only
     python server.py --bots 5        # add 5 simulated opponents (0-9)
-    python server.py --bots 9 --bot-speed 1.5   # faster bots
-    python server.py --name "Ana's room"        # name shown in the LAN server browser
+    python server.py --bots 9 --difficulty hard # easy | medium (default) | hard bots
+    python server.py --name "Ana's room"        # name shown to players who join
 
     python server.py --mode sprint --minutes 3  # most words in 3 minutes
 
@@ -40,9 +40,11 @@ Protocol (JSON text frames)
     {"type": "welcome", "player_id": "p1"}
     {"type": "room", ...snapshot..., "events": [...]}     ~12 times a second
 
-LAN discovery (UDP, port 8766): a client broadcasts DISCOVERY_QUERY; every server
-on the network replies with a small JSON description (name, port, players, state)
-so the menu can list open games. Only the host needs inbound firewall access.
+Joining: there is no network scanning. The host shows a ROOM CODE (e.g. R2M0-256A)
+that encodes its LAN address (network_client.room_code); friends type it in and
+connect straight to ws://<that address>:8765. A client may first send
+{"type": "info"} to get the room's name and state without joining.
+Only the host needs inbound firewall access (TCP 8765).
 """
 from __future__ import annotations
 
@@ -73,6 +75,8 @@ PRESSURE_FIRST = 30.0            # first "last place takes damage" tick
 PRESSURE_EVERY = 20.0
 PRESSURE_DAMAGE = 15.0
 SPRINT_SECONDS = 120.0
+# Bot skill = letters-per-second multiplier (a letter takes 1.0-1.8 s / speed, plus fumbles).
+BOT_SPEEDS = {"easy": 0.45, "medium": 0.7, "hard": 1.0}
 COUNTDOWN_SECONDS = 3.0
 ATTACKER_MEMORY_SECONDS = 10.0
 BROADCAST_HZ = 12
@@ -81,8 +85,6 @@ BOT_NAMES = ["Ada", "Byte", "Cleo", "Dot", "Echo", "Fizz", "Gizmo", "Hex", "Ion"
 
 WAITING, ACTIVE, FINISHED = "WAITING", "ACTIVE", "FINISHED"
 DEFAULT_PORT = 8765
-DISCOVERY_PORT = 8766
-DISCOVERY_QUERY = b"SIGNOFF_DISCOVER_V1"
 MAX_PLAYERS = 10
 
 
@@ -160,7 +162,7 @@ class Room:
     can drive time deterministically. Not thread-safe - the server calls it from
     one asyncio task."""
 
-    def __init__(self, words_provider=load_match_words, poses=None, bots=0, bot_speed=1.0,
+    def __init__(self, words_provider=load_match_words, poses=None, bots=0, bot_speed=0.7,
                  rng=None, countdown=COUNTDOWN_SECONDS, mode=SURVIVAL, duration=SPRINT_SECONDS):
         self.mode = mode if mode in MATCH_MODES else SURVIVAL
         self.duration = float(duration)
@@ -552,31 +554,14 @@ class Room:
 
 
 # ----------------------------------------------------------------------------- network
-class _DiscoveryProtocol(asyncio.DatagramProtocol):
-    """Answers LAN discovery broadcasts with this server's description."""
-
-    def __init__(self, server: "GameServer"):
-        self.server = server
-        self.transport = None
-
-    def connection_made(self, transport):
-        self.transport = transport
-
-    def datagram_received(self, data, addr):
-        if data.strip() == DISCOVERY_QUERY and self.transport is not None:
-            self.transport.sendto(json.dumps(self.server.describe()).encode(), addr)
-
-
 class GameServer:
     def __init__(self, room: Room, host="0.0.0.0", port=DEFAULT_PORT, verbose=True,
-                 name=None, discovery_port: int | None = DISCOVERY_PORT):
+                 name=None):
         self.room, self.host, self.port, self.verbose = room, host, port, verbose
         self.name = (name or f"{socket.gethostname()}'s game")[:32]
         self.server_id = uuid.uuid4().hex[:12]
-        self.discovery_port = discovery_port      # None = don't answer discovery
         self.clients: dict = {}            # websocket -> player_id
         self._server = None
-        self._discovery = None
 
     def describe(self) -> dict:
         r = self.room
@@ -669,27 +654,19 @@ class GameServer:
             self.port = server.sockets[0].getsockname()[1]
             self.log(f"listening on ws://{self.host}:{self.port}  "
                      f"(bots: {sum(p.is_bot for p in self.room.players.values())})")
-            if self.discovery_port is not None:
-                try:
-                    transport, _ = await asyncio.get_running_loop().create_datagram_endpoint(
-                        lambda: _DiscoveryProtocol(self), local_addr=("0.0.0.0", self.discovery_port),
-                        allow_broadcast=True)
-                    self._discovery = transport
-                    self.discovery_port = transport.get_extra_info("sockname")[1]
-                    self.log(f"LAN discovery on udp/{self.discovery_port} as \"{self.name}\"")
-                except OSError as exc:
-                    self.log(f"LAN discovery unavailable ({exc}); players can still join by IP")
             if ready is not None:
                 ready.set()
-            try:
-                await self.game_loop()
-            finally:
-                if self._discovery is not None:
-                    self._discovery.close()
+            await self.game_loop()
+
+
+def room_code() -> str:
+    """The code friends type to join a server on this machine."""
+    from network_client import room_code as encode
+    return encode(lan_ip())
 
 
 def lan_ip() -> str:
-    """This machine's LAN address (what friends type to join); 127.0.0.1 if offline."""
+    """This machine's LAN address (what the room code encodes); 127.0.0.1 if offline."""
     s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     try:
         s.connect(("10.255.255.255", 1))      # no packet is sent; just picks the route
@@ -709,13 +686,12 @@ class BackgroundServer:
         srv.stop()
     """
 
-    def __init__(self, bots=0, bot_speed=1.0, port=DEFAULT_PORT, name=None, host="0.0.0.0",
-                 discovery_port=DISCOVERY_PORT, verbose=True, room=None, mode=SURVIVAL,
-                 duration=SPRINT_SECONDS):
+    def __init__(self, bots=0, bot_speed=None, port=DEFAULT_PORT, name=None, host="0.0.0.0",
+                 verbose=True, room=None, mode=SURVIVAL, duration=SPRINT_SECONDS):
+        bot_speed = BOT_SPEEDS["medium"] if bot_speed is None else bot_speed
         self.room = room or Room(bots=bots, bot_speed=bot_speed, poses=load_canonical_poses(),
                                  mode=mode, duration=duration)
-        self.gs = GameServer(self.room, host, port, verbose=verbose, name=name,
-                             discovery_port=discovery_port)
+        self.gs = GameServer(self.room, host, port, verbose=verbose, name=name)
         self.error: str | None = None
         self._ready = threading.Event()
         self._loop = None
@@ -775,10 +751,10 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--host", default="0.0.0.0")
     ap.add_argument("--port", type=int, default=DEFAULT_PORT)
-    ap.add_argument("--name", default=None, help="room name shown in the LAN server list")
-    ap.add_argument("--no-discovery", action="store_true", help="don't answer LAN discovery")
+    ap.add_argument("--name", default=None, help="room name shown to players")
     ap.add_argument("--bots", type=int, default=0, choices=range(0, 10), metavar="0-9")
-    ap.add_argument("--bot-speed", type=float, default=1.0, help=">1 = faster bots")
+    ap.add_argument("--difficulty", choices=list(BOT_SPEEDS), default="medium", help="bot skill")
+    ap.add_argument("--bot-speed", type=float, default=None, help="override: >1 = faster bots")
     ap.add_argument("--mode", choices=MATCH_MODES, default=SURVIVAL,
                     help="survival: last one standing | sprint: most words in --minutes")
     ap.add_argument("--minutes", type=float, default=SPRINT_SECONDS / 60, help="sprint length")
@@ -786,12 +762,15 @@ def main():
     if not config.DB_PATH.exists():
         import init_db
         init_db.create()
-    room = Room(bots=args.bots, bot_speed=args.bot_speed, poses=load_canonical_poses(),
+    speed = args.bot_speed if args.bot_speed is not None else BOT_SPEEDS[args.difficulty]
+    room = Room(bots=args.bots, bot_speed=speed, poses=load_canonical_poses(),
                 mode=args.mode, duration=args.minutes * 60)
     try:
-        print(f"Friends on your network can join at ws://{lan_ip()}:{args.port}")
-        asyncio.run(GameServer(room, args.host, args.port, name=args.name,
-                               discovery_port=None if args.no_discovery else DISCOVERY_PORT).serve())
+        code = room_code()
+        print(f"Room code: {code}   (friends: Play Multiplayer > Join a game > type {code})")
+        if args.port != DEFAULT_PORT:
+            print(f"Non-default port: friends join with ws://{lan_ip()}:{args.port} instead")
+        asyncio.run(GameServer(room, args.host, args.port, name=args.name).serve())
     except KeyboardInterrupt:
         print("\nserver stopped")
 

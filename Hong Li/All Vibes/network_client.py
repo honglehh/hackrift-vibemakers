@@ -204,228 +204,94 @@ class NetworkClient:
             self._events.extend(new_events)
 
 
-# ----------------------------------------------------------------------------- LAN discovery
-DISCOVERY_PORT = 8766
-DISCOVERY_QUERY = b"SIGNOFF_DISCOVER_V1"
-
-
-def _local_ipv4s() -> list:
-    ips = set()
-    try:
-        for info in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET):
-            ips.add(info[4][0])
-    except OSError:
-        pass
-    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-    try:
-        s.connect(("10.255.255.255", 1))          # picks the default route; sends nothing
-        ips.add(s.getsockname()[0])
-    except OSError:
-        pass
-    finally:
-        s.close()
-    return sorted(ip for ip in ips if not ip.startswith(("127.", "169.254.")))
-
-
-def discovery_targets() -> list:
-    """Limited broadcast + a /24 directed broadcast per local adapter (Windows only
-    sends 255.255.255.255 out of one adapter) + localhost (a server on this PC)."""
-    targets = ["255.255.255.255", "127.0.0.1"]
-    for ip in _local_ipv4s():
-        targets.append(".".join(ip.split(".")[:3] + ["255"]))
-    return list(dict.fromkeys(targets))
-
-
-def discover_servers(timeout=0.8, port=DISCOVERY_PORT, targets=None) -> list:
-    """Ask the local network for Sign Off servers. Returns a list of dicts:
-    {"name", "host", "port", "url", "state", "humans", "bots", "total", "max", "id"}.
-
-    One UDP socket per local adapter sends the broadcast out of that adapter
-    (Windows otherwise uses only one), whatever the subnet size (e.g. phone
-    hotspots use /28)."""
-    import selectors
-    socks = []
-    sources = ["0.0.0.0"] + ([] if targets else _local_ipv4s())
-    for src in sources:
-        try:
-            sk = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-            sk.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
-            sk.bind((src, 0))
-            sk.setblocking(False)
-            socks.append(sk)
-        except OSError:
-            pass
-    found: dict = {}
-    own_ips = set(_local_ipv4s())
-    sel = selectors.DefaultSelector()
-    try:
-        for i, sk in enumerate(socks):
-            dests = (targets or discovery_targets()) if i == 0 else ["255.255.255.255"]
-            for t in dests:
-                try:
-                    sk.sendto(DISCOVERY_QUERY, (t, port))
-                except OSError:
-                    pass
-            sel.register(sk, selectors.EVENT_READ)
-        end = time.perf_counter() + timeout
-        while socks:
-            left = end - time.perf_counter()
-            if left <= 0:
-                break
-            for key, _ in sel.select(left):
-                try:
-                    data, (ip, _) = key.fileobj.recvfrom(4096)
-                except OSError:      # e.g. ICMP port unreachable on Windows - keep listening
-                    continue
-                try:
-                    info = json.loads(data)
-                except ValueError:
-                    continue
-                if not isinstance(info, dict) or info.get("game") != "signoff":
-                    continue
-                k = info.get("id") or (ip, info.get("port"))
-                local = ip.startswith("127.") or ip in own_ips      # hosted on this PC
-                if local:
-                    ip = "127.0.0.1"
-                prev = found.get(k)
-                if prev is not None and not (prev["local"] and not local):
-                    continue
-                info.update(host=ip, local=local, url=f"ws://{ip}:{info.get('port', 8765)}")
-                found[k] = info
-    finally:
-        sel.close()
-        for sk in socks:
-            sk.close()
-    return sorted(found.values(), key=lambda s: (s.get("state") != "WAITING", s.get("name", "")))
-
-
-# ----------------------------------------------------------------------------- TCP fallback
-# UDP broadcast is often dropped (school / office Wi-Fi, some hotspots, firewalls) even
-# though ordinary connections work fine. So when the broadcast finds nobody, the scanner
-# also knocks on the game port of every neighbour on its subnet. Servers answer a
-# {"type": "info"} message with their description (see server.py), so the list looks
-# the same as for UDP discovery.
+# ----------------------------------------------------------------------------- room codes
+# No network scanning: the host's room code IS its address. A code is 8 characters
+# (shown as ABCD-EFGH) packing the host's IPv4 address (32 bits) plus a CRC-8, so
+# any single mistyped character is rejected instead of connecting somewhere else. The alphabet is Crockford base32 - no I, L, O
+# or U, and those letters are read as 1, 1, 0 and V when typed.
 GAME_PORT = 8765
+CODE_ALPHABET = "0123456789ABCDEFGHJKMNPQRSTVWXYZ"
+_CODE_FIX = str.maketrans({"O": "0", "I": "1", "L": "1", "U": "V"})
 
 
-def _subnet_hosts(ip: str, blocks: int = 1) -> list:
-    """Other addresses around this adapter: its own /24 (blocks=1), the aligned /22
-    (blocks=4) or the aligned /20 (blocks=16, ~4000 addresses)
-    or the whole /16 (blocks=256, ~65000 addresses)."""
-    a, b, c, d = (int(x) for x in ip.split("."))
-    start = c - c % blocks
-    return [f"{a}.{b}.{blk}.{h}" for blk in range(start, min(start + blocks, 256))
-            for h in range(1, 255) if not (blk == c and h == d)]
+def _checksum(b: bytes) -> int:
+    """CRC-8 (polynomial 0x07)."""
+    crc = 0
+    for byte in b:
+        crc ^= byte
+        for _ in range(8):
+            crc = ((crc << 1) ^ 0x07) & 0xFF if crc & 0x80 else (crc << 1) & 0xFF
+    return crc
 
 
-def _probe_server(host: str, port: int, connect_timeout: float):
-    """If a Sign Off server listens at host:port return its info dict ({} for an older
-    server that does not answer "info"), else None."""
+def room_code(ip: str) -> str:
+    """'192.168.1.20' -> 'R2M0-256A'."""
+    b = bytes(int(x) for x in ip.split("."))
+    if len(b) != 4:
+        raise ValueError(f"not an IPv4 address: {ip}")
+    v = (int.from_bytes(b, "big") << 8) | _checksum(b)
+    chars = []
+    for _ in range(8):
+        chars.append(CODE_ALPHABET[v & 31])
+        v >>= 5
+    code = "".join(reversed(chars))
+    return f"{code[:4]}-{code[4:]}"
+
+
+def parse_code(text: str) -> str | None:
+    """Room code -> the host's IPv4 address, or None if it isn't a valid code."""
+    t = "".join(ch for ch in str(text).upper() if ch.isalnum()).translate(_CODE_FIX)
+    if len(t) != 8 or any(ch not in CODE_ALPHABET for ch in t):
+        return None
+    v = 0
+    for ch in t:
+        v = (v << 5) | CODE_ALPHABET.index(ch)
+    b = (v >> 8).to_bytes(4, "big")
+    if _checksum(b) != (v & 0xFF):
+        return None
+    return ".".join(str(x) for x in b)
+
+
+def join_url(text: str, port: int = GAME_PORT) -> str | None:
+    """What the player typed in the Join box -> ws:// URL. A room code is the normal
+    case; a raw IP (or ip:port / ws:// URL) still works, e.g. over Tailscale."""
+    t = str(text).strip()
+    if not t:
+        return None
+    ip = parse_code(t)
+    if ip is not None:
+        return f"ws://{ip}:{port}"
+    if t.startswith(("ws://", "wss://")):
+        return t
+    host = t.split(":")[0]
+    parts = host.split(".")
+    if len(parts) == 4 and all(x.isdigit() and int(x) < 256 for x in parts):
+        return "ws://" + (t if ":" in t else f"{t}:{port}")
+    return None
+
+
+def probe_server(url: str, timeout: float = 2.5) -> dict | None:
+    """Ask the server at ``url`` to describe itself (joins nothing). Returns its info
+    dict ({} for an older server that doesn't answer), or None if nothing is there."""
+    from urllib.parse import urlparse
+    u = urlparse(url)
+    host, port = u.hostname, u.port or GAME_PORT
     try:
-        socket.create_connection((host, port), timeout=connect_timeout).close()
+        socket.create_connection((host, port), timeout=timeout).close()
     except OSError:
-        return None                                  # nothing listening (the usual case)
-    info: dict = {}
+        return None
     try:
         from websockets.sync.client import connect as ws_connect
         try:        # websockets >= 15 would send LAN traffic through a system proxy
-            conn = ws_connect(f"ws://{host}:{port}", open_timeout=1.5, close_timeout=0.5, proxy=None)
-        except TypeError:                            # older websockets: no proxy support at all
-            conn = ws_connect(f"ws://{host}:{port}", open_timeout=1.5, close_timeout=0.5)
+            conn = ws_connect(url, open_timeout=timeout, close_timeout=0.5, proxy=None)
+        except TypeError:                            # older websockets: no proxy support
+            conn = ws_connect(url, open_timeout=timeout, close_timeout=0.5)
         with conn as ws:
             ws.send(json.dumps({"type": "info"}))
             try:
-                reply = json.loads(ws.recv(timeout=1.0))
-                if isinstance(reply, dict) and reply.get("game") == "signoff":
-                    info = reply
+                reply = json.loads(ws.recv(timeout=timeout))
+                return reply if isinstance(reply, dict) and reply.get("game") == "signoff" else {}
             except (TimeoutError, ValueError):
-                pass                                 # older server: it just ignores "info"
+                return {}
     except Exception:  # noqa: BLE001 - some other program is using that port
         return None
-    return info
-
-
-def scan_tcp(port=GAME_PORT, connect_timeout=0.4, blocks=1) -> list:
-    """Find servers by trying the game port on this PC and every neighbour on the subnet.
-    Returns the same dicts as discover_servers()."""
-    from concurrent.futures import ThreadPoolExecutor
-    own = set(_local_ipv4s())
-    hosts = ["127.0.0.1"]
-    for ip in sorted(own):
-        hosts += _subnet_hosts(ip, blocks)
-    hosts = [h for h in dict.fromkeys(hosts) if h not in own]
-    with ThreadPoolExecutor(max_workers=512 if blocks > 4 else 256) as pool:
-        results = list(pool.map(lambda h: _probe_server(h, port, connect_timeout), hosts))
-    found = []
-    for host, info in zip(hosts, results):
-        if info is None:
-            continue
-        entry = {"game": "signoff", "id": f"{host}:{port}", "name": f"Game at {host}",
-                 "state": "WAITING", "humans": 0, "bots": 0, "total": 0, "max": 10,
-                 "mode": "survival", "label": ""}
-        entry.update(info)
-        entry.update(port=info.get("port", port), host=host, local=host.startswith("127."))
-        entry["url"] = f"ws://{host}:{entry['port']}"
-        found.append(entry)
-    return sorted(found, key=lambda s: (s.get("state") != "WAITING", s.get("name", "")))
-
-
-class LanScanner:
-    """Background thread that keeps a fresh list of LAN servers for the menu.
-
-    UDP broadcast first. If that finds nobody, a rate-limited TCP scan of the local
-    subnet is the fallback (every `tcp_every` seconds, and at once on refresh())."""
-
-    def __init__(self, interval=2.0, port=DISCOVERY_PORT, targets=None,
-                 tcp_fallback=True, tcp_every=6.0):
-        self.interval, self.port, self.targets = interval, port, targets
-        self.tcp_fallback, self.tcp_every = tcp_fallback, tcp_every
-        self._lock = threading.Lock()
-        self._servers: list = []
-        self._running = False
-        self._thread = None
-        self.scans = 0
-        self.tcp_scans = 0
-        self._tcp_found: list = []
-        self._tcp_at = 0.0
-        self._tcp_force = False
-        self._tcp_level = 0                 # 0: own /24, 1: /22, 2: /20, 3: whole /16 (widens while nothing is found)
-        self._kick = threading.Event()
-
-    def start(self) -> "LanScanner":
-        self._running = True
-        self._thread = threading.Thread(target=self._run, daemon=True, name="lan-scan")
-        self._thread.start()
-        return self
-
-    def refresh(self) -> None:
-        self._tcp_force = True              # a manual refresh may scan again straight away
-        self._kick.set()
-
-    def stop(self) -> None:
-        self._running = False
-        self._kick.set()
-
-    def servers(self) -> list:
-        with self._lock:
-            return list(self._servers)
-
-    def _run(self):
-        while self._running:
-            found = discover_servers(0.8, self.port, self.targets)
-            if not found and self.tcp_fallback:
-                if self._tcp_force or time.monotonic() - self._tcp_at >= self.tcp_every:
-                    self._tcp_force = False
-                    # school Wi-Fi often puts PCs on different /24s: widen until something answers
-                    blocks = (1, 4, 16, 256)[self._tcp_level]
-                    self._tcp_found = scan_tcp(blocks=blocks, connect_timeout=0.4 if blocks < 256 else 0.3)
-                    self._tcp_at = time.monotonic()
-                    self.tcp_scans += 1
-                    if not self._tcp_found:
-                        self._tcp_level = min(self._tcp_level + 1, 3)
-                found = list(self._tcp_found)
-            with self._lock:
-                self._servers = found
-                self.scans += 1
-            self._kick.wait(self.interval)
-            self._kick.clear()

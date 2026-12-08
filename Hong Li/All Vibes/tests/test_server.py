@@ -13,7 +13,7 @@ import numpy as np
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import config  # noqa: E402
 import server  # noqa: E402
-from network_client import NetworkClient, decode_thumb, encode_thumb  # noqa: E402
+from network_client import THUMB_SIZE, NetworkClient, decode_thumb, encode_thumb  # noqa: E402
 
 WORDS = [{"text": "AB", "seq": ["A", "B"]}, {"text": "CAT", "seq": ["C", "A", "T"]}]
 
@@ -250,9 +250,9 @@ class Thumbnails(unittest.TestCase):
         frame = np.random.randint(0, 255, (480, 640, 3), np.uint8)
         b64 = encode_thumb(frame)
         self.assertIsInstance(b64, str)
-        self.assertLess(len(b64), 30_000)
+        self.assertLess(len(b64), 60_000)
         img = decode_thumb(b64)
-        self.assertEqual(img.shape, (120, 160, 3))
+        self.assertEqual(img.shape, (THUMB_SIZE[1], THUMB_SIZE[0], 3))
         self.assertIsNone(decode_thumb("not base64!!"))
 
 

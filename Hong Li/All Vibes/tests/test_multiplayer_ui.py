@@ -144,12 +144,15 @@ class HudOffline(unittest.TestCase):
         hud.ui.click_at(bx + 5, by + 5)
         self.assertEqual(me.target_mode, "attackers")
 
-    def test_f2_toggles_editor_and_right_click_detaches(self):
+    def test_layout_editor_and_right_click_detaches(self):
         client, hud = self.make(4)
         canvas = np.zeros((720, 1280, 3), np.uint8)
         hud.update(None, [], FakeWorker(), 0.0)
         hud.draw(canvas, None, None, 0.0)
-        hud.handle_key(0x710000)                              # F2 (Windows waitKeyEx code)
+        hud.handle_key(0x710000)                              # F2 no longer opens it in game
+        self.assertFalse(hud.editor.active)
+        self.assertIsNone(hud.ui.get("edit"))                 # it lives in Settings now
+        hud.editor.toggle()                                   # what Settings > Edit Layout does
         self.assertTrue(hud.editor.active)
         _, (x, y, w, h) = hud.tiles[1]
         import cv2

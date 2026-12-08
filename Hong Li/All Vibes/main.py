@@ -3,7 +3,7 @@
     python main.py                                        the main menu (Learn / Multiplayer / Solo)
     python main.py --mode solo [--bots 3]                 offline: local room, optional bots
     python main.py --mode solo --match sprint --minutes 2 offline sprint (most words in 2 min)
-    python main.py --mode battle --name Ana [--server ws://localhost:8765]
+    python main.py --mode battle --name Ana [--server ROOMCODE or ws://host:8765]
     python main.py --mode classic                         the original pygame trainer (game.py)
 
 Start a server for battle mode first:  python server.py --bots 5
@@ -22,10 +22,12 @@ def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--mode", choices=["menu", "solo", "battle", "classic"], default="menu")
     ap.add_argument("--name", default=None, help="defaults to the name saved in the menu")
-    ap.add_argument("--server", default="ws://localhost:8765")
+    ap.add_argument("--server", default="ws://localhost:8765", help="room code or ws://host:port")
     ap.add_argument("--bots", type=int, default=3, choices=range(0, 10), metavar="0-9",
                     help="solo mode only: offline bot opponents")
-    ap.add_argument("--bot-speed", type=float, default=1.0)
+    ap.add_argument("--difficulty", choices=["easy", "medium", "hard"], default="medium",
+                    help="solo mode: bot skill")
+    ap.add_argument("--bot-speed", type=float, default=None, help="override the difficulty preset")
     ap.add_argument("--match", choices=["survival", "sprint"], default="survival",
                     help="solo mode: survival (last one standing) or sprint (most words)")
     ap.add_argument("--minutes", type=float, default=2.0, help="sprint length (solo mode)")
@@ -51,11 +53,17 @@ def main(argv=None):
 
     import multiplayer_ui
     if args.mode == "solo":
-        client = multiplayer_ui.LocalClient(name, bots=args.bots, bot_speed=args.bot_speed,
+        import server
+        speed = args.bot_speed if args.bot_speed is not None else server.BOT_SPEEDS[args.difficulty]
+        client = multiplayer_ui.LocalClient(name, bots=args.bots, bot_speed=speed,
                                             match_mode=args.match, duration=args.minutes * 60)
     else:
         from network_client import NetworkClient
-        client = NetworkClient(args.server, name=name)
+        from network_client import join_url
+        url = join_url(args.server)
+        if url is None:
+            sys.exit(f"--server: not a room code or address: {args.server}")
+        client = NetworkClient(url, name=name)
     multiplayer_ui.run(client, camera_index=args.camera, layout_path=args.layout,
                        theme=args.theme, mode=args.mode)
 

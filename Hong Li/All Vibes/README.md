@@ -17,10 +17,14 @@ python -m venv .venv
 
 - **Learn** runs the trainer with hints in the same window. Press ESC to return to the menu.
 - **Play Multiplayer**:
-  - **Host a game** runs the server on your computer. Name the room and pick how many bots fill empty seats.
-  - **Join a game** lists games hosted on your network. Click one to join, or type the host's IP.
-- **Play Solo (with bots)** is an offline battle against 1–9 bots, on Easy, Normal or Hard.
-- **Your name** is saved to `user_settings.json`.
+  - **Host a game** runs the server on your computer. Name the room, pick the match type, and choose how many bots fill empty seats and how good they are. You get a **room code**.
+  - **Join a game:** type the host's room code (for example `R2M0-256A`).
+- **Play Solo (with bots)** is an offline battle against 1–9 bots, on Easy, Medium or Hard.
+- **Settings** has these options:
+  - **Edit Layout** for the in-game screen;
+  - **Swap left / right hand**, if the game gets your hand wrong;
+  - **Reverse J / Z direction**.
+- **Your name** and the settings are saved to `user_settings.json`.
 
 Every mode runs in the one "Sign Off" window, with no extra windows opening or closing. You can still run `game.py` on its own for the trainer alone.
 
@@ -153,7 +157,15 @@ Up to 10 players spell the same words against each other. When you host a game, 
   - Opponent tiles are tagged **LAST**.
 - At **0 health** you are K.O. and get your final placing. The last player standing wins.
 
-A 7-player match with Normal bots lasts about 3–4 minutes.
+A 7-player match with Hard bots lasts about 3–4 minutes.
+
+**Bot difficulty** sets how fast bots sign. Each letter takes a bot (1.0–1.8 s) ÷ speed, plus the odd fumble:
+
+| Difficulty | Speed | Roughly |
+| --- | --- | --- |
+| Easy | 0.45 | 2.2–4 s per letter |
+| Medium (default) | 0.7 | 1.4–2.6 s per letter |
+| Hard | 1.0 | 1.0–1.8 s per letter |
 
 ### Sprint: most words in N minutes
 
@@ -163,13 +175,19 @@ A 7-player match with Normal bots lasts about 3–4 minutes.
 
 The easiest way to play is through the menu (**Play Multiplayer**, then **Host** or **Join**).
 
-### Finding games on the network
+### Room codes: joining without scanning the network
 
-- A hosted game answers UDP broadcasts on port **8766**, and the Join screen asks every network adapter about every 2 s.
+There is no network scanning. The host's **room code** *is* its address.
+
+- A code is 8 characters, like `R2M0-256A`. It holds the host's IPv4 address and a CRC-8 check (see `room_code` / `parse_code` in `network_client.py`).
+- Any single mistyped character is rejected before connecting.
+- Typing is forgiving: case, the dash, and O/0 and I/L/1 look-alikes don't matter.
+- After you type a code, the game asks that one address for the room's name and state (`{"type": "info"}`) and then joins.
 - Players connect over WebSocket on TCP **8765**.
-- The first time you host, Windows asks whether Python may use the network. Allow it for **Private networks**, or friends won't see your game.
-- Guest Wi-Fi and some school or office networks block devices from seeing each other. If no game appears, type the IP address shown on the host's Host screen.
-- A phone hotspot works fine.
+- The host sees the code on the Host screen, in the lobby, and in the in-game header.
+- The first time you host, Windows asks whether Python may use the network. Allow it for **Private networks**, or friends can't connect.
+- Everyone must be on the same network: the same Wi-Fi, a phone hotspot, or Tailscale. Some guest or school networks block devices from talking to each other.
+- The Join box also accepts a plain IP address or `ws://` URL.
 
 You can also run everything from the command line:
 
@@ -178,15 +196,15 @@ You can also run everything from the command line:
 .\.venv\Scripts\python server.py --bots 5
 # terminal 2..n - one per player (same PC or another PC on the LAN)
 .\.venv\Scripts\python main.py --mode battle --name Ana
-.\.venv\Scripts\python main.py --mode battle --name Ben --server ws://192.168.1.20:8765
+.\.venv\Scripts\python main.py --mode battle --name Ben --server R2M0-256A   # the room code
 # a 3-minute sprint server
 .\.venv\Scripts\python server.py --mode sprint --minutes 3
 # offline practice against local bots, no server needed
-.\.venv\Scripts\python main.py --mode solo --bots 3
+.\.venv\Scripts\python main.py --mode solo --bots 3 --difficulty hard
 .\.venv\Scripts\python main.py --mode solo --match sprint --minutes 2
 ```
 
-- The server listens on `ws://0.0.0.0:8765`. Press **Start Match** (or **S**) in any client to begin. A 3 s countdown follows.
+- The server listens on `ws://0.0.0.0:8765` and prints its room code. Press **Start Match** (or **S**) in any client to begin. A 3 s countdown follows.
 - Before the match starts, every player sees a card explaining the rules of the chosen mode.
 - Words come from the `prompts` / `prompt_sequence` tables. The server queries them once per match with `ORDER BY RANDOM()`.
 
@@ -195,24 +213,25 @@ You can also run everything from the command line:
 | click an opponent tile, **1–9**, **TAB** | target that opponent (manual, Survival only) |
 | **R** / **L** / **A**, or the target buttons | target mode: Random / Lowest HP / Attackers (last player who hit you) |
 | **M** / *Target:* button | cycle target modes |
-| **F2** / *Edit Layout* | layout editor (see below) |
-| **ESC** | leave the editor / quit |
+| **ESC** | leave the match |
 
 What the tiles show:
 - **Red glow:** the opponent you are attacking.
 - **Yellow border** and **> YOU:** that opponent is targeting you.
 - **K.O. #N:** eliminated.
 
-Humans appear as live 160×120 camera thumbnails. Bots appear as animated hand skeletons that sign their current letter.
+Humans appear as live 256×192 camera thumbnails. Bots appear as animated hand skeletons that sign their current letter.
 
-### Layout editor (F2)
+### Layout editor (Settings > Edit Layout)
+
+The editor opens from the menu, not during a match. It shows the game screen with 9 sample opponents.
 
 Every region is a named `UIArea` stored in `layout_config.json`. The regions are `local_player_area`, `opponent_matrix_area`, `toolbar_area`, `target_controls_area` and `opponent_slot_1..9`.
 
 - Drag an area's centre handle to move it. Drag the corner handle to resize it.
 - **G** toggles 10 px snapping.
 - Right-click an opponent tile to detach it into its own slot, which you can then move freely. Right-click it again to put it back in the grid.
-- Use **Save Layout** / **Reset Default** / **Exit Edit Mode** in the floating toolbar.
+- Use **Save Layout** / **Reset Default** / **Exit Edit Mode** in the floating toolbar. ESC also exits.
 
 ### UI toolkit
 
@@ -261,13 +280,13 @@ The suite needs no camera. It covers:
 - match rules: drain, bonuses, attacks, KO ranks, target modes and bots;
 - a real WebSocket match between two clients;
 - the HUD's spelling and targeting logic;
-- the menu screens, LAN discovery, text input and HiDPI scaling.
+- the menu screens, room codes, settings, text input and HiDPI scaling.
 
 ## Project layout
 
 ```
 main.py            launcher: Sign Off menu (default) | --mode solo | battle | classic
-menu.py            main menu: Learn, Host/Join (LAN discovery), Solo with bots
+menu.py            main menu: Learn, Host/Join (room codes), Solo with bots, Settings
 server.py          WebSocket Battle Royale server (rules in the Room class, bots)
 network_client.py  threaded WebSocket client (overwrite buffers, JPEG thumbnails)
 multiplayer_ui.py  Battle HUD, spelling logic, offline LocalClient

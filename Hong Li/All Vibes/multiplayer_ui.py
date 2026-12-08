@@ -10,7 +10,7 @@ Pieces:
 
 Controls: S / Start Match button | TAB cycle target | 1-9 target opponent N |
           click a tile = target it | R / L / A target mode random / lowest / attackers |
-          F2 layout editor (right-click a tile there to detach it) | ESC quit
+          ESC quit. The layout editor lives in the menu (Settings > Edit Layout).
 """
 from __future__ import annotations
 
@@ -34,7 +34,7 @@ MODE_LABELS = {"random": "Random", "lowest": "Lowest HP", "attackers": "Attacker
 class LocalClient:
     """In-process stand-in for NetworkClient: owns a server.Room, no sockets."""
 
-    def __init__(self, name="You", bots=0, bot_speed=1.0, match_mode="survival", duration=120.0):
+    def __init__(self, name="You", bots=0, bot_speed=0.7, match_mode="survival", duration=120.0):
         import server
         self._server = server
         self.room_obj = server.Room(bots=bots, bot_speed=bot_speed,
@@ -266,9 +266,6 @@ class BattleHUD:
                                 anchor=("toolbar_area", 222, 8), shape="pill", effects=fx,
                                 on_click=lambda b: self.cycle_mode(),
                                 tooltip="cycle Random / Lowest HP / Attackers"))
-        self.ui.add(ui.UIButton("edit", "Edit Layout (F2)", size=(200, 44),
-                                anchor=("toolbar_area", 456, 8), shape="pill", effects=fx,
-                                on_click=lambda b: self.editor.toggle()))
         for i, m in enumerate(("random", "lowest", "attackers")):
             self.ui.add(ui.UIButton(f"tm_{m}", MODE_LABELS[m], size=(146, 40),
                                     anchor=("target_controls_area", 6 + i * 154, 10),
@@ -507,8 +504,8 @@ class BattleHUD:
             ui.draw_text(canvas, worker_error, (x + w / 2, y + h / 2 + 16), scale=0.45,
                          anchor="center", max_width=w - 30)
         elif snap is None:
-            ui.draw_text(canvas, "Starting camera + hand tracker...", (x + w / 2, y + h / 2),
-                         scale=0.7, anchor="center")
+            ui.draw_text(canvas, getattr(self, "preview_text", None) or "Starting camera + hand tracker...",
+                         (x + w / 2, y + h / 2), scale=0.7, anchor="center")
         me = self.me()
         r = self.room
         if me is not None and r is not None:
@@ -559,7 +556,7 @@ class BattleHUD:
         # centre overlays
         if r is not None:
             msg, col, sc = None, th.text, 1.2
-            if r["state"] == "WAITING":
+            if r["state"] == "WAITING" and not getattr(self, "preview_text", None):
                 self._draw_rules_card(canvas, r, area.rect)
             elif r["state"] == "ACTIVE" and r["countdown"] > 0:
                 msg, col, sc = str(int(math.ceil(r["countdown"]))), th.accent, 3.5
@@ -737,9 +734,9 @@ class BattleHUD:
         x, y, w, h = rect
         lines = RULES_TEXT.get(r.get("mode", "survival"), [])
         ch = 110 + 30 * len(lines)
-        cx, cy = x + w / 2, y + h / 2 - 20
+        cx, cy = x + w / 2, y + h / 2 - (32 if getattr(self, "host_code", None) else 20)
         ui.draw_shape(canvas, "rounded_rect", (cx - 330, cy - ch / 2, 660, ch), "#000000",
-                      border_radius=18, effects=ui.Effects(alpha=0.7))
+                      border_radius=18, effects=ui.Effects(alpha=0.88))
         ui.draw_text(canvas, (r.get("label") or "").upper(), (cx, cy - ch / 2 + 34), scale=1.0,
                      anchor="center", color=th.accent, thickness=2, font=ui.FONT_BOLD)
         for i, line in enumerate(lines):
@@ -747,6 +744,15 @@ class BattleHUD:
                          color=th.text if i == 0 else th.muted, max_width=620, shadow=False)
         ui.draw_text(canvas, "press Start Match (S) when everyone is in", (cx, cy + ch / 2 - 22),
                      scale=0.5, anchor="center", color=th.good)
+        code = getattr(self, "host_code", None)
+        if code:                                     # big, so friends can read it off the screen
+            ui.draw_shape(canvas, "rounded_rect", (cx - 230, cy + ch / 2 + 14, 460, 64), "#000000",
+                          outline=th.accent, outline_width=2, border_radius=16,
+                          effects=ui.Effects(alpha=0.8))
+            ui.draw_text(canvas, "ROOM CODE", (cx - 210, cy + ch / 2 + 46), scale=0.45,
+                         anchor="midleft", color=th.muted, shadow=False)
+            ui.draw_text(canvas, code, (cx + 210, cy + ch / 2 + 46), scale=1.05, anchor="midright",
+                         color=th.accent, thickness=3, font=ui.FONT_BOLD)
 
     def _draw_opponents(self, canvas, now):
         th = self.theme
@@ -848,9 +854,6 @@ class BattleHUD:
     def handle_key(self, key) -> None:
         if key == -1:
             return
-        if ui.is_f2(key):
-            self.editor.toggle()
-            return
         k = key & 0xFF if key <= 0xFFFF else -1
         if self.editor.active:
             if k == ui.KEY_ESC:
@@ -878,7 +881,8 @@ class BattleHUD:
 
 # ----------------------------------------------------------------------------- main loop
 def run(client, *, camera_index=config.CAMERA_INDEX, layout_path="layout_config.json",
-        theme="CYBER_DARK", mode="battle", window=WINDOW, host_info=None, close_window=True):
+        theme="CYBER_DARK", mode="battle", window=WINDOW, host_info=None, host_code=None,
+        close_window=True):
     """Play until ESC. ``window`` may be an existing window (the menu's); ``host_info``
     is shown in the header when this machine hosts the server."""
     from asl.classifier import SignClassifier
@@ -893,6 +897,7 @@ def run(client, *, camera_index=config.CAMERA_INDEX, layout_path="layout_config.
     client.start()
     hud = BattleHUD(client, signs, layout_path=layout_path, theme=theme, mode=mode)
     hud.host_info = host_info
+    hud.host_code = host_code
     W, H = hud.layout.canvas_size
     open_window(window, W, H)
     hud.ui.attach(window)
