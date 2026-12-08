@@ -3,6 +3,7 @@ headless rendering for 0-9 opponents, tile click / keyboard targeting."""
 import sys
 import tempfile
 import unittest
+from unittest import mock
 from collections import namedtuple
 from pathlib import Path
 
@@ -116,6 +117,17 @@ class HudOffline(unittest.TestCase):
                 self.assertEqual(ranked[0]["player_id"], hud.room["winner_id"])
             places = [p.get("ko_rank") or p["place"] for p in ranked]
             self.assertEqual(places, sorted(places))
+            # your own camera is your podium picture (others use their thumbnails)
+            self.assertIsNotNone(hud.my_frame)
+            hud.my_frame = np.full((10, 12, 3), 7, np.uint8)       # recognisable "camera"
+            with mock.patch.object(mui.ui, "fit_image", wraps=mui.ui.fit_image) as fit:
+                hud.draw(canvas, snap(1.1, "A"), None, 1.1)
+            used = any(c.args and getattr(c.args[0], "shape", None) == (10, 12, 3)
+                       for c in fit.call_args_list)
+            me_on_podium = any(p["player_id"] == client.player_id for p in ranked[:3])
+            self.assertEqual(used, me_on_podium, mode)
+            if mode == "sprint":                                # 2 players: you're always on it
+                self.assertTrue(used)
 
     def test_spelling_sends_letters_and_attacks(self):
         client, hud = self.make(1)

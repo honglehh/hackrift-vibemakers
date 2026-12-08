@@ -67,7 +67,10 @@ class Catalogue(unittest.TestCase):
     def test_word_sequence_styles(self):
         self.assertEqual(db.word_sequence(list("HI"), "HELLO", "spell"), ["H", "I"])
         self.assertEqual(db.word_sequence(list("HI"), "HELLO", "sign"), ["HELLO"])
-        self.assertEqual(db.word_sequence(list("HI"), "HELLO", "both"), ["H", "I", "HELLO"])
+        self.assertEqual(db.word_sequence(list("HI"), "HELLO", "both"), ["H", "I"])
+        self.assertEqual(db.alt_sign("HELLO", "both"), "HELLO")     # ... or just sign it
+        self.assertIsNone(db.alt_sign("HELLO", "spell"))
+        self.assertIsNone(db.alt_sign("HELLO", "sign"))
         self.assertEqual(db.word_sequence(list("CAT"), None, "sign"), list("CAT"))   # no sign
 
 
@@ -148,11 +151,12 @@ class Database(unittest.TestCase):
         self.assertEqual(signs["THANK-YOU"].label, "THANK YOU")
         self.assertEqual(signs["THANK-YOU"].motion_type, "sign")
         for style, check in (("sign", lambda q: len(q) == 1 and W.is_word_sign(q[0])),
-                             ("both", lambda q: W.is_word_sign(q[-1]) and len(q) > 1),
+                             ("both", lambda q: all(len(c) == 1 for c in q)),
                              ("spell", lambda q: all(len(c) == 1 for c in q))):
             for _ in range(5):
                 p = db.random_prompt(conn, None, "word", style=style)
                 self.assertTrue(check(p.sequence), (style, p))
+                self.assertEqual(bool(p.alt_sign), style == "both", p)
         letter = db.random_prompt(conn, None, "alphabet", style="sign")
         self.assertEqual(len(letter.sequence), 1)          # letters are never word signs
         conn.close()
@@ -209,7 +213,8 @@ class Matches(unittest.TestCase):
                     self.assertEqual(len(w["seq"]), 1)
                     self.assertTrue(W.is_word_sign(w["seq"][0]))
                 elif style == "both":
-                    self.assertTrue(W.is_word_sign(w["seq"][-1]))
+                    self.assertTrue(all(len(c) == 1 for c in w["seq"]))
+                    self.assertTrue(W.is_word_sign(w["sign"]))
                 else:
                     self.assertTrue(all(len(c) == 1 for c in w["seq"]))
         room = server.Room(words_provider=server.load_match_words, countdown=0, word_style="sign",
@@ -225,10 +230,41 @@ class Matches(unittest.TestCase):
         signs = db.load_signs(conn)
         conn.close()
         sp = mui.Speller(signs)
-        sp.set_word(0, ["H", "I", "HELLO"], 2, 0.0)
+        sp.set_word(0, ["HELLO"], 0, 0.0)
         snap = {"t": 1.0, "pred": None}
         self.assertFalse(sp.update(snap, [], 1.0))
         self.assertTrue(sp.update(snap, [W.WordSignResult("HELLO", 0.8)], 1.1))
+        # spell-or-sign: on any letter, the word's sign finishes the word
+        sp.set_word(0, list("GOOD"), 1, 0.0, alt="GOOD")
+        self.assertTrue(sp.update(snap, [W.WordSignResult("GOOD", 0.8)], 2.0))
+        self.assertTrue(sp.signed)
+
+    def test_hud_sign_shortcut_sends_the_rest_of_the_word(self):
+        import multiplayer_ui as mui
+        conn = db.connect()
+        signs = db.load_signs(conn)
+        conn.close()
+        client = mui.LocalClient("Me", bots=0, word_style="both")
+        hud = mui.BattleHUD(client, signs, layout_path=Path(tempfile.mkdtemp()) / "l.json")
+        client.request_start()
+        room = client.room_obj
+        room.countdown_until = 0
+        me = room.players[client.player_id]
+        word = room.word_for(me)
+        self.assertTrue(word["sign"])
+
+        class Worker:
+            trail_letter = sign_target = None
+            sign_quiet = False
+        wk = Worker()
+        frame = {"t": 1.0, "pred": None, "frame": np.zeros((48, 85, 3), np.uint8), "dyn_state": {}}
+        hud.update(frame, [], wk, 1.0)
+        self.assertEqual(wk.sign_target, word["sign"])      # watching for the sign while spelling
+        self.assertTrue(wk.sign_quiet)
+        hud.update(dict(frame, t=1.1), [W.WordSignResult(word["sign"], 1.0)], wk, 1.1)
+        self.assertEqual(me.words_done, 1)                   # whole word done by the sign
+        self.assertEqual(me.letters_done, len(word["seq"]))
+        self.assertIn("Signed it", hud.banner[0])
 
 
 class LearnMode(unittest.TestCase):
@@ -250,16 +286,29 @@ class LearnMode(unittest.TestCase):
         g.update(snap, [W.WordSignResult("HELLO", 0.7)], 1.1)
         self.assertEqual(g.step, 1)
 
+    def test_spell_or_sign_shortcut(self):
+        g = self.make("both")
+        g.prompt = db.Prompt(1, "GOOD", "word", 2, list("GOOD"), "both", "GOOD")
+        g.step, g.cooldown_until, g.word_done_at, g.score = 1, 0.0, None, 0
+        snap = {"t": 1.0, "hand": None, "pred": None, "frame": np.zeros((4, 4, 3), np.uint8)}
+        g.update(snap, [W.WordSignResult("HELLO", 1.0)], 1.0)   # some other sign: nothing
+        self.assertEqual(g.step, 1)
+        g.update(snap, [W.WordSignResult("GOOD", 1.0)], 1.1)
+        self.assertEqual(g.step, 4)                             # the whole word is done
+        self.assertIsNotNone(g.word_done_at)
+        self.assertIn("Signed it", g.flash[0])
+        self.assertGreater(g.score, 0)
+
     def test_style_picks_prompts_and_draws(self):
         import pygame
         pygame.init()
         g = self.make("both")
         for _ in range(4):
             g.next_prompt()
-            self.assertTrue(W.is_word_sign(g.prompt.sequence[-1]))
-            self.assertGreater(len(g.prompt.sequence), 1)
+            self.assertTrue(g.prompt.alt_sign)
+            self.assertTrue(all(len(c) == 1 for c in g.prompt.sequence))
         surf = pygame.Surface((self.game.sc(self.game.W), self.game.sc(self.game.H)))
-        g.step = len(g.prompt.sequence) - 1
+        g.step = 1
         snap = {"t": 1.0, "hand": None, "pred": None, "fps": 30.0, "rec": None, "dyn": {},
                 "dyn_state": {}, "sign_score": 0.3, "sign_all": {},
                 "frame": np.zeros((self.game.srect(self.game.CAM_RECT).h,

@@ -22,6 +22,7 @@ import numpy as np
 
 import config
 import ui_toolkit as ui
+from asl import startasl
 
 WINDOW = "Sign Off"
 W, H = 1280, 720
@@ -84,17 +85,17 @@ class Menu:
             hover_effects=ui.Effects(glow_color=col or th.accent, glow_radius=18, glow_intensity=0.9),
             on_click=lambda b: self._queue(action)))
 
-    WORD_LABELS = {"spell": "Spell A-Z", "sign": "ASL signs", "both": "Spell + sign"}
+    WORD_LABELS = {"spell": "Spell A-Z", "sign": "ASL signs", "both": "Spell or sign"}
     WORD_HELP = {"spell": "Words are fingerspelled letter by letter",
                  "sign": "Make each word's own ASL sign (50 signs)",
-                 "both": "Fingerspell each word, then make its sign"}
+                 "both": "Fingerspell each word - or just make its sign to finish it"}
 
     def _words_button(self, rect, scale=0.6):
         """Cycles how words are played: spell / sign / both (saved)."""
         style = config.WORD_STYLE
         return self._button("words", f"Words: {self.WORD_LABELS.get(style, style)}", rect,
                             ("words",), scale=scale, shape="rounded_rect", color=self.theme.accent2,
-                            tooltip="Click to switch: Spell A-Z / ASL signs / Spell + sign")
+                            tooltip="Click to switch: Spell A-Z / ASL signs / Spell or sign")
 
     def _queue(self, action):
         self.pending = action
@@ -278,6 +279,7 @@ class Menu:
         session = None
         try:
             session = game.LearnSession(self.camera_index, dev=dev)
+            session.locate = lambda: (startasl.find_window(WINDOW), cv2.getWindowImageRect(WINDOW))
             while session.running:
                 frame = game.surface_to_bgr(session.frame(time.perf_counter()))
                 cv2.imshow(WINDOW, frame)

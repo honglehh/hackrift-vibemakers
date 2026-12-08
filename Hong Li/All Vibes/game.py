@@ -37,6 +37,7 @@ from asl.dynamic import DynamicRecognizer
 from asl.features import HAND_CONNECTIONS
 from asl.features import normalize_landmarks
 from asl.handmodel import canonical_features
+from asl import startasl
 from asl.signguide import SignGuide
 from asl.wordsigns import WORD_SIGNS, WordSignRecognizer, WordSignResult, handshape_features, is_word_sign
 from asl.tracker import HandTracker, draw_skeleton, open_camera, prepare_frame
@@ -86,6 +87,10 @@ class gd:
     @staticmethod
     def line(surf, color, p, q, width=1):
         pygame.draw.line(surf, color, spt(p), spt(q), max(1, sc(width)))
+
+    @staticmethod
+    def polygon(surf, color, points, width=0):
+        pygame.draw.polygon(surf, color, [spt(p) for p in points], max(1, sc(width)) if width else 0)
 
 
 def init_render_scale() -> float:
@@ -154,6 +159,8 @@ class VisionWorker(threading.Thread):
             clips = {}
         self.words = WordSignRecognizer(clips)
         self.sign_target = None    # set by the game when the target is a word sign
+        self.sign_quiet = False    # True: the sign is only a shortcut (spell or sign) -
+                                   # watch for it but don't draw the "put your hand here" ring
         self.sign_refs: dict = {}  # sign_id -> reference start hand (from the DB)
         self.sign_all = False      # debug: score every word sign each frame
         self.guide = None          # asl.signguide.SignGuide for the current word sign
@@ -328,7 +335,8 @@ class VisionWorker(threading.Thread):
             self.events.put(WordSignResult(tgt, 1.0))
             self.guide.reset()
             self.words.reset()
-        self._draw_guide(rgb, st)
+        if not (self.sign_quiet and st.stage == "shape"):
+            self._draw_guide(rgb, st)
         return {"stage": st.stage, "progress": st.progress, "hint": st.hint,
                 "shape_ok": st.shape_ok, "place_ok": st.place_ok,
                 "face": self.face is not None, "needs_face": self.guide.place is not None}
@@ -524,6 +532,9 @@ class Game:
         self.best_streak = 0
         self.letters_done = 0
         self.show_tip_always = False
+        self.video_ok = startasl.available()   # Start ASL hover pop-up (Windows + Edge)
+        self.video_tile = None                 # its tile, layout px (set while drawing)
+        self.video_state = "idle"              # idle | loading | playing
         self.coach = Coach()
         self.show_overlay = True   # translucent outline of the target hand on the camera
         self._ov = None            # smoothed (wrist x, wrist y, palm length) in logical px
@@ -753,6 +764,21 @@ class Game:
             self.flash = ("Nice!" if self.prompt.prompt_type == "alphabet" else "Word complete!",
                           GOOD, now + 1.2)
 
+    def complete_word_by_sign(self, sign_id, now):
+        """Spell-or-sign: the word's sign finishes the whole word (letters left count too)."""
+        left = len(self.prompt.sequence) - self.step
+        elapsed = now - self.letter_started
+        self.score += left * config.POINTS_PER_LETTER + max(0, int(5 - elapsed))
+        self.score += config.WORD_BONUS_PER_LETTER * len(self.prompt.sequence)
+        self.letters_done += left
+        self.step = len(self.prompt.sequence)
+        self.hold = 0.0
+        self.streak += 1
+        self.best_streak = max(self.best_streak, self.streak)
+        self.word_done_at = now
+        name = self.signs[sign_id].label if sign_id in self.signs else sign_id
+        self.flash = (f"Signed it: {name}!", GOOD, now + 1.2)
+
     def skip(self):
         if self.dev:
             return
@@ -770,6 +796,12 @@ class Game:
         if target is None or snap is None:
             return
         sign = self.signs.get(target)
+        alt = self.prompt.alt_sign
+        if alt and not self.dev and now >= self.cooldown_until:
+            for ev in events:
+                if ev.letter == alt:               # signed the word instead of spelling it
+                    self.complete_word_by_sign(alt, now)
+                    return
         self.update_coach(snap, sign, target, now)
         if sign and sign.motion_type in ("dynamic", "sign"):
             for ev in events:
@@ -914,13 +946,39 @@ class Game:
         surf.blit(img, srect(CAM_RECT).topleft)
         if self.show_overlay and not self.dev:
             self.draw_overlay(surf, fonts, snap)
-        pill_text(surf, fonts.s, f"{snap['fps']:.0f} fps", (CAM_RECT.right - 10, CAM_RECT.bottom - 10),
-                  anchor="bottomright")
+        fps_box = pill_text(surf, fonts.s, f"{snap['fps']:.0f} fps",
+                            (CAM_RECT.right - 10, CAM_RECT.bottom - 10), anchor="bottomright")
+        self.draw_video_tile(surf, fonts, (CAM_RECT.right - 10, fps_box.top - 6))
         hand = snap["hand"]
         if hand is None:
             if not snap.get("rec"):   # the recording bar already says "no hand"
                 pill_text(surf, fonts.mb, "Show one hand to the camera",
                           (CAM_RECT.centerx, CAM_RECT.bottom - 40), ON_INK, "center", bg=WARN)
+
+    def video_sign(self):
+        """Word sign whose Start ASL clip the hover tile plays (None: no tile)."""
+        if self.dev or self.prompt is None or not self.video_ok:
+            return None
+        return startasl.video_sign(self.target, self.prompt.alt_sign,
+                                   self.prompt.prompt_text if self.prompt.prompt_type == "word" else None)
+
+    def draw_video_tile(self, surf, fonts, bottomright):
+        """Small "Start ASL video" tile: hover it to play the sign's clip in a pop-up."""
+        sign = self.video_sign()
+        self.video_tile = None
+        if sign is None:
+            return
+        label = startasl.tile_label(self.signs[sign].label if sign in self.signs else sign, self.video_state)
+        w, h = fonts.s.size(label)
+        box = pygame.Rect(0, 0, int(w) + 44, int(h) + 12)
+        box.bottomright = bottomright
+        hot = self.video_state != "idle"
+        gd.rect(surf, PINK if hot else INK, box, border_radius=box.height // 2)
+        gd.rect(surf, ON_INK, box, 2, border_radius=box.height // 2)
+        cx, cy, r = box.x + 17, box.centery, 7                    # play triangle
+        gd.polygon(surf, ON_INK, [(cx - r * 0.6, cy - r), (cx - r * 0.6, cy + r), (cx + r, cy)])
+        text(surf, fonts.s, label, (box.x + 30, box.centery), ON_INK, "midleft")
+        self.video_tile = box
 
     OV_BASE = 220   # palm length the outlines are rendered at, then rescaled
 
@@ -1063,8 +1121,8 @@ class Game:
             kind = "LETTER"
         elif has_sign and len(seq) == 1:
             kind = "WORD  -  make its ASL sign"
-        elif has_sign:
-            kind = "WORD  -  spell it, then sign it"
+        elif self.prompt.alt_sign:
+            kind = "WORD"                              # the pink pill says "or sign X"
         else:
             kind = "WORD  -  fingerspell it"
         header = f"{kind}  -  difficulty {self.prompt.difficulty}"
@@ -1072,6 +1130,10 @@ class Game:
             header = ("DEV TEST  -  sign it to check the match" if has_sign
                       else "DEV TEST  -  hold it to check the model")
         text(surf, fonts.s, header, (top.x + 16, top.y + 10), ACCENT if self.dev else MUTED)
+        alt = self.prompt.alt_sign if not self.dev else None
+        if alt and alt in self.signs:
+            pill_text(surf, fonts.s, f"or sign {self.signs[alt].label}", (top.right - 12, top.y + 8),
+                      anchor="topright", bg=PINK)
         labels = [self.signs[c].label if is_word_sign(c) and c in self.signs else c for c in seq]
         size = fonts.xl if len(seq) <= 6 and not has_sign else fonts.l
         widths = [size.size(c)[0] + 10 for c in labels]
@@ -1303,6 +1365,10 @@ class LearnSession:
         self.game.worker = self.worker
         self.running = True
         self._dev_pending = bool(dev)
+        # Start ASL hover pop-up. The host sets locate: () -> (hwnd, view), view being
+        # where the whole canvas is shown on screen (x, y, w, h in screen pixels).
+        self.popup = startasl.VideoPopup() if self.game.video_ok else None
+        self.locate = None
 
     def frame(self, now) -> "pygame.Surface":
         g, worker, surf, fonts = self.game, self.worker, self.canvas, self.fonts
@@ -1329,9 +1395,26 @@ class LearnSession:
         g.update(snap, events, now)
         tgt = g.target
         worker.trail_letter = tgt if tgt in ("J", "Z") else None
-        worker.sign_target = tgt if is_word_sign(tgt) else None
+        alt = g.prompt.alt_sign if g.prompt is not None and not g.dev else None
+        worker.sign_target = tgt if is_word_sign(tgt) else (alt if tgt else None)
+        worker.sign_quiet = bool(alt) and not is_word_sign(tgt)
         g.draw(surf, fonts, snap, now)
+        self._video(now)
         return surf
+
+    def _video(self, now):
+        """Open / hide the Start ASL pop-up as the tile is hovered."""
+        if self.popup is None:
+            return
+        g, tile, hwnd = self.game, None, None
+        if g.video_tile is not None and self.locate is not None:
+            try:
+                hwnd, view = self.locate()
+            except Exception:  # noqa: BLE001 - window gone / not ready
+                hwnd, view = None, None
+            r = g.video_tile
+            tile = startasl.to_screen((r.x, r.y, r.w, r.h), view, (W, H))
+        g.video_state = self.popup.update(g.video_sign() if tile else None, tile, hwnd, now)
 
     def key(self, k: int, shift: bool = False, now=None) -> None:
         """Handle a key press (pygame key code). ESC sets running = False."""
@@ -1365,7 +1448,7 @@ class LearnSession:
             config.WORD_STYLE = g.style
             config.save_user_settings()
             g.flash = ({"spell": "Words: fingerspell them", "sign": "Words: make their ASL sign",
-                        "both": "Words: spell, then sign"}[g.style], ACCENT, now + 1.4)
+                        "both": "Words: spell or sign"}[g.style], ACCENT, now + 1.4)
             g.prompt = None
             g.next_prompt()
         elif k == pygame.K_d:
@@ -1380,6 +1463,8 @@ class LearnSession:
 
     def close(self) -> None:
         self.running = False
+        if self.popup is not None:
+            self.popup.close()
         self.worker.stop()
         self.worker.join(timeout=2)
 
@@ -1439,6 +1524,16 @@ def main():
     session = LearnSession(args.camera, args.difficulty, args.mode, getattr(args, "dev", False),
                            args.words)
     clock = pygame.time.Clock()
+    shown = {"view": None}
+
+    def locate():                            # Start ASL pop-up: where the canvas is on screen
+        hwnd = pygame.display.get_wm_info().get("window")
+        client = startasl.client_rect_on_screen(hwnd)
+        if client is None or shown["view"] is None:
+            return hwnd, None
+        ox, oy, w, h = shown["view"]
+        return hwnd, (client[0] + ox, client[1] + oy, w, h)
+    session.locate = locate
 
     while session.running:
         now = time.perf_counter()
@@ -1458,12 +1553,14 @@ def main():
         dw, dh = display.get_size()
         if (dw, dh) == screen.get_size():
             display.blit(screen, (0, 0))
+            shown["view"] = (0, 0, dw, dh)
         else:                                # resized / fullscreen: letterbox-fit
             k = min(dw / screen.get_width(), dh / screen.get_height())
             size = (max(1, int(screen.get_width() * k)), max(1, int(screen.get_height() * k)))
             display.fill(BG)
             display.blit(pygame.transform.smoothscale(screen, size),
                          ((dw - size[0]) // 2, (dh - size[1]) // 2))
+            shown["view"] = ((dw - size[0]) // 2, (dh - size[1]) // 2, size[0], size[1])
         pygame.display.flip()
         clock.tick(60)
 

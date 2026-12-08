@@ -33,15 +33,20 @@ class Prompt:
     difficulty: int
     sequence: list
     style: str = "spell"        # spell | sign | both (how a word is played)
+    alt_sign: str | None = None  # "both": making this sign finishes the word at once
 
 
 def word_sequence(letters: list, sign_id, style: str) -> list:
-    """Steps for a word: fingerspelling, its word sign, or the spelling then the sign."""
-    if not sign_id or style == "spell":
-        return list(letters)
-    if style == "sign":
+    """Steps for a word: its fingerspelling, or (style "sign") its word sign.
+    With "both" the steps are the letters, and alt_sign() is a shortcut."""
+    if sign_id and style == "sign":
         return [sign_id]
-    return list(letters) + [sign_id]
+    return list(letters)
+
+
+def alt_sign(sign_id, style: str):
+    """Style "both": spell the word OR make its sign - the sign finishes it at once."""
+    return sign_id if (sign_id and style == "both") else None
 
 
 def connect(path=config.DB_PATH) -> sqlite3.Connection:
@@ -99,9 +104,12 @@ def random_prompt(conn, difficulty: int | None = None, prompt_type: str | None =
         if style in ("sign", "both") and not row["sign_id"] and prompt_type is None:
             # mixed mode: a word without a sign can't be signed - pick one that can
             return random_prompt(conn, difficulty, "word", exclude_id, style)
+        alt = alt_sign(row["sign_id"], style)
         seq = word_sequence(seq, row["sign_id"], style)
+    else:
+        alt = None
     return Prompt(row["prompt_id"], row["prompt_text"], row["prompt_type"],
-                  row["difficulty"], seq, style)
+                  row["difficulty"], seq, style, alt)
 
 
 # ---- Developer calibration samples (your own recordings) ----------------------

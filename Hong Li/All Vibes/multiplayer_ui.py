@@ -23,6 +23,7 @@ import numpy as np
 import config
 import ui_toolkit as ui
 from asl import db
+from asl import startasl
 from asl.coach import Coach
 from asl.features import HAND_CONNECTIONS
 from asl.wordsigns import display as sign_display
@@ -106,11 +107,14 @@ class Speller:
     def __init__(self, signs: dict):
         self.signs = signs
         self.word_index, self.seq, self.step = -1, [], 0
+        self.alt = None             # spell-or-sign: this word sign finishes the word
+        self.signed = False         # True when update() returned because of the sign
         self.hold, self.cooldown_until, self.last_t = 0.0, 0.0, None
         self.letter_started = time.perf_counter()
 
-    def set_word(self, word_index, seq, step, now):
+    def set_word(self, word_index, seq, step, now, alt=None):
         self.word_index, self.seq, self.step = word_index, list(seq), step
+        self.alt = alt
         self.hold, self.last_t, self.letter_started = 0.0, None, now
 
     @property
@@ -126,9 +130,13 @@ class Speller:
     def update(self, snap, dyn_events, now) -> bool:
         """True when the current target letter has just been confirmed."""
         target = self.target
+        self.signed = False
         if target is None or snap is None or now < self.cooldown_until:
             self.hold = 0.0
             return False
+        if self.alt and any(ev.letter == self.alt for ev in dyn_events):
+            self.signed = True                     # the word's sign: finishes the word
+            return True
         sign = self.signs.get(target)
         if sign and sign.motion_type in ("dynamic", "sign"):
             return any(ev.letter == target for ev in dyn_events)
@@ -266,7 +274,12 @@ class BattleHUD:
         self.editor.on_right_click(self._detach_tile)
         self.speller = Speller(signs)
         self.coach = Coach()
-        self.pending = None              # ((word_index, step_index), sent_at)
+        self.pending = None              # ((word_index, first step sent, last + 1), sent_at)
+        self.my_frame = None             # latest own camera frame (RGB), for the podium
+        self.video_ok = startasl.available()   # Start ASL hover pop-up (Windows + Edge)
+        self.video_tile = None           # its tile (logical rect), set while drawing
+        self.video_sign = None
+        self.video_state = "idle"        # idle | loading | playing
         self.hit_flash = ui.Flash(0.45, self.theme.bad, peak=0.55)
         self.phase_flash = ui.Flash(0.8, self.theme.warn, peak=0.45)
         self.tile_flash: dict = {}       # player_id -> Flash
@@ -309,6 +322,10 @@ class BattleHUD:
         if not self.room or not self.client.player_id:
             return None
         return next((p for p in self.room["players"] if p["player_id"] == self.client.player_id), None)
+
+    def _my_id(self):
+        me = self.me()
+        return me["player_id"] if me is not None else getattr(self.client, "player_id", None)
 
     def cycle_mode(self):
         me = self.me()
@@ -360,20 +377,31 @@ class BattleHUD:
         if me is not None:
             w, s, seq = me["word_index"], me["step_index"], me["sequence"]
             pend = self.pending
-            if pend and pend[0] == (w, s) and now - pend[1] < 1.5:
+            if pend and pend[0][0] == w and pend[0][1] <= s < pend[0][2] and now - pend[1] < 1.5:
                 pass                                   # server hasn't caught up yet
             elif (w, s) != (self.speller.word_index, self.speller.step) or seq != self.speller.seq:
-                self.speller.set_word(w, seq, s, now)
+                self.speller.set_word(w, seq, s, now, me.get("sign"))
                 self.pending = None
         if playing and self.speller.update(snap, dyn_events, now):
             w, s = self.speller.word_index, self.speller.step
-            self.client.send_letter(w, s)
-            self.pending = ((w, s), now)
+            last = len(self.speller.seq) if self.speller.signed else s + 1
+            for step in range(s, last):                # the sign sends every letter left
+                self.client.send_letter(w, step)
+            self.pending = ((w, s, last), now)
+            if self.speller.signed:
+                sign = self.signs.get(self.speller.alt)
+                self.banner = (f"Signed it: {sign.label if sign else self.speller.alt}!",
+                               self.theme.good, now + 1.4)
+                self.speller.step = last - 1
             self.speller.advance(now)
         tgt = self.speller.target if playing else None
         if worker is not None:
+            alt = self.speller.alt if tgt else None
             worker.trail_letter = tgt if tgt in ("J", "Z") else None
-            worker.sign_target = tgt if is_word_sign(tgt) else None
+            worker.sign_target = tgt if is_word_sign(tgt) else alt
+            worker.sign_quiet = bool(alt) and not is_word_sign(tgt)
+        if snap is not None and snap.get("frame") is not None:
+            self.my_frame = snap["frame"]              # your picture for the podium (RGB)
         # telemetry (overwrite slot - cheap)
         pred = snap["pred"] if snap else None
         fields = {"detected_sign": pred.label if pred is not None else None}
@@ -552,6 +580,31 @@ class BattleHUD:
         ui.draw_text(canvas, info, (1260, 30), scale=0.5, color=th.text if th.light else th.muted,
                      anchor="topright", thickness=2 if th.light else 1)
 
+    def _draw_video_tile(self, canvas, me, midright):
+        """Small "Start ASL video" tile: hover it to play the word's sign in a pop-up."""
+        th, sp = self.theme, self.speller
+        self.video_tile = None
+        self.video_sign = startasl.video_sign(sp.target, sp.alt, me.get("current_word"))             if self.video_ok else None
+        if self.video_sign is None:
+            return None
+        sign = self.signs.get(self.video_sign)
+        label = startasl.tile_label(sign.label if sign else sign_display(self.video_sign),
+                                    self.video_state)
+        tw, tth = ui.text_size(label, 0.42, 2)
+        w, h = tw + 46, tth + 16
+        rect = (midright[0] - w, midright[1] - h / 2, w, h)
+        hot = self.video_state != "idle"
+        ui.draw_sticker(canvas, rect, th.accent2 if hot else th.ink, th, shape="pill", depth=3,
+                        outline_width=2)
+        cx, cy, r = rect[0] + 17, midright[1], 7                  # play triangle
+        pts = np.array([[ui.px(cx - r * 0.6), ui.px(cy - r)], [ui.px(cx - r * 0.6), ui.px(cy + r)],
+                        [ui.px(cx + r), ui.px(cy)]], np.int32)
+        cv2.fillPoly(canvas, [pts], (255, 255, 255), cv2.LINE_AA)
+        ui.draw_text(canvas, label, (rect[0] + 30, midright[1]), scale=0.42, anchor="midleft",
+                     color="#FFFFFF", thickness=2, shadow=False)
+        self.video_tile = rect
+        return rect
+
     def _draw_local(self, canvas, snap, worker_error, now):
         th = self.theme
         area = self.layout.get("local_player_area")
@@ -591,6 +644,15 @@ class BattleHUD:
             self._card(canvas, (x + 12, y + h - 96, w - 24, 84), radius=16)
             draw_word(canvas, sp.seq, sp.step, (x + (w - 120) / 2, y + h - 54), 1.3, th,
                       max_width=w - 190)
+            right = x + w - 26                      # chips above the strip, from the right
+            tile = self._draw_video_tile(canvas, me, (right, y + h - 120))
+            if tile is not None:
+                right = tile[0] - 10
+            if sp.alt and sp.target and not is_word_sign(sp.target):
+                sign = self.signs.get(sp.alt)
+                label = f"or sign {sign.label if sign else sign_display(sp.alt)}"
+                tw = ui.text_size(label, 0.45, 2)[0]
+                chip(canvas, label, (right - (tw + 28) / 2, y + h - 120), th.accent2, th, scale=0.45)
             if r is not None and r.get("mode", "survival") == "survival" and me["alive"] \
                     and r["state"] == "ACTIVE":
                 frac, col, _ = self._fuse_look(me, r)
@@ -752,6 +814,8 @@ class BattleHUD:
             pal = th.confetti or (th.accent, th.accent2, th.good)
             avatar = pal[sum(map(ord, p["name"])) % max(1, len(pal) - 1)]
             img = p.get("thumb_img")
+            if img is None and p["player_id"] == self._my_id() and self.my_frame is not None:
+                img = cv2.cvtColor(self.my_frame, cv2.COLOR_RGB2BGR)     # you: your own camera
             ui.draw_shape(canvas, "circle", (acx - rad, acy - rad, 2 * rad, 2 * rad),
                           ui.fit_image(img, ui.px(2 * rad), ui.px(2 * rad), "cover")
                           if img is not None else avatar,
@@ -1160,6 +1224,7 @@ def run(client, *, camera_index=config.CAMERA_INDEX, layout_path="layout_config.
     open_window(window, W, H)
     hud.ui.attach(window)
     canvas = ui.new_canvas(W, H)
+    popup = startasl.VideoPopup() if hud.video_ok else None
     try:
         while not hud.quit:
             now = time.perf_counter()
@@ -1170,17 +1235,34 @@ def run(client, *, camera_index=config.CAMERA_INDEX, layout_path="layout_config.
             hud.update(snap, events, worker, now)
             hud.draw(canvas, snap, worker.error, now)
             cv2.imshow(window, canvas)
+            if popup is not None:
+                hud.video_state = hover_video(popup, hud.video_sign, hud.video_tile, window,
+                                              (W, H), now)
             hud.handle_key(cv2.waitKeyEx(1))
             if cv2.getWindowProperty(window, cv2.WND_PROP_VISIBLE) < 1:
                 hud.closed = True
                 break
     finally:
+        if popup is not None:
+            popup.close()
         worker.stop()
         client.stop()
         worker.join(timeout=2)
         if close_window:
             cv2.destroyAllWindows()
     return not getattr(hud, "closed", False)          # False = window was closed
+
+
+def hover_video(popup, sign_id, tile, window, layout_size, now) -> str:
+    """Drive the Start ASL pop-up from the HUD tile (logical rect) in an OpenCV window."""
+    hwnd, screen = None, None
+    if sign_id and tile is not None:
+        try:
+            hwnd = startasl.find_window(window)
+            screen = startasl.to_screen(tile, cv2.getWindowImageRect(window), layout_size)
+        except cv2.error:
+            pass
+    return popup.update(sign_id if screen else None, screen, hwnd, now)
 
 
 def open_window(name, w, h):

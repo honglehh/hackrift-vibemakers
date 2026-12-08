@@ -128,7 +128,7 @@ WORD_STYLES = ("spell", "sign", "both")
 def load_match_words(db_path=config.DB_PATH, limit=40, rng=None, style="spell") -> list:
     """One query per match: random words with their ordered sign sequences.
     style: "spell" = fingerspell (letters), "sign" = the word's ASL sign,
-    "both" = spell it then sign it (only words that have a sign)."""
+    "both" = spell it OR make its sign (only words that have a sign; "sign" key)."""
     conn = sqlite3.connect(db_path)
     try:
         cols = {r[1] for r in conn.execute("PRAGMA table_info(prompts)")}
@@ -146,9 +146,9 @@ def load_match_words(db_path=config.DB_PATH, limit=40, rng=None, style="spell") 
                  "ORDER BY prompt_id, step_index" % ",".join("?" * len(ids)))
             for pid, sign in conn.execute(q, ids):
                 seqs.setdefault(pid, []).append(sign)
-        from asl.db import word_sequence
-        return [{"text": text, "seq": word_sequence(seqs.get(pid, list(text)), sid, style)}
-                for pid, text, sid in rows]
+        from asl.db import alt_sign, word_sequence
+        return [{"text": text, "seq": word_sequence(seqs.get(pid, list(text)), sid, style),
+                 "sign": alt_sign(sid, style)} for pid, text, sid in rows]
     finally:
         conn.close()
 
@@ -254,7 +254,7 @@ class Room:
         return True
 
     def settings_label(self) -> str:
-        words = {"spell": "", "sign": "  |  ASL signs", "both": "  |  spell + sign"}[self.word_style]
+        words = {"spell": "", "sign": "  |  ASL signs", "both": "  |  spell or sign"}[self.word_style]
         if self.mode == SPRINT:
             m = self.duration / 60
             return f"Sprint {m:g} min{words}"
@@ -552,7 +552,7 @@ class Room:
                 "fuse": round(p.fuse, 2), "fuse_max": p.fuse_max, "place": p.place,
                 "letters_done": p.letters_done,
                 "ko_rank": p.ko_rank, "word_index": p.word_index, "step_index": p.step_index,
-                "current_word": word["text"], "sequence": word["seq"],
+                "current_word": word["text"], "sequence": word["seq"], "sign": word.get("sign"),
                 "detected_sign": p.detected_sign, "target_id": p.target_id,
                 "target_mode": p.target_mode, "kos": p.kos, "words_done": p.words_done,
                 "thumb": p.thumb if include_thumbs else None, "skeleton": p.skeleton,
@@ -783,7 +783,8 @@ def main():
                     help="survival: last one standing | sprint: most words in --minutes")
     ap.add_argument("--minutes", type=float, default=SPRINT_SECONDS / 60, help="sprint length")
     ap.add_argument("--words", choices=WORD_STYLES, default="spell",
-                    help="spell: fingerspell words | sign: make each word's ASL sign | both")
+                    help="spell: fingerspell words | sign: make each word's ASL sign | "
+                         "both: spell it or sign it")
     args = ap.parse_args()
     import init_db
     if not config.DB_PATH.exists():

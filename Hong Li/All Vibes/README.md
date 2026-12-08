@@ -28,7 +28,7 @@ python -m venv .venv
 - The **Words** button on the Solo and Host screens (and **T** in Learn) picks how words are played:
   - **Spell A-Z**: fingerspell each word letter by letter;
   - **ASL signs**: make the word's own ASL sign;
-  - **Spell + sign**: fingerspell it, then make its sign.
+  - **Spell or sign**: fingerspell it letter by letter, or make its ASL sign to finish the whole word at once.
 - **Your name** and the settings are saved to `user_settings.json`.
 
 Every mode runs in the one "Sign Off" window, with no extra windows opening or closing. You can still run `game.py` on its own for the trainer alone.
@@ -152,6 +152,35 @@ recordings of that sign. **F** sets the reference hand (the outline and the
 stored in `asl_game.db`, table `sign_clips`. The strip across the camera turns
 yellow after one recording and green after two.
 
+**Start ASL videos.** Whenever the current word has a sign, a small
+**▶ Start ASL video** tile sits at the bottom right of the camera view. It's
+there in Learn mode and in matches, and in every word style: spelling, signing,
+or spell or sign. Hover the tile and a small window pops up just above it. The
+window plays that sign's clip from [Start ASL](https://www.startasl.com/asl-dictionary/)'s
+free dictionary on their YouTube channel, muted and looping. Move the mouse
+away (off the tile and the pop-up) and it hides. The clip ids are in
+`asl/startasl.py`. 48 of the 50 signs have one; Start ASL's dictionary has no
+stand-alone clip for I LOVE YOU or ME, so those two show no tile.
+
+How it plays: the pop-up is Microsoft Edge in app mode with its own throw-away
+profile, so nothing extra needs installing on Windows 10/11. It isn't in the
+taskbar and it never takes the keyboard from the game. On other systems, or
+without Edge, the tile isn't shown.
+- **The clip is served by a small local page.** YouTube's embedded player won't
+  play without a referring page, so a player page is served on `127.0.0.1`.
+- **No YouTube overlay covers the sign.** For about 4 s after any start, seek
+  or loop, YouTube puts its title, a big pause button and "More videos" over
+  the video. To avoid this, the page runs two players as a relay. While one is
+  on screen, the other pre-rolls hidden from the start at 0.25× speed until
+  YouTube's overlay is gone. The clip only advances about 1 s during this, the
+  signer's rest pose. The two swap at the end of the clip, so the loop is
+  seamless.
+- **The pop-up is kept warm off-screen.** It loads a word's clip as soon as
+  the word comes up, so hovering shows video that's already playing.
+  - One Edge window serves the whole session; a new word just swaps the clip.
+  - The first clip takes a few seconds and shows a "Loading…" card meanwhile.
+  - Edge is closed after a minute with no word signs.
+
 Why 25 classes and not 27: J and Z are recognised by **motion**, not by a static pose.
 J's handshape is the same as I, so a static "J" class would only blur the I/J boundary.
 The 24 static letters plus `NONE` go to the classifier; J and Z go to the trajectory matcher.
@@ -163,7 +192,7 @@ The 24 static letters plus `NONE` go to the classifier; J and Z go to the trajec
 | SPACE | skip prompt (resets streak) |
 | 1 / 2 / 3 / 0 | easy / medium / hard / any difficulty |
 | M / L / W | mixed / letters only / words only |
-| T | words as: spell A-Z / ASL sign / spell + sign (saved) |
+| T | words as: spell A-Z / ASL sign / spell or sign (saved) |
 | H | always show the coaching tip |
 | O | show / hide the hand outline on the camera |
 | D | debug: top-3 probabilities, J/Z match scores and the best word-sign matches |
@@ -229,7 +258,7 @@ A 7-player match with Hard bots lasts about 3–4 minutes.
 
 When a match ends, both match types show a **podium** over your camera:
 - gold, silver and bronze blocks for the top 3;
-- each player's camera picture, or a coloured initial for bots;
+- each player's camera picture (yours included), or a coloured initial for bots;
 - each player's word count, and a crown on the winner;
 - falling confetti.
 
@@ -356,7 +385,8 @@ The suite needs no camera. It covers:
 - a real WebSocket match between two clients;
 - the HUD's spelling and targeting logic;
 - the menu screens, room codes, settings, text input and HiDPI scaling;
-- word signs: all 50 completed by the guided tracker from synthetic signing, place checks (FATHER only at the forehead), wrong movements rejected, the camera worker end to end with fake hand and face trackers, your recordings, the database upgrade, and spell / sign / both in Learn and in matches.
+- word signs: all 50 completed by the guided tracker from synthetic signing, place checks (FATHER only at the forehead), wrong movements rejected, the camera worker end to end with fake hand and face trackers, your recordings, the database upgrade, and spell / sign / both in Learn and in matches;
+- the Start ASL pop-up: every word sign's clip id, the local player page and its state, the warm off-screen window, hover / park / new-word / idle-close logic (with Edge and the cursor faked), and the tiles in Learn and the HUD.
 
 ## Project layout
 
@@ -386,6 +416,7 @@ asl/
   wordsigns.py     the 50 word signs + matching against your recordings
   signguide.py     guided word-sign tracking: shape + place, then the movement
   face.py          face position (BlazeFace) for where a sign is made
+  startasl.py      Start ASL video clips + the hover pop-up that plays them
   tracker.py       MediaPipe wrapper, camera, skeleton drawing
   db.py            SQLite queries
 ```
