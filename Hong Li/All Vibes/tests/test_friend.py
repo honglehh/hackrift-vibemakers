@@ -16,6 +16,8 @@ import numpy as np
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import config  # noqa: E402
 import friend  # noqa: E402
+config.FRIEND_BRAIN = "auto"
+config.FRIEND_FREE = False                   # pick-an-answer signing unless a test says so                 # tests never follow your saved Brain choice
 import ui_toolkit as ui  # noqa: E402
 from asl import db  # noqa: E402
 
@@ -401,8 +403,9 @@ class Animation(unittest.TestCase):
                 f = friend.animate(turn, k * dt, SIGNS, loop=False)
                 pos = np.array([f.anchor[0] + f.offset[0] * friend.PALM * friend.MOTION,
                                 f.anchor[1] + f.offset[1] * friend.PALM * friend.MOTION])
-                if prev is not None:
-                    self.assertLess(float(np.hypot(*(pos - prev))) / dt, 420, (word, k))      # logical px / s
+                if prev is not None:                       # logical px / s; the lift from below the card
+                    limit = 420 if k * dt > friend.RAISE + dt else 700        # into place may be brisker
+                    self.assertLess(float(np.hypot(*(pos - prev))) / dt, limit, (word, k))
                 prev = pos
 
     def test_moves_are_slow_enough_to_follow(self):
@@ -797,7 +800,30 @@ class Screen(unittest.TestCase):
         self.screen._queue(("quit",))
         self.screen.run_pending(4.0)
         self.assertTrue(self.screen.quit)
-        self.assertEqual({"chat", "send", "replay", "skip", "back"}, {w.id for w in self.screen.ui.widgets})
+        self.assertEqual({"chat", "send", "replay", "skip", "back", "voice", "brain", "free", "key_page", "key_paste",
+                          "key_cancel", "dict", "dict_video", "dict_close"}
+                         | {f"dict_{w}" for w in friend.DICT_WORDS}, {w.id for w in self.screen.ui.widgets})
+
+    def test_dictionary_shows_the_words_and_the_friend_signs_one(self):
+        cells = [w for w in self.screen.ui.widgets if w.id.startswith("dict_") and w.id[5:] in friend.DICT_WORDS]
+        self.assertEqual(len(cells), len(friend.DICT_WORDS))
+        self.assertFalse(any(c.visible for c in cells))
+        self.screen.toggle_dictionary()
+        self.assertTrue(all(c.visible for c in cells))
+        self.assertFalse(self.screen.input.visible)                # the chat hides behind it
+        before = self.draw(now=1.0)
+        self.screen.pick_word("HELLO", 1.0)
+        turn, _ = self.screen.demo
+        self.assertEqual((turn.mode, turn.word), ("sign", "HELLO"))
+        self.assertTrue([c for c in cells if c.id == "dict_HELLO"][0].on)
+        self.assertFalse([c for c in cells if c.id == "dict_GOOD"][0].on)
+        after = self.draw(now=1.6)
+        self.assertFalse(np.array_equal(before, after))
+        self.screen.handle_key(27)                                 # Esc closes it, not the screen
+        self.assertFalse(self.screen.quit)
+        self.assertFalse(self.screen.dict_open)
+        self.assertFalse(any(c.visible for c in cells))
+        self.assertTrue(self.screen.input.visible)
 
     def test_wrap_text(self):
         text = "the quick brown fox jumps over the lazy dog " * 4

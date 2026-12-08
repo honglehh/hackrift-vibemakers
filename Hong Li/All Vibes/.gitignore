@@ -12,3 +12,6 @@ user_settings.json
 
 # Digital Friend: your Anthropic API key (never commit this)
 .friend_api_key
+
+# Digital Friend: your Google Gemini API key (never commit this)
+.gemini_api_key

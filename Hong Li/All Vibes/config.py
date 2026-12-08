@@ -56,17 +56,24 @@ PLAYER_NAME = "Player"        # remembered from the menu's name box
 # ASL sign, "both" = spell it, then sign it. Chosen in the menu / T in Learn.
 WORD_STYLES = ("spell", "sign", "both")
 WORD_STYLE = "spell"
+FRIEND_VOICE = True           # the Digital Friend reads its chat lines aloud (Voice button)
+FRIEND_BRAIN = "auto"         # the Digital Friend's brain: "scripted", "gemini" or "auto" (Brain button)
+FRIEND_FREE = True            # with Gemini: sign anything freely and the AI guesses (Signing button)
 
 
 def _load_user_settings():
     import json
-    global REVERSE_STROKES, PLAYER_NAME, WORD_STYLE
+    global REVERSE_STROKES, PLAYER_NAME, WORD_STYLE, FRIEND_VOICE, FRIEND_BRAIN, FRIEND_FREE
     try:
         data = json.loads(SETTINGS_PATH.read_text())
         style = data.get("word_style", WORD_STYLE)
         WORD_STYLE = style if style in WORD_STYLES else WORD_STYLE
         REVERSE_STROKES = bool(data.get("reverse_strokes", REVERSE_STROKES))
         PLAYER_NAME = str(data.get("player_name", PLAYER_NAME))[:16] or PLAYER_NAME
+        FRIEND_VOICE = bool(data.get("friend_voice", FRIEND_VOICE))
+        FRIEND_FREE = bool(data.get("friend_free", FRIEND_FREE))
+        if data.get("friend_brain") in ("auto", "scripted", "gemini"):
+            FRIEND_BRAIN = data["friend_brain"]
     except (OSError, ValueError):
         pass
 
@@ -75,7 +82,9 @@ def save_user_settings():
     import json
     SETTINGS_PATH.write_text(json.dumps({"reverse_strokes": REVERSE_STROKES,
                                          "word_style": WORD_STYLE,
-                                         "player_name": PLAYER_NAME}, indent=2))
+                                         "player_name": PLAYER_NAME,
+                                         "friend_voice": FRIEND_VOICE, "friend_brain": FRIEND_BRAIN,
+                                         "friend_free": FRIEND_FREE}, indent=2))
 
 # ---- Recognition: strict rejection ------------------------------------------
 CONFIDENCE_THRESHOLD = 0.7   # top-1 probability must be >= this ...

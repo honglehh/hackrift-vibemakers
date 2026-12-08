@@ -299,6 +299,30 @@ class LearnMode(unittest.TestCase):
         self.assertIn("Signed it", g.flash[0])
         self.assertGreater(g.score, 0)
 
+    def test_panel_switches_to_the_sign_once_you_start_it(self):
+        g = self.make("both")
+        g.prompt = db.Prompt(1, "GOOD", "word", 2, list("GOOD"), "both", "GOOD")
+        self.assertFalse(g.signing_alt({"guide": {}, "sign_score": 0.0}))
+        self.assertTrue(g.signing_alt({"guide": {"shape_ok": True}, "sign_score": 0.0}))
+        self.assertTrue(g.signing_alt({"guide": {"stage": "move"}}))
+        self.assertTrue(g.signing_alt({"sign_score": 0.5}))
+        g.prompt = db.Prompt(1, "CAT", "word", 1, list("CAT"), "spell")
+        self.assertFalse(g.signing_alt({"sign_score": 0.9}))   # no sign to make: always spelling
+
+    def test_whole_movement_counts_the_sign(self):
+        from unittest import mock
+        w = self.game.VisionWorker.__new__(self.game.VisionWorker)
+        w.words = mock.Mock()
+        w.words.has_yours.return_value = False
+        w.words.detect.return_value = W.WordSignResult("GOOD", 0.8)
+        self.assertEqual(w._match_whole("GOOD").letter, "GOOD")
+        w.words.detect.assert_called_once_with("GOOD", self.game.VisionWorker.WHOLE_MATCH)
+        w.words.reset_mock()
+        w.words.has_yours.return_value = True                  # your recordings are tried first
+        w.words.detect.side_effect = [W.WordSignResult("GOOD", 0.9), None]
+        self.assertEqual(w._match_whole("GOOD").score, 0.9)
+        w.words.detect.assert_called_once_with("GOOD", source="yours")
+
     def test_style_picks_prompts_and_draws(self):
         import pygame
         pygame.init()

@@ -18,6 +18,8 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 
+from collections import deque
+
 import numpy as np
 
 from .wordsigns import BY_ID, WordSign, handshape_features
@@ -61,10 +63,25 @@ def finger_profile(features) -> np.ndarray:
     return np.asarray(out)
 
 
+_PROFILES: dict = {}
+
+
+def _profile(features) -> np.ndarray:
+    """finger_profile, remembered: free signing compares one live hand with 50 signs every frame."""
+    arr = np.asarray(features, dtype=float)
+    key = arr.tobytes()
+    prof = _PROFILES.get(key)
+    if prof is None:
+        if len(_PROFILES) > 512:
+            _PROFILES.clear()
+        prof = _PROFILES[key] = finger_profile(arr)
+    return prof
+
+
 def shape_distance(live, ref) -> tuple[float, float]:
     """(mean, worst) difference of the four fingers' straightness, with the thumb
     and the thumb contacts counted at a lower weight."""
-    a, b = finger_profile(live), finger_profile(ref)
+    a, b = _profile(live), _profile(ref)
     fingers = np.abs(a[1:5] - b[1:5])
     thumb = abs(a[0] - b[0]) * 0.5
     contacts = np.abs(a[5:] - b[5:]) * 0.25
@@ -295,3 +312,203 @@ class SignGuide:
         frac_t = turned / m.turn if m.turn > 1 else 1.0
         return float(min(travel / m.need, frac_t, 1.0))
 
+
+
+# ---- free signing: every sign at once, plus an "erase" sign ---------------------------
+UNDO = "UNDO"               # event id of the erase sign
+
+
+@dataclass
+class FreeSign:
+    """A sign picked out while signing freely. ``letter`` is the sign id (or UNDO);
+    ``alts`` are other signs that nearly matched (for the chat AI to consider)."""
+    letter: str
+    alts: tuple = ()
+    score: float = 1.0
+
+
+class UndoGesture:
+    """Thumbs down - a fist with the thumb pointing at the floor - held still: erase the last thing
+    you signed. Keep holding to erase more, one every REPEAT seconds. None of the 50 signs or the
+    fingerspelled letters point the thumb down, so it can't be mistaken for an answer."""
+    HOLD, REPEAT = 0.6, 0.9
+
+    def __init__(self):
+        self.since = None
+        self.fired = 0
+        self.progress = 0.0
+
+    @staticmethod
+    def is_thumbs_down(hand) -> bool:
+        raw = np.asarray(hand.raw, dtype=float)[:, :2]            # picture coords, y down
+        palm = float(np.linalg.norm(raw[9] - raw[0])) or 1e-6
+        prof = _profile(hand.features)
+        curled = prof[1:5].max() < 0.8                               # four fingers folded
+        thumb = raw[4] - raw[2]
+        down = thumb[1] > 0.45 * palm and abs(thumb[0]) < 0.8 * thumb[1]
+        below = raw[4, 1] > raw[[5, 9, 13, 17], 1].max()              # tip lower than every knuckle
+        return bool(curled and down and below)
+
+    def update(self, hand, t: float) -> bool:
+        """True each time it erases."""
+        if hand is None or not self.is_thumbs_down(hand):
+            self.since, self.fired, self.progress = None, 0, 0.0
+            return False
+        if self.since is None:
+            self.since = t
+        held = t - self.since
+        due = self.HOLD + self.fired * self.REPEAT
+        self.progress = min(1.0, held / self.HOLD) if self.fired == 0 else 1.0
+        if held >= due:
+            self.fired += 1
+            return True
+        return False
+
+    @property
+    def active(self) -> bool:
+        return self.since is not None
+
+
+def _points_at_camera(hand) -> bool:
+    """The index finger points at / away from the camera (YOU, ME): seen end-on, much of its length
+    goes into depth, so it looks shorter in the picture than it really is."""
+    raw = np.asarray(hand.raw, dtype=float)
+    full = float(np.linalg.norm(raw[8] - raw[5])) or 1e-6
+    return float(np.linalg.norm(raw[8, :2] - raw[5, :2])) / full < 0.88
+
+
+class FreeListener:
+    """Free signing: watch for every word sign at the same time (and the erase sign).
+
+    Every sign has its own guided tracker. When one finishes, the listener waits until the hand has
+    settled (no tracker still making progress for SETTLE seconds, at most WINDOW seconds) - a short
+    movement can finish inside a longer one - then ranks every sign that finished by how well the
+    whole movement matched (``scorer``: sign ids -> 0..1, e.g. WordSignRecognizer.scores), with a
+    bonus for signs made at a body place or with a movement, since those are harder to make by
+    accident. The winner becomes a FreeSign event; the runners-up ride along as ``alts``."""
+    SETTLE, WINDOW, COOLDOWN = 0.4, 1.8, 0.4
+    PLACE_BONUS, MOVE_BONUS, STILL_PENALTY = 0.2, 0.08, 0.25
+    ORIENTED = {"YOU", "ME"}           # pointing signs: also check the finger points at / away from you
+    # Fingerspelling keeps the hand in one spot and only changes its shape; a word sign moves the
+    # hand. While you're part-way through a spelled word, a word sign must move the hand itself
+    # (knuckles, not just fingers) at least SPELL_TRAVEL palm lengths within TRAVEL_SPAN seconds.
+    SPELL_TRAVEL, TRAVEL_SPAN = 1.0, 1.2
+    SMOOTH = 0.35                         # how fast the tracked hand position follows the hand
+    NOT_LETTERS = {"YOU", "ME", "I-LOVE-YOU"}   # held signs whose hand isn't a fingerspelled letter
+
+    def __init__(self, sign_ids, refs=None, scorer=None):
+        refs = refs or {}
+        self.ids = tuple(sign_ids)
+        self.guides = {sid: SignGuide(sid, refs.get(sid)) for sid in self.ids if sid in BY_ID}
+        self.scorer = scorer
+        self.spelling = False              # set by the chat while you're part-way through a spelled word
+        self._track: deque = deque()       # (t, knuckle centre px, palm px)
+        self.undo = UndoGesture()
+        self.cool_until = 0.0
+        self.reset()
+
+    def reset(self) -> None:
+        for g in self.guides.values():
+            g.reset()
+        self.done: dict = {}             # sign id -> when it finished (waiting to settle)
+        self._first = self._moved = None
+        self._peak = dict.fromkeys(self.guides, 0.0)
+        self.best = (None, 0.0)          # the sign furthest along (for a live "looks like..." guess)
+        self.moving = False              # some sign is part-way through its movement
+
+    @property
+    def pending(self) -> bool:
+        """A sign has finished and the listener is waiting to be sure which one."""
+        return bool(self.done)
+
+    def _see(self, hand, t: float, letter) -> None:
+        if hand is None:
+            return
+        px = np.asarray(hand.pixels, dtype=float)
+        centre = px[[0, 5, 9, 13, 17]].mean(axis=0)
+        if self._track and t - self._track[-1][0] < 0.25:      # smooth out tracker jitter
+            centre = self._track[-1][1] + self.SMOOTH * (centre - self._track[-1][1])
+        self._track.append((t, centre, float(np.linalg.norm(px[9] - px[0]))))
+        while self._track and t - self._track[0][0] > self.TRAVEL_SPAN:
+            self._track.popleft()
+
+    @property
+    def travel(self) -> float:
+        """How far the hand itself moved lately, in palm lengths."""
+        if len(self._track) < 2:
+            return 0.0
+        pts = np.array([c for _, c, _ in self._track])
+        palm = float(np.median([p for _, _, p in self._track])) or 1.0
+        return float(np.linalg.norm(pts.max(axis=0) - pts.min(axis=0))) / palm
+
+    @property
+    def lettering(self) -> bool:
+        """You're part-way through a fingerspelled word (the chat says so: ``spelling``)."""
+        return self.spelling
+
+    def _rank(self, ids) -> dict:
+        scores = self.scorer(list(ids)) if self.scorer is not None else {}
+        moved = any(self.guides[sid].motion.kind != "still" for sid in ids)
+        out = {}
+        for sid in ids:
+            g = self.guides[sid]
+            still = g.motion.kind == "still"
+            out[sid] = (float(scores.get(sid, 0.0)) + self.PLACE_BONUS * (g.place is not None)
+                        + self.MOVE_BONUS * (not still)
+                        - self.STILL_PENALTY * (still and moved))     # the hand moved: not a held sign
+        return out
+
+    def update(self, hand, face, t: float, mirror: bool, letter=None) -> list:
+        """``letter``: the letter the classifier sees right now, if any. While you hold a letter, signs
+        that are just a held hand (LOVE...) don't count, so fingerspelling isn't read as a word."""
+        self._see(hand, t, letter)
+        if self.undo.update(hand, t):
+            self.reset()
+            self.cool_until = t + self.COOLDOWN
+            return [FreeSign(UNDO)]
+        if self.undo.active or t < self.cool_until:
+            if self.done or self.moving:
+                self.reset()
+            return []
+        best, moving, progressed = (None, 0.0), False, False
+        for sid, g in self.guides.items():
+            if sid in self.done:
+                continue
+            st = g.update(hand, face, t, mirror)
+            if st.stage == "done":
+                if sid in self.ORIENTED and hand is not None and not _points_at_camera(hand):
+                    g.reset()
+                    continue
+                if (letter and g.motion.kind == "still" and g.ref_end is None
+                        and g.sign.place not in PLACES and sid not in self.NOT_LETTERS):
+                    g.reset()                  # a letter held in front of you, not this sign
+                    continue
+                if self.lettering and self.travel < self.SPELL_TRAVEL:
+                    g.reset()                  # the hand stayed put: changing letters, not this sign
+                    continue
+                self.done[sid] = t
+                progressed = True
+                self._first = t if self._first is None else self._first
+            elif st.stage == "move":
+                moving = moving or (st.progress > ARM_SHARE + 0.15
+                                    and not (self.lettering and self.travel < self.SPELL_TRAVEL))
+                if st.progress > self._peak[sid] + 0.02:
+                    self._peak[sid] = st.progress
+                    progressed = True
+                if st.progress > best[1]:
+                    best = (sid, st.progress)
+        if progressed:
+            self._moved = t
+        self.best, self.moving = best, moving
+        if not self.done or (t - self._moved < self.SETTLE and t - self._first < self.WINDOW):
+            return []
+        if self.lettering and self.travel < self.SPELL_TRAVEL:
+            self.reset()                       # you went on spelling: those were letter changes
+            return []
+        rank = self._rank(self.done)
+        order = sorted(rank, key=lambda sid: (-rank[sid], self.ids.index(sid)))
+        near = [sid for sid, g in self.guides.items() if sid not in rank and g.state.progress >= 0.6]
+        alts = tuple((order[1:] + near)[:3])
+        self.reset()
+        self.cool_until = t + self.COOLDOWN
+        return [FreeSign(order[0], alts)]

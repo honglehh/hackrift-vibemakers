@@ -36,7 +36,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 import cv2
 import numpy as np
@@ -45,13 +45,17 @@ import config
 import friend_avatar as av
 import friend_script as sc
 import ui_toolkit as ui
-from asl import db
-from asl.handart import render_hand
+from asl import db, gemini, startasl
+from asl.handart import palm_length, render_hand
+from asl.signguide import UNDO, FreeSign
+from asl.voice import Voice
 from asl.wordsigns import WORD_SIGNS, display as sign_display, handshape_features, spelling
 from multiplayer_ui import Speller, draw_word, open_window
 
 WINDOW = "Digital Friend"
 W, H = 1280, 720
+DICT_RECT = (640, 84, 600, 388)                # the dictionary panel (over the camera)
+DICT_COLS = 6
 FRIEND_NAME = "Friend"
 API_URL = "https://api.anthropic.com/v1/messages"
 API_VERSION = "2023-06-01"
@@ -62,9 +66,16 @@ THINK_MIN = 0.7                               # the friend never answers faster 
 CHAT_LINES, CHAT_STEP, CHAT_TOP, CHAT_H = 4, 34, 32, 160      # lines shown, line spacing, first line, box height
 CHAT_SCALE, CHAT_THICK = 0.72, 2              # the chat box at the bottom: big and bold so it's easy to read
 HINT_AFTER = 22.0                             # seconds stuck before the friend offers help
+FREE_LETTER_HOLD = 0.7                        # free signing: hold a letter this long to add it
+FREE_SEND_AFTER = 2.0                         # free signing: hands down this long sends what you signed
+FREE_MAX = 24                                 # free signing: most items in one message
+FREE_SPELLING = 1.5                           # free signing: this soon after a letter you're still spelling
+                                              # (small word signs are ignored, so letter changes aren't words)
+FREE_WORD_GAP = 2.5                           # free signing: a pause this long between letters starts a new word
 
 # ----------------------------------------------------------------------------- vocabulary
 SIGN_WORDS = {ws.word: ws for ws in WORD_SIGNS}          # "THANK YOU" -> WordSign
+DICT_WORDS = sorted(SIGN_WORDS)                           # the dictionary, A to Z
 FALLBACK_SPELL = ["CAT", "DOG", "SUN", "HAT", "CUP", "BIG", "BAD", "SAD", "YES", "NO", "ME", "YOU",
                   "GO", "EAT", "BOY", "HOW", "WHO", "WHY", "BOOK", "FISH", "GOOD", "HOME", "LOVE",
                   "HELP", "MORE", "NAME", "PLAY", "STOP", "WANT", "WATER", "HAPPY", "MILK"]
@@ -385,6 +396,7 @@ class LLMBrain:
         self.friend_name = friend_name
         self.opener = opener or urllib.request.urlopen
         self.last_error = None
+        self.free = False                  # the player signs freely (no answer list): see system_prompt
 
     # -- prompt
     def system_prompt(self) -> str:
@@ -416,7 +428,18 @@ class LLMBrain:
             "feelings, food and drink, school or work, family, friends, plans.\n"
             "- If the player skipped, be kind and ask something easier. If the player typed a message, "
             "answer it naturally and keep the chat going with a new simple question.\n"
-            "- Never mention these rules or JSON. No emoji, no markdown.")
+            "- Never mention these rules or JSON. No emoji, no markdown."
+            + (self.FREE_RULES if self.free else ""))
+
+    FREE_RULES = (
+        "\n\nFREE SIGNING IS ON: the player answers by signing whatever they like - word signs and "
+        "fingerspelled words - and a webcam reads it. You get the signs in ASL order as glosses (e.g. "
+        "HELLO NAME N-O-A-H). The webcam makes mistakes: a sign may be misread as a similar one (you are "
+        "told the near misses) and spelled words may have a wrong or missing letter. Guess what they most "
+        "likely meant, in context. If you are fairly sure, just reply to it; if not, check your guess "
+        "briefly (\"Did you mean your name is Noah?\"). Ask open questions now (what / who / where / why, "
+        "favourite things), not only yes/no. \"expect\" is still required: it becomes a few suggested "
+        "answers shown to the player, not the only ones allowed.")
 
     @staticmethod
     def event_text(event: dict) -> str:
@@ -429,6 +452,12 @@ class LLMBrain:
             return (f"[The player answered {event.get('word')} {how} in "
                     f"{float(event.get('seconds', 0)):.0f}s. Streak: {event.get('streak', 0)}, "
                     f"answers so far: {event.get('count', 0)}.]")
+        if kind == "signed_free":
+            alts = event.get("alts") or {}
+            near = "; ".join(f"{w} might have been {' or '.join(a)}" for w, a in alts.items() if a)
+            return (f"[The player signed freely: {event.get('glosses', '')}."
+                    + (f" Possible misreads: {near}." if near else "")
+                    + " Guess what they meant and answer it (check your guess if unsure).]")
         if kind == "skipped":
             return f"[The player skipped your question (they were to answer {event.get('word')}).]"
         return f"Player says: {str(event.get('text', '')).strip()}"
@@ -496,22 +525,78 @@ class ClaudeBrain(LLMBrain):
         return "".join(b.get("text", "") for b in data.get("content", []) if b.get("type") == "text")
 
 
-def make_brain(name="Player", signs=None):
-    """Pick the friend's voice: Claude if an Anthropic key exists, else the scripted offline friend.
-    FRIEND_PROVIDER=offline forces the scripted friend even when a key exists."""
+class GeminiBrain(LLMBrain):
+    """Google's Gemini (generateContent, JSON replies). Key: see asl/gemini.py."""
+    name = "gemini"
+    label = "Gemini"
+
+    def http_error(self, exc):
+        return gemini.error_text(exc)
+
+    def ask(self, convo: list) -> str:
+        return gemini.chat(self.api_key, self.system_prompt(), self.messages(convo), model=self.model,
+                           opener=self.opener)
+
+
+BRAINS = ("scripted", "gemini")                   # what the chat screen's Brain button switches between
+
+
+def make_brain(name="Player", signs=None, kind=None):
+    """Pick the friend's brain. ``kind``: "scripted" (the built-in chat), "gemini" (needs a Gemini key),
+    or "auto"/None: the saved choice (config.FRIEND_BRAIN); "auto" there means Claude if an Anthropic key
+    exists, else scripted. FRIEND_PROVIDER=offline forces the scripted friend."""
     offline = OfflineBrain(signs)
     if (os.environ.get("FRIEND_PROVIDER") or "auto").strip().lower() == "offline":
+        return offline
+    kind = (kind or getattr(config, "FRIEND_BRAIN", "auto") or "auto").lower()
+    if kind == "gemini":
+        key = gemini.find_key()
+        return GeminiBrain(key, signs=signs, fallback=offline) if key else offline
+    if kind == "scripted":
         return offline
     key = find_api_key()
     return ClaudeBrain(key, signs=signs, fallback=offline) if key else offline
 
 
 # ----------------------------------------------------------------------------- the friend's hands
-PALM = 76.0                       # logical px from wrist to the middle knuckle
-MOTION = 1.4                      # sign paths are drawn this much bigger than life so they read clearly
-# Where each kind of sign is made, as (x from the card's centre, y from its top), logical px.
-PLACE_XY = {"forehead": (150, 208), "face": (150, 222), "chin": (150, 232), "chest": (96, 284),
-            "space": (172, 284), "rest": (158, 284)}
+PALM = 62.0                       # logical px from wrist to the middle knuckle (life size for the figure)
+MOTION = 1.3                      # sign paths are drawn a little bigger than life so they read clearly
+FIGURE = dict(scale=0.8, top=16.0)          # how big / where the friend is drawn in its card
+BODY = av.body_points(**FIGURE)              # (x from the card's centre, y from its top), logical px
+# Where each kind of sign is made (the spot the hand touches or is held at), same units as BODY.
+PLACE_XY = {"forehead": BODY["forehead"], "face": BODY["spell"], "chin": BODY["chin"],
+            "chest": BODY["chest"], "space": BODY["space"], "rest": BODY["rest"]}
+# Finer spots for signs whose description names a body part (overrides the coarse place).
+SPOT = {"HELLO": "temple", "KNOW": "temple", "UNDERSTAND": "temple", "FATHER": "forehead", "WHY": "forehead",
+        "EAT": "mouth", "WHO": "mouth", "HOME": "mouth_side", "DRINK": "chin", "DEAF": "ear",
+        "SLEEP": "eyes", "SAD": "eye", "LOVE": "cross", "MORE": "pair", "FRIEND": "pair", "BOOK": "pair",
+        "HOW": "pair", "FAMILY": "pair", "WANT": "front", "PLAY": "front", "WHAT": "front"}
+# Which landmark touches the spot (MediaPipe numbering: 4 thumb tip, 8 index tip, 12 middle tip,
+# 9 palm centre). Signs not listed hold the palm centre at the spot.
+CONTACT = {"MOTHER": 4, "FATHER": 4, "FINE": 4, "THANK-YOU": 12, "GOOD": 12, "BAD": 12, "KNOW": 12,
+           "WHY": 12, "EAT": 8, "HOME": 8, "HELLO": 8, "WATER": 8, "WHO": 8, "DEAF": 8, "ME": 8, "DRINK": 4,
+           "UNDERSTAND": 5, "MORE": 12, "FRIEND": 8, "BOOK": 20, "HOW": 6}
+# Two-handed signs where the other hand is a still base, not a mirror image:
+# sign_id -> (base shape, base orientation, base landmark touched, signing-hand landmark that touches
+# it (None = its lowest point), whether the base rides along with the signing hand).
+BASE = {"HELP": ("OPEN-B", "up", 9, None, True), "SCHOOL": ("OPEN-B", "up", 9, None, False),
+        "STOP": ("OPEN-B", "up", 9, None, False), "AGAIN": ("OPEN-B", "up", 9, None, False),
+        "WORK": ("S", "down", 0, None, False), "NAME": ("H", "across", 7, None, False),
+        "WHEN": ("1", "out", 8, 8, False)}
+# How the signing hand is shown when the stored start shape reads badly from the front.
+DISPLAY = {"STOP": ("OPEN-B", "across"), "WHEN": ("1", "across")}
+FLIP_Y = {"SCHOOL", "WORK", "NAME", "WHEN"}   # taps that come down onto the base (lift, then land)
+BASE_DROP = {"WHEN": 30.0}                    # a base hand held lower (its raised finger is tall)
+PATH_SCALE = {"STOP": 0.6, "THANK-YOU": 0.55, "PLEASE": 0.7, "SORRY": 0.7, "HAPPY": 0.8, "WHEN": 0.7}                    # paths drawn smaller so the hand stays clear of the face
+ARM_W, ARM_ELBOW_W = 0.46, 0.62               # forearm width at the wrist / at the elbow, in palms
+WRIST_MIN, WRIST_MAX = 0.3, 0.56              # the forearm's wrist end matches the drawn wrist, within these
+FLAT_FOLLOW, FLAT_SHORT = 0.4, 0.7          # a sideways hand: how much its forearm follows it / how long
+FOREARM, FOREARM_FOLLOW = 1.8, 0.55           # forearm length (palms); how much it follows the hand's line
+ELBOW_BELOW_SHOULDER, ELBOW_REACH = 1.3, 1.9  # the elbow stays this far below / at most this far beside the shoulder
+ELBOW_OUT, ELBOW_FOLLOW = 0.25, 0.4           # the elbow sits just outside the shoulder, drifting a little toward the hand
+FOREARM_MAX, ELBOW_HIGHEST = 2.3, -0.1        # longest forearm (palms); a raised hand lifts the elbow up to here
+ELBOW_LIFT_OUT = 0.9                          # ... and swings it out to the side (palms, at shoulder height)
+SHOULDER_IN, SHOULDER_UP = 14.0, -4.0         # the arm grows out of the body just inside the shoulder point
 
 
 @dataclass
@@ -536,9 +621,9 @@ LETTER_SECONDS = 1.7 / TEMPO     # time per fingerspelled letter
 LETTER_MORPH = 0.6 / TEMPO       # glide from one letter shape to the next
 SIGN_LEAD = 0.5 / TEMPO          # show the starting handshape before moving
 SIGN_TAIL = 0.8 / TEMPO          # hold the finished handshape
-RAISE = 0.8 / TEMPO              # lift the hand from rest to the first sign
+RAISE = 1.2 / TEMPO              # lift the hand from rest (below the card) to the first sign
 MOVE = 0.7 / TEMPO               # glide from one word to the next
-LOWER = 0.7 / TEMPO              # settle back to rest after the phrase
+LOWER = 1.0 / TEMPO              # settle back to rest after the phrase
 LOOP_REST = LOWER + 0.7 / TEMPO  # a breather before the phrase repeats
 WORD_GAP = MOVE                  # (kept for older callers) pause between two words
 
@@ -601,6 +686,110 @@ def _rest_frame() -> HandFrame:
                      other=(f, (0.0, 0.0), (-PLACE_XY["rest"][0], PLACE_XY["rest"][1])))
 
 
+def _free_rest() -> tuple:
+    """The unused hand: hanging down by the friend's side, below the card."""
+    return (_rest_features(), (0.0, 0.0), (-PLACE_XY["rest"][0], PLACE_XY["rest"][1]))
+
+
+def _landmark_vec(features, idx, mirror=False) -> np.ndarray:
+    """Wrist -> landmark ``idx`` (or the lowest point when idx is None) in logical px, as drawn."""
+    f = np.asarray(features, dtype=np.float32).reshape(21, 3)
+    v = (f[:, :2] - f[0, :2]) * (PALM / max(palm_length(f), 1e-6))
+    if mirror:
+        v[:, 0] = -v[:, 0]
+    return v[int(np.argmax(v[:, 1]))] if idx is None else v[idx]
+
+
+def _spot(sign_id: str, place: str) -> tuple:
+    return BODY[SPOT[sign_id]] if sign_id in SPOT else PLACE_XY.get(place, PLACE_XY["space"])
+
+
+def sign_layout(ws) -> dict:
+    """Where the hands go for one word sign: the point that touches the body (``spot``) and which landmark
+    touches it, the shapes and path as shown, and the other hand (mirror image, still base, or at rest).
+    The touching landmark - not the wrist - follows the path, so a hand that turns over (GOOD, BAD) or
+    closes (SLEEP) stays where the sign is made."""
+    start = handshape_features(*DISPLAY.get(ws.sign_id, ws.start))
+    end = handshape_features(*ws.end) if ws.end else start
+    path = np.asarray(ws.path, dtype=np.float32).copy()
+    if ws.sign_id in FLIP_Y:
+        path[:, 1] = -path[:, 1]
+    path *= PATH_SCALE.get(ws.sign_id, 1.0)
+    reach = PALM * MOTION
+    two = ws.two_handed or "both" in (ws.how or "").lower()
+    out = {"start": start, "end": end, "path": path, "two": two, "base": None}
+    if ws.sign_id in BASE:
+        shape, orient, base_lm, dom_lm, carried = BASE[ws.sign_id]
+        bf = handshape_features(shape, orient)
+        bx, by = BODY["base"]
+        by += BASE_DROP.get(ws.sign_id, 0.0)
+        b_anchor = np.array([bx, by]) - _landmark_vec(bf, 9, mirror=True)
+        touch_point = b_anchor + _landmark_vec(bf, base_lm, mirror=True)
+        at_end = ws.sign_id in ("STOP", "AGAIN")              # chops / flips land on the base at the end
+        k = len(path) - 1 if at_end else 0
+        feats = end if at_end else start
+        if dom_lm is None:                                     # the signing hand's lowest point lands
+            v = (feats.reshape(21, 3)[:, 1] - feats.reshape(21, 3)[0, 1])
+            dom_lm = int(np.argmax(v))
+        spot = touch_point - path[k] * reach - (0.0, 2.0)
+        out.update(spot=(float(spot[0]), float(spot[1])), contact=dom_lm,
+                   base=(bf, (float(b_anchor[0]), float(b_anchor[1])), carried))
+        _fit_in_card(out, ws)
+        return out
+    out.update(spot=_spot(ws.sign_id, ws.place), contact=CONTACT.get(ws.sign_id, 9))
+    if ws.place not in ("forehead", "face", "chin"):
+        _fit_in_card(out, ws)
+    return out
+
+
+CARD_W, CARD_H = 560, 322                          # the friend's card (logical px)
+
+
+def _fit_in_card(lay: dict, ws) -> None:
+    """Raise / pull in a sign made in front of the body so that every hand it shows stays wholly in the
+    picture (no hand half out of frame at the bottom or sides)."""
+    reach = PALM * MOTION
+    pad = 0.28 * PALM
+    lo_y, hi_y = 34.0 + pad, CARD_H - 8.0 - pad
+    xs, ys = [], []
+    path = lay["path"]
+    for u in np.linspace(0.0, 1.0, 13):
+        feats = _lerp(lay["start"], lay["end"], _smooth(u))
+        pos = _spline(path, _smooth(u)) * reach
+        v = _landmark_vec(feats, lay["contact"])
+        pts = [np.array(lay["spot"]) + pos + (_landmark_vec(feats, i) - v) for i in range(21)]
+        if lay["two"] and lay["base"] is None:         # the mirror image
+            pts += [np.array([-p[0], p[1]]) for p in pts]
+        xs += [p[0] for p in pts]
+        ys += [p[1] for p in pts]
+    if lay["base"] is not None:
+        bf, (bx, by), carried = lay["base"]
+        for i in range(21):
+            q = np.array([bx, by]) + _landmark_vec(bf, i, mirror=True)
+            xs.append(q[0])
+            ys.append(q[1] + (max(0.0, float(path[:, 1].max())) * reach if carried else 0.0))
+    dy = min(0.0, hi_y - max(ys))
+    if min(ys) + dy < lo_y:
+        dy = lo_y - min(ys)
+    half = CARD_W / 2 - 10 - pad
+    dx = min(0.0, half - max(xs)) + max(0.0, -half - min(xs))
+    if dx or dy:
+        lay["spot"] = (lay["spot"][0] + dx, lay["spot"][1] + dy)
+        if lay["base"] is not None:
+            bf, (bx, by), carried = lay["base"]
+            lay["base"] = (bf, (bx + dx, by + dy), carried)
+        lay["shift"] = (dx, dy)
+
+
+_LAYOUTS: dict = {}
+
+
+def _layout(ws) -> dict:
+    if ws.sign_id not in _LAYOUTS:
+        _LAYOUTS[ws.sign_id] = sign_layout(ws)
+    return _LAYOUTS[ws.sign_id]
+
+
 def _item_frame(mode: str, word: str, t: float, signs: dict) -> HandFrame:
     if mode == "spell":
         steps = spelling(word)
@@ -609,28 +798,29 @@ def _item_frame(mode: str, word: str, t: float, signs: dict) -> HandFrame:
         prev = _pose(steps[i - 1], signs) if i > 0 else cur
         k = _smooth((t - i * LETTER_SECONDS) / LETTER_MORPH)
         feats = _lerp(prev, cur, k)
-        free = _rest_features()
-        ax, ay = PLACE_XY["face"]
+        sx, sy = PLACE_XY["face"]
+        v = _landmark_vec(cur, 9)
         return HandFrame(feats, (0.0, 0.0), steps[i] if steps[i] in ("J", "Z") else "", i, 0.0, 0, "face",
-                         (ax, ay), False, (free, (0.0, 0.0), (-PLACE_XY["rest"][0], PLACE_XY["rest"][1])))
+                         (float(sx - v[0]), float(sy - v[1])), False, _free_rest())
     ws = SIGN_WORDS[word]
-    start = handshape_features(*ws.start)
-    end = handshape_features(*ws.end) if ws.end else start
-    path = np.asarray(ws.path, dtype=np.float32)
+    lay = _layout(ws)
     travel = _sign_travel(ws)
     raw = (t - SIGN_LEAD) / travel
     u = _smooth(raw)                                          # ease in/out of the whole motion
-    pos = _spline(path, u)
-    feats = _lerp(start, end, _smooth(raw))
+    pos = _spline(lay["path"], u)
+    feats = _lerp(lay["start"], lay["end"], _smooth(raw))
     place = ws.place if ws.place in PLACE_XY else "space"
-    ax, ay = PLACE_XY[place]
-    two = "both" in (ws.how or "").lower()
-    if two:
-        other = (feats, (-float(pos[0]), float(pos[1])), (-ax, ay))
+    v = _landmark_vec(feats, lay["contact"])
+    ax, ay = float(lay["spot"][0] - v[0]), float(lay["spot"][1] - v[1])
+    off = (float(pos[0]), float(pos[1]))
+    if lay["base"] is not None:
+        bf, (bx, by), carried = lay["base"]
+        other = (bf, off if carried else (0.0, 0.0), (bx, by))
+    elif lay["two"]:
+        other = (feats, (-off[0], off[1]), (-ax, ay))
     else:
-        other = (_rest_features(), (0.0, 0.0), (-PLACE_XY["rest"][0], PLACE_XY["rest"][1]))
-    return HandFrame(feats, (float(pos[0]), float(pos[1])), "", 0, 0.0, 0, place, (ax, ay), two, other,
-                     moving=0.0 < raw < 1.0)
+        other = _free_rest()
+    return HandFrame(feats, off, "", 0, 0.0, 0, place, (ax, ay), lay["two"], other, moving=0.0 < raw < 1.0)
 
 
 def _blend(a: HandFrame, b: HandFrame, k: float, item: int) -> HandFrame:
@@ -677,9 +867,57 @@ def _state(items: list, t: float, signs: dict) -> HandFrame:
 TRAIL_POINTS, TRAIL_STEP = 10, 0.07
 
 
+def arm_joints(wrist, side: float, palm: float = PALM, card_w: float = 560.0, bob: float = 0.0,
+               along=None) -> tuple:
+    """(shoulder, elbow) for an arm reaching ``wrist`` (card px), posed like a signer's.
+
+    The forearm carries on from the hand (``along``: the hand's knuckles-to-wrist direction), bending
+    down toward the ground, so the wrist stays fairly straight - a palm-up hand held out in front has
+    its forearm coming in from below, not hanging at a right angle. The elbow then stays low (below
+    the shoulder) and close to the body's side. ``side``: +1 the signing (viewer's right) arm, -1 the other."""
+    sx, sy = BODY["shoulder"]
+    shoulder = np.array([card_w / 2 + side * (sx - SHOULDER_IN), sy - SHOULDER_UP + bob], np.float32)
+    wr = np.asarray(wrist, np.float32)
+    down = np.array([side * 0.2, 1.0], np.float32)
+    down /= float(np.hypot(*down))
+    length, longest = FOREARM, FOREARM_MAX
+    if along is None:
+        d = down
+    else:
+        a = np.asarray(along, np.float32)
+        a = a / max(float(np.hypot(*a)), 1e-6)
+        if a[1] < -0.2:                       # the hand points down (wrist above it): the arm still hangs
+            a = np.array([a[0], 0.0], np.float32)
+        # a hand held flat (fingers sideways) has its forearm pointing at the viewer: seen from the
+        # front it is short and drops to the elbow, rather than jutting out sideways
+        upright = float(np.clip(a[1], 0.0, 1.0))
+        follow = FOREARM_FOLLOW * (FLAT_FOLLOW + (1 - FLAT_FOLLOW) * upright)
+        d = follow * a + (1 - follow) * down
+        d /= max(float(np.hypot(*d)), 1e-6)
+        length *= FLAT_SHORT + (1 - FLAT_SHORT) * upright
+        longest *= FLAT_SHORT + (1 - FLAT_SHORT) * upright
+    elbow = wr + d * length * palm
+    # the elbow stays by the body's side: the forearm, not the upper arm, crosses to the chin / chest
+    side_x = shoulder[0] + side * ELBOW_OUT * palm
+    elbow[0] = side_x + ELBOW_FOLLOW * (elbow[0] - side_x)
+    elbow[1] = max(elbow[1], shoulder[1] + ELBOW_BELOW_SHOULDER * palm)
+    reach = ELBOW_REACH * palm                # never far out from (or across) the body
+    elbow[0] = float(np.clip(elbow[0], shoulder[0] - reach, shoulder[0] + reach))
+    v = elbow - wr                            # a forearm no longer than a forearm: a raised hand lifts
+    n = float(np.hypot(*v))                   # the elbow too (FATHER at the forehead)
+    if n > longest * palm:
+        elbow = wr + v / n * longest * palm
+        elbow[1] = max(elbow[1], shoulder[1] + ELBOW_HIGHEST * palm)
+        usual = shoulder[1] + ELBOW_BELOW_SHOULDER * palm
+        lift = (usual - elbow[1]) / max(usual - shoulder[1], 1e-3)   # 0 = hanging .. 1 = shoulder height
+        elbow[0] += side * ELBOW_LIFT_OUT * palm * float(np.clip(lift, 0.0, 1.2))   # a raised elbow swings out
+    return shoulder, elbow.astype(np.float32)
+
+
 def _palm_xy(f: HandFrame) -> tuple:
     """Where the palm is (logical px from the card's centre-x / top): used for the motion trail."""
-    return (f.anchor[0] + f.offset[0] * PALM * MOTION, f.anchor[1] + f.offset[1] * PALM * MOTION - 0.4 * PALM)
+    v = _landmark_vec(f.features, 9)
+    return (f.anchor[0] + f.offset[0] * PALM * MOTION + v[0], f.anchor[1] + f.offset[1] * PALM * MOTION + v[1])
 
 
 def animate(turn: Turn, t: float, signs: dict, loop=True) -> HandFrame | None:
@@ -757,11 +995,20 @@ class FriendSession:
         self._result = None
         self._queued: dict | None = None
         self._ready_at = 0.0
+        self.voice = None                                # asl.voice.Voice: reads the friend's lines aloud
+        self.free = False                                # free signing (chat AI only): sign anything, AI guesses
+        self.transcript: list[dict] = []                 # free signing: {"kind": sign|spell, "text", "alts"}
+        self._letter = None                              # free signing: (letter, since) being held
+        self._letter_done = None                         # the letter just added (re-arms when the hand changes)
+        self._hand_gone = None                           # when your hand left the camera
+        self._letter_at = -1e9                           # when the last letter was added
 
     # -- chat log
     def say(self, who, text, sign=False):
         self.log.append(Msg(who, text, sign))
         del self.log[:-80]
+        if who == "friend" and not sign and self.voice is not None:
+            self.voice.say(text)
 
     @property
     def brain_label(self) -> str:
@@ -793,6 +1040,8 @@ class FriendSession:
             return
         self.thinking = True
         self._ready_at = now + THINK_MIN
+        if getattr(self.brain, "is_llm", False):
+            self.brain.free = self.free
         self.convo.append({"role": "user", "content": ClaudeBrain.event_text(event)})
         convo = [dict(m) for m in self.convo]
         if self.threaded:
@@ -819,6 +1068,7 @@ class FriendSession:
     def skip(self, now: float):
         if self.turn is None or self.phase == "idle":
             return
+        self.transcript = []
         word = self.turn.word
         self.say("you", f"*skipped ({' / '.join(self.turn.words())})*", sign=True)
         self.streak = 0
@@ -850,7 +1100,7 @@ class FriendSession:
 
     def vision_targets(self):
         """(primary, extras): the word-sign ids the camera thread should watch for right now."""
-        if self.phase != "turn":
+        if self.phase != "turn" or self.listening_free():
             return None, ()
         ids = []
         for _, sp in self.spellers:
@@ -904,6 +1154,9 @@ class FriendSession:
             return
         if self.phase != "turn":
             return
+        if self.listening_free():
+            self._update_free(snap, dyn_events, now)
+            return
         for opt, sp in list(self.spellers):
             if sp.update(snap, dyn_events, now):
                 sp.advance(now)
@@ -913,6 +1166,108 @@ class FriendSession:
         if not self.hinted and now - self.turn_at > HINT_AFTER:
             self.hinted = True
             self.say("note", self._hint())
+
+    # -- free signing: you sign whatever you like, the chat AI guesses what you meant
+    def listening_free(self) -> bool:
+        return (self.free and self.phase == "turn" and self.turn is not None
+                and getattr(self.brain, "is_llm", False))
+
+    def free_text(self) -> str:
+        """What you've signed so far, e.g. ``HELLO NAME N-O-A-H``."""
+        return " ".join("-".join(t["text"]) if t["kind"] == "spell" else t["text"] for t in self.transcript)
+
+    def add_sign(self, word: str, alts=()):
+        if len(self.transcript) < FREE_MAX:
+            self.transcript.append({"kind": "sign", "text": word, "alts": tuple(alts)})
+
+    def spelling(self, now: float) -> bool:
+        """Part-way through a fingerspelled word: the camera then ignores small word signs."""
+        return (self.listening_free() and bool(self.transcript) and self.transcript[-1]["kind"] == "spell"
+                and now - self._letter_at < FREE_SPELLING)
+
+    def add_letter(self, letter: str, now: float | None = None):
+        last = self.transcript[-1] if self.transcript else None
+        gap = now is not None and now - self._letter_at > FREE_WORD_GAP
+        if now is not None:
+            self._letter_at = now
+        if last is not None and last["kind"] == "spell" and not gap:
+            last["text"] += letter
+        elif len(self.transcript) < FREE_MAX:
+            self.transcript.append({"kind": "spell", "text": letter, "alts": ()})
+
+    def undo(self):
+        """Erase the last thing you signed (one letter of a spelled word at a time)."""
+        if not self.transcript:
+            return
+        last = self.transcript[-1]
+        if last["kind"] == "spell" and len(last["text"]) > 1:
+            last["text"] = last["text"][:-1]
+        else:
+            self.transcript.pop()
+        self._letter_done = None
+
+    def _update_free(self, snap, dyn_events, now: float):
+        free = (snap or {}).get("free") or {}
+        for ev in dyn_events:
+            if isinstance(ev, FreeSign):
+                if ev.letter == UNDO:
+                    self.undo()
+                else:
+                    self.add_sign(sign_display(ev.letter), [sign_display(a) for a in ev.alts])
+                self._letter = None
+            elif getattr(ev, "letter", None) in ("J", "Z"):
+                self.add_letter(ev.letter, now)
+                self._letter = None
+        hand = (snap or {}).get("hand")
+        pred = (snap or {}).get("pred")
+        label = getattr(pred, "label", None) if hand is not None else None
+        busy = free.get("undo", 0) > 0 or (
+            (free.get("moving") or free.get("pending")) and not self.spelling(now))
+        if label is None or busy or label in ("J", "Z") or not str(label).isalpha() or len(str(label)) != 1:
+            self._letter = None
+            if label is None:
+                self._letter_done = None
+        elif label != self._letter_done:
+            if self._letter is None or self._letter[0] != label:
+                self._letter = (label, now)
+            elif now - self._letter[1] >= FREE_LETTER_HOLD:
+                self.add_letter(label, now)
+                self._letter_done, self._letter = label, None
+        if hand is None:
+            if self._hand_gone is None:
+                self._hand_gone = now
+            if (self.transcript and not free.get("pending")
+                    and now - self._hand_gone >= FREE_SEND_AFTER):
+                self.send_free(now)
+        else:
+            self._hand_gone = None
+
+    def free_progress(self, now: float) -> tuple:
+        """(what, 0..1) for the progress bar: a letter being held, or hands-down counting to send."""
+        if self._letter is not None:
+            return f"letter {self._letter[0]}", min(1.0, (now - self._letter[1]) / FREE_LETTER_HOLD)
+        if self.transcript and self._hand_gone is not None:
+            return "sending", min(1.0, (now - self._hand_gone) / FREE_SEND_AFTER)
+        return "", 0.0
+
+    def send_free(self, now: float):
+        """Send what you signed to the chat AI, which guesses what you meant."""
+        if not self.transcript or not self.listening_free():
+            return
+        items = [dict(t) for t in self.transcript]
+        glosses = self.free_text()
+        self.say("you", f"*signed {glosses}*", sign=True)
+        self.signed += 1
+        self.streak += 1
+        self.best = max(self.best, self.streak)
+        self.happy_until = now + 1.2
+        plain = " ".join(t["text"] for t in items).lower()
+        event = {"type": "signed_free", "glosses": glosses, "text": plain,
+                 "alts": {t["text"]: list(t["alts"]) for t in items if t["alts"]},
+                 "seconds": now - self.turn_at}
+        self.transcript, self._letter, self._letter_done, self._hand_gone = [], None, None, None
+        self._end_turn()
+        self.request(event, now)
 
     def _hint(self) -> str:
         t = self.turn
@@ -973,6 +1328,7 @@ def wrap_text(text: str, max_w: float, scale=0.5, thickness=1, font=ui.FONT) -> 
 
 class FriendScreen:
     def __init__(self, session: FriendSession, theme=ui.DEFAULT_THEME):
+        self._bob = 0.0
         self.session = session
         self.theme = ui.use_theme(theme)
         self.ui = ui.UIManager(self.theme)
@@ -983,12 +1339,43 @@ class FriendScreen:
         self.sent = 0
         th = self.theme
         self.input = self.ui.add(ui.UITextInput(
-            "chat", "", (40, 644, 830, 48), placeholder="Type to your friend... (click here, Enter sends)",
+            "chat", "", (40, 644, 700, 48), placeholder="Type to your friend... (click here, Enter sends)",
             max_len=140, font_scale=0.6, on_submit=lambda b: self._queue(("send",))))
         self._button("send", "Send", (880, 644, 110, 48), ("send",), primary=True)
         self._button("replay", "Replay", (1000, 644, 120, 48), ("replay",), color=th.accent2)
         self._button("skip", "Skip", (1130, 644, 110, 48), ("skip",), color=th.warn)
         self._button("back", "Back", (40, 22, 110, 42), ("quit",), scale=0.55)
+        self.voice_btn = self._button("voice", self._voice_text(), (1090, 22, 150, 42), ("voice",), scale=0.55)
+        self.brain_btn = self._button("brain", self._brain_text(), (900, 22, 180, 42), ("brain",), scale=0.55)
+        session.free = config.FRIEND_FREE
+        self.free_btn = self._button("free", self._free_text(), (162, 22, 210, 42), ("free",), scale=0.55)
+        # "Connect Gemini" panel (opens from the Brain button when no key is saved yet)
+        self.key_panel = None                                  # {"msg": str, "busy": bool} while open
+        self._key_result = None                                # (ok, message, key) from the check thread
+        self.key_btns = [
+            self._button("key_page", "1. Get a free key", (330, 420, 250, 50), ("key_page",), color=th.accent2),
+            self._button("key_paste", "2. Paste key", (600, 420, 210, 50), ("key_paste",), primary=True),
+            self._button("key_cancel", "Cancel", (830, 420, 120, 50), ("key_cancel",))]
+        for btn in self.key_btns:
+            btn.visible = False
+        # Dictionary: the word signs, each with its Start ASL video and the friend signing it
+        self.dict_btn = self._button("dict", "Dictionary", (750, 644, 120, 48), ("dict",), scale=0.5)
+        self.dict_open = False
+        self.dict_word = None                                  # the word picked in the dictionary
+        self.demo = None                                       # (Turn, start): the friend signs a word for you
+        self.dict_btns = []
+        for i, word in enumerate(DICT_WORDS):
+            r, c = divmod(i, DICT_COLS)
+            self.dict_btns.append(self._button(f"dict_{word}", word.title(), self._dict_cell(r, c),
+                                               ("dict_word", word), scale=0.4))
+        self.dict_video = self._button("dict_video", "Start ASL video", (1068, 414, 160, 36), ("noop",),
+                                       color=th.accent2, scale=0.42)
+        self.dict_close = self._button("dict_close", "Close", (1150, 96, 80, 32), ("dict",), scale=0.42)
+        for btn in self._dict_widgets():
+            btn.visible = False
+        self.popup = startasl.VideoPopup() if startasl.available() else None
+        self.locate = None                                     # () -> (hwnd, view): where the window is on screen
+        self.video_state = "idle"
 
     # -- widgets
     def _queue(self, action):
@@ -1013,6 +1400,191 @@ class FriendScreen:
             hover_effects=ui.Effects(glow_color=col or th.accent, glow_radius=18, glow_intensity=0.9),
             on_click=lambda b: self._queue(action)))
 
+    def _voice_text(self) -> str:
+        return "Voice: on" if config.FRIEND_VOICE else "Voice: off"
+
+    def toggle_voice(self):
+        config.FRIEND_VOICE = not config.FRIEND_VOICE
+        config.save_user_settings()
+        v = self.session.voice
+        if v is not None:
+            v.enabled = config.FRIEND_VOICE
+            if not v.enabled:
+                v.stop()
+        self.voice_btn.text = self._voice_text()
+
+    # -- dictionary
+    @staticmethod
+    def _dict_cell(r, c):
+        return (DICT_RECT[0] + 12 + c * 97, DICT_RECT[1] + 48 + r * 29, 92, 25)
+
+    def _dict_widgets(self):
+        return self.dict_btns + [self.dict_video, self.dict_close]
+
+    def toggle_dictionary(self) -> None:
+        self.dict_open = not self.dict_open
+        keep = set(map(id, self._dict_widgets())) | {id(self.dict_btn)}
+        for w in self.ui.widgets:
+            if w in self.key_btns:
+                continue
+            w.visible = (id(w) in keep) if self.dict_open else (w not in self._dict_widgets())
+        self.dict_btn.text = "Back to chat" if self.dict_open else "Dictionary"
+        self.dict_video.visible = self.dict_open and self.dict_word is not None \
+            and startasl.video_id(SIGN_WORDS[self.dict_word].sign_id) is not None and self.popup is not None
+        self.input.focus = False
+
+    def pick_word(self, word: str, now: float) -> None:
+        """Pick a word in the dictionary: the friend signs it, its Start ASL video is ready to hover."""
+        self.dict_word = word
+        self.demo = (Turn("", "sign", word), now)
+        self.dict_video.visible = (self.popup is not None
+                                   and startasl.video_id(SIGN_WORDS[word].sign_id) is not None)
+        for b in self.dict_btns:
+            b.toggle, b.on = True, b.id == f"dict_{word}"
+
+    def _video(self, now) -> None:
+        """Start ASL pop-up: plays the picked word's clip while the video tile is hovered."""
+        if self.popup is None:
+            return
+        sign = SIGN_WORDS[self.dict_word].sign_id if (self.dict_open and self.dict_word) else None
+        tile, hwnd = None, None
+        if sign is not None and self.locate is not None:
+            try:
+                hwnd, view = self.locate()
+            except Exception:  # noqa: BLE001 - window gone / not ready
+                hwnd, view = None, None
+            tile = startasl.to_screen(self.dict_video.rect, view, (W, H))
+        self.video_state = self.popup.update(sign if tile else None, tile, hwnd, now)
+
+    def _draw_dictionary(self, canvas) -> None:
+        th = self.theme
+        self._card(canvas, DICT_RECT)
+        x, y, w, h = DICT_RECT
+        ui.draw_text(canvas, f"Dictionary - {len(DICT_WORDS)} signs", (x + 18, y + 24), scale=0.62, thickness=2,
+                     font=ui.FONT_BOLD, anchor="midleft", color=th.ink if th.light else th.accent, shadow=False)
+        word = self.dict_word
+        if word is None:
+            msg = "Click a word: your friend signs it." + (" Then hover 'Start ASL video' to watch a real signer."
+                                                           if self.popup is not None else "")
+            ui.draw_text(canvas, msg, (x + 18, y + h - 34), scale=0.44, anchor="midleft",
+                         color=th.text, shadow=False, max_width=w - 36)
+            return
+        ws = SIGN_WORDS[word]
+        lines = wrap_text(f"{word}: {ws.how}", 400 if self.dict_video.visible else 560, 0.44)[:2]
+        for i, line in enumerate(lines):
+            ui.draw_text(canvas, line, (x + 18, y + h - 46 + i * 22), scale=0.44, anchor="midleft",
+                         color=th.text, shadow=False)
+        if self.popup is not None and startasl.video_id(ws.sign_id) is None:
+            ui.draw_text(canvas, "(no Start ASL video for this one)", (x + w - 18, y + h - 24), scale=0.4,
+                         anchor="midright", color=th.muted, shadow=False)
+        elif self.video_state != "idle":
+            ui.draw_text(canvas, "loading..." if self.video_state == "loading" else "playing",
+                         (x + w - 18, y + h - 64), scale=0.38, anchor="midright", color=th.muted, shadow=False)
+
+    # -- signing: free (anything, the AI guesses) <-> pick (one of the offered answers)
+    def _free_text(self) -> str:
+        return "Signing: Free" if config.FRIEND_FREE else "Signing: Pick"
+
+    def toggle_free(self) -> None:
+        s = self.session
+        config.FRIEND_FREE = s.free = not config.FRIEND_FREE
+        config.save_user_settings()
+        s.transcript = []
+        self.free_btn.text = self._free_text()
+        if not s.free:
+            s.say("note", "Pick mode: answer with one of the words shown.")
+        elif getattr(s.brain, "is_llm", False):
+            s.say("note", "Free signing: sign anything, hands down to send, thumbs down erases.")
+        else:
+            s.say("note", "Free signing needs the Gemini brain: click Brain to switch it on.")
+
+    # -- brain: scripted <-> Gemini
+    def _brain_text(self) -> str:
+        return "Brain: Gemini" if isinstance(self.session.brain, GeminiBrain) else "Brain: Scripted"
+
+    def set_brain(self, kind: str, key: str | None = None) -> None:
+        s = self.session
+        config.FRIEND_BRAIN = kind
+        config.save_user_settings()
+        s.brain = make_brain(s.name, s.signs, kind)
+        if kind == "gemini" and s.voice is not None:
+            s.voice.use_cloud(key or gemini.find_key())
+        s.say("note", "Gemini is chatting now: ask it anything!" if kind == "gemini"
+              else "Back to the scripted chat.")
+        self.brain_btn.text = self._brain_text()
+
+    def toggle_brain(self) -> None:
+        if isinstance(self.session.brain, GeminiBrain):
+            self.set_brain("scripted")
+        elif gemini.find_key():
+            self.set_brain("gemini")
+        else:
+            self.open_key_panel()
+
+    def open_key_panel(self) -> None:
+        self.key_panel = {"msg": "", "busy": False}
+        for w in self.ui.widgets:
+            w.visible = w in self.key_btns
+        self.input.focus = False
+
+    def close_key_panel(self) -> None:
+        self.key_panel = None
+        for w in self.ui.widgets:
+            w.visible = w not in self.key_btns and w not in self._dict_widgets()
+        self.dict_open = False
+        self.dict_btn.text = "Dictionary"
+
+    def paste_key(self, text: str | None = None) -> None:
+        """Check the key from the clipboard (or ``text``) on a background thread."""
+        panel = self.key_panel
+        if panel is None or panel["busy"]:
+            return
+        raw = gemini.clipboard_text() if text is None else text
+        if not gemini.looks_like_key(raw):
+            panel["msg"] = "No key on the clipboard yet: copy it in AI Studio first, then click Paste key."
+            return
+        key = gemini.clean_key(raw)
+        panel.update(busy=True, msg=f"Checking {gemini.masked(key)} ...")
+
+        def check():
+            ok, msg = gemini.check_key(key)
+            self._key_result = (ok, msg, key)
+        threading.Thread(target=check, daemon=True, name="gemini-key").start()
+
+    def poll_key(self) -> None:
+        res, self._key_result = self._key_result, None
+        if res is None or self.key_panel is None:
+            return
+        ok, msg, key = res
+        self.key_panel["busy"] = False
+        if not ok:
+            self.key_panel["msg"] = f"That key didn't work ({msg}). Copy it again and retry."
+            return
+        gemini.save_key(key)
+        self.close_key_panel()
+        self.set_brain("gemini", key)
+
+    def _draw_key_panel(self, canvas) -> None:
+        th = self.theme
+        canvas[:] = (canvas.astype(np.float32) * 0.55).astype(np.uint8)          # dim the screen behind
+        rect = (300, 150, 680, 340)
+        self._card(canvas, rect)
+        x, y = rect[0] + 34, rect[1] + 46
+        col = th.text
+        ui.draw_text(canvas, "Connect Gemini (free)", (x, y), scale=0.85, thickness=2, font=ui.FONT_BOLD,
+                     anchor="midleft", color=th.ink if th.light else th.accent, shadow=False)
+        lines = ["1. Click 'Get a free key': Google AI Studio opens in your browser.",
+                 "    Sign in, click 'Create API key', then copy the key.",
+                 "2. Come back here and click 'Paste key' (or press Ctrl+V).",
+                 "The key stays on this PC (.gemini_api_key, never committed to git)."]
+        for i, line in enumerate(lines):
+            ui.draw_text(canvas, line, (x, y + 48 + 30 * i), scale=0.5, anchor="midleft", color=col, shadow=False)
+        msg = self.key_panel.get("msg") if self.key_panel else ""
+        if msg:
+            ui.draw_text(canvas, msg, (x, y + 48 + 30 * len(lines) + 8), scale=0.48, thickness=2,
+                         anchor="midleft", color=th.warn if not msg.startswith("Checking") else col,
+                         shadow=False, max_width=rect[2] - 60)
+
     def attach(self, window: str):
         self.ui.attach(window)
 
@@ -1020,10 +1592,22 @@ class FriendScreen:
     def handle_key(self, key: int) -> None:
         if key == -1:
             return
+        if self.key_panel is not None:                    # Connect Gemini panel: Ctrl+V pastes, ESC closes
+            k = key & 0xFF if key <= 0xFF else -1
+            if k == 22:
+                self.paste_key()
+            elif k == 27:
+                self.close_key_panel()
+            return
         if self.ui.handle_key(key):
             return
-        if key <= 0xFF and (key & 0xFF) == 27:            # ESC: back to the menu
-            self.quit = True
+        if key <= 0xFF and (key & 0xFF) == 27:            # ESC: close the dictionary / back to the menu
+            if self.dict_open:
+                self.toggle_dictionary()
+            else:
+                self.quit = True
+        elif key <= 0xFF and (key & 0xFF) == 8 and self.session.listening_free():
+            self.session.undo()                           # Backspace: erase the last sign you made
 
     def run_pending(self, now: float):
         action, self.pending = self.pending, None
@@ -1034,11 +1618,31 @@ class FriendScreen:
             text = self.input.text
             self.input.text = ""
             self.input.focus = True                       # keep typing
-            s.submit_text(text, now)
+            if not text.strip() and s.transcript:
+                s.send_free(now)                          # empty box: send what you signed
+            else:
+                s.submit_text(text, now)
         elif action[0] == "replay":
             s.replay(now)
         elif action[0] == "skip":
             s.skip(now)
+        elif action[0] == "voice":
+            self.toggle_voice()
+        elif action[0] == "brain":
+            self.toggle_brain()
+        elif action[0] == "free":
+            self.toggle_free()
+        elif action[0] == "dict":
+            self.toggle_dictionary()
+        elif action[0] == "dict_word":
+            self.pick_word(action[1], now)
+        elif action[0] == "key_page":
+            import webbrowser
+            webbrowser.open(gemini.KEY_PAGE)
+        elif action[0] == "key_paste":
+            self.paste_key()
+        elif action[0] == "key_cancel":
+            self.close_key_panel()
         elif action[0] == "quit":
             self.quit = True
 
@@ -1069,12 +1673,19 @@ class FriendScreen:
         # header
         ui.draw_text(canvas, "Digital Friend", (W / 2, 44), scale=1.0, thickness=3, font=ui.FONT_BOLD,
                      anchor="center", color=th.accent if not th.light else th.ink)
-        ui.draw_text(canvas, f"Chatting with: {s.brain_label}", (W / 2, 78), scale=0.45, anchor="center",
+        heard = f"   |   Voice: {s.voice.engine}" if s.voice is not None and config.FRIEND_VOICE else ""
+        ui.draw_text(canvas, f"Chatting with: {s.brain_label}{heard}", (W / 2, 78), scale=0.45, anchor="center",
                      color=th.text if th.light else th.muted, shadow=False)
+        self.poll_key()
         self._draw_friend(canvas, now)
         self._draw_camera(canvas, snap, error, now)
         self._draw_status(canvas, snap, now)
+        if self.dict_open:
+            self._draw_dictionary(canvas)
         self._draw_chat(canvas, now)
+        self._video(now)
+        if self.key_panel is not None:
+            self._draw_key_panel(canvas)
         self.ui.draw(canvas, now)
 
     HAND_PLACE = PLACE_XY                                     # kept: where each kind of sign is made
@@ -1082,15 +1693,99 @@ class FriendScreen:
     PINK = "#E8688A"
 
     def _hand(self, canvas, features, rect, anchor, offset, palm, *, letter="", mirror=False):
-        """One floating hand: ``anchor`` = wrist rest position (logical px), ``offset`` in hand-lengths."""
+        """One hand and its arm: ``anchor`` = wrist rest position (logical px), ``offset`` in hand-lengths.
+        The arm runs from the friend's shoulder; hands below the card are simply cut off (arms down)."""
         x, y, w, h = rect
+        th = self.theme
         sprite, wrist = render_hand(features, ui.px(palm), mirror=mirror, letter=letter,
-                                    fill=(255, 255, 255), ink=self.HAND_INK, fill_alpha=0.94, line_alpha=1.0)
-        bx = min(x + w - 60, max(x + 60, anchor[0] + offset[0] * palm * MOTION))
-        by = min(y + h - 6, max(y + 150, anchor[1] + offset[1] * palm * MOTION))
-        X, Y = ui.px(x), ui.px(y)                              # hands never leave the card
+                                    fill=ui.parse_color(th.panel), ink=ui.parse_color(th.ink if th.light else th.text),
+                                    fill_alpha=1.0, line_alpha=1.0)
+        bx = anchor[0] + offset[0] * palm * MOTION
+        by = anchor[1] + offset[1] * palm * MOTION
+        X, Y = ui.px(x), ui.px(y)
         view = canvas[Y:Y + ui.px(h), X:X + ui.px(w)]
+        self._arm(view, features, (bx - x, by - y), rect, palm, mirror)
         blit_rgba(view, sprite, ui.px(bx) - int(wrist[0]) - X, ui.px(by) - int(wrist[1]) - Y)
+
+    def _arm(self, view, features, wrist, rect, palm, mirror):
+        """Sleeve + forearm from the shoulder to ``wrist`` (logical px inside the card)."""
+        th = self.theme
+        x, y, w, h = rect
+        side = -1.0 if mirror else 1.0
+        wr = np.array(wrist, np.float32)
+        f = np.asarray(features, np.float32).reshape(21, 3)
+        stub = f[0, :2] - f[9, :2]
+        if mirror:
+            stub[0] = -stub[0]
+        stub /= max(float(np.hypot(*stub)), 1e-6)
+        # the drawn hand's wrist (asl.handart) runs from 0.22 palm-widths on the thumb side to 0.42 on
+        # the little-finger side, so the forearm is centred there and just as wide (a turned hand is
+        # narrower): the arm then meets the hand without a step or a thin neck
+        across = np.array([-stub[1], stub[0]], np.float32)
+        pinky = (f[17, :2] - f[5, :2]) * (palm / max(palm_length(f), 1e-6))
+        if mirror:
+            pinky[0] = -pinky[0]
+        if float(np.dot(across, pinky)) < 0:
+            across = -across
+        pw = float(np.hypot(*pinky))
+        wrist_w = float(np.clip(0.64 * pw + 0.06 * palm, WRIST_MIN * palm, WRIST_MAX * palm))
+        wr = wr + stub * 0.5 * palm + across * 0.1 * pw       # the middle of the hand's own wrist stub
+        shoulder, elbow = arm_joints(wr, side, palm, w, self._bob, along=stub)
+        # a hand resting by the friend's side has no arm drawn (the body's outline is the arm); the arm
+        # fades in as the hand comes up into the picture, so no second pair of limbs hangs at the sides
+        fade = min(1.0, max(0.0, (h + 110 - wrist[1]) / 110.0))
+        if fade <= 0.0:
+            return
+        k = ui.px(w) / float(w)                                   # exact render scale (px() rounds)
+        line_w = max(2, int(ui.px(2.6)))
+        out = view if fade >= 1.0 else view.copy()
+
+        def capsule(a, b, width, fill, ink):
+            p0, p1 = (int(a[0] * k), int(a[1] * k)), (int(b[0] * k), int(b[1] * k))
+            cv2.line(out, p0, p1, ink, int(width * k) + 2 * line_w, cv2.LINE_AA)
+            cv2.line(out, p0, p1, fill, int(width * k), cv2.LINE_AA)
+
+        def sleeve(a, b, width, fill, ink):
+            """Open at the shoulder (it grows out of the body, no seam), rounded at the elbow."""
+            a, b = np.asarray(a, np.float32) * k, np.asarray(b, np.float32) * k
+            d = b - a
+            n = float(np.hypot(*d))
+            if n < 1e-3:
+                return
+            perp = np.array([-d[1], d[0]], np.float32) / n * (width * k / 2)
+            end = (int(b[0]), int(b[1]))
+            cv2.circle(out, end, int(width * k / 2) + line_w, ink, -1, cv2.LINE_AA)
+            cv2.circle(out, end, int(width * k / 2), fill, -1, cv2.LINE_AA)
+            quad = np.array([a + perp, b + perp, b - perp, a - perp], np.int32)
+            cv2.fillConvexPoly(out, quad, fill, cv2.LINE_AA)
+            for side_ in (perp, -perp):
+                p0, p1 = a + side_, b + side_
+                cv2.line(out, (int(p0[0]), int(p0[1])), (int(p1[0]), int(p1[1])), ink, line_w, cv2.LINE_AA)
+
+        def limb(a, b, wa, wb, fill, ink):
+            """A tapered segment, ``wa`` wide at ``a`` and ``wb`` at ``b``, both ends rounded."""
+            a, b = np.asarray(a, np.float32) * k, np.asarray(b, np.float32) * k
+            d = b - a
+            n = float(np.hypot(*d))
+            if n < 1e-3:
+                return
+            u = np.array([-d[1], d[0]], np.float32) / n
+            ra, rb = wa * k / 2, wb * k / 2
+            for c, r in ((a, ra), (b, rb)):
+                cv2.circle(out, (int(c[0]), int(c[1])), int(r) + line_w, ink, -1, cv2.LINE_AA)
+            quad = np.array([a + u * (ra + line_w), b + u * (rb + line_w),
+                             b - u * (rb + line_w), a - u * (ra + line_w)], np.int32)
+            cv2.fillConvexPoly(out, quad, ink, cv2.LINE_AA)
+            for c, r in ((a, ra), (b, rb)):
+                cv2.circle(out, (int(c[0]), int(c[1])), int(r), fill, -1, cv2.LINE_AA)
+            quad = np.array([a + u * ra, b + u * rb, b - u * rb, a - u * ra], np.int32)
+            cv2.fillConvexPoly(out, quad, fill, cv2.LINE_AA)
+
+        ink, fill = ui.parse_color(th.ink if th.light else th.text), ui.parse_color(th.panel)
+        sleeve(shoulder, elbow, 0.58 * palm, fill, ink)                                           # upper arm
+        limb(elbow, wr, max(ARM_ELBOW_W * palm, wrist_w + 0.1 * palm), wrist_w, fill, ink)          # forearm
+        if out is not view:
+            view[:] = (view.astype(np.float32) * (1 - fade) + out.astype(np.float32) * fade).astype(np.uint8)
 
     def _draw_friend(self, canvas, now):
         th, s = self.theme, self.session
@@ -1098,25 +1793,30 @@ class FriendScreen:
         self._card(canvas, rect)
         x, y, w, h = rect
         frame = s.hand_frame(now) if s.phase == "watch" or s.phase == "turn" else None
+        if self.demo is not None:                             # a word picked in the dictionary
+            turn, t0 = self.demo
+            if now - t0 < animation_length(turn) + 0.6:
+                frame = animate(turn, now - t0, s.signs, loop=False) or _rest_frame()
+            else:
+                self.demo = None
         gaze = None
         if frame is not None and s.phase == "watch":
             gaze = (0.35 + 0.5 * max(-1.0, min(1.0, frame.offset[0])), 0.55)
         look = av.mood_look(s.mood(now), now, gaze)
+        if frame is not None and frame.place != "rest":       # hold the head still so contacts line up
+            look = replace(look, tilt=look.tilt * 0.15, lean=look.lean * 0.15)
         av.draw_avatar(canvas, rect, look, ink=th.ink if th.light else th.text, fill=th.panel,
-                       accent=self.PINK, custom=av.load_custom())
+                       accent=self.PINK, custom=av.load_custom(), **FIGURE)
         cx = x + w / 2
-        bob = look.bob * 0.6
-        bounce = 5 * math.sin(now * 1.9)                      # the resting hands float a little
+        bob = look.bob * FIGURE["scale"]
+        self._bob = bob
         if frame is None:
             frame = _rest_frame()
-        resting = frame.place == "rest"
-        lift = bounce if resting else 0.0
+        fx, fy = frame.other[2]                               # the other hand first: the signing hand is in front
+        self._hand(canvas, frame.other[0], rect, (cx + fx, y + fy + bob), frame.other[1], PALM, mirror=True)
         ax, ay = frame.anchor
-        self._hand(canvas, frame.features, rect, (cx + ax, y + ay + bob + lift), frame.offset, PALM,
+        self._hand(canvas, frame.features, rect, (cx + ax, y + ay + bob), frame.offset, PALM,
                    letter=frame.letter)
-        fx, fy = frame.other[2]
-        self._hand(canvas, frame.other[0], rect, (cx + fx, y + fy + bob + (bounce if resting or not
-                   frame.two_handed else 0.0) * 0.8), frame.other[1], PALM, mirror=True)
         if frame.trail:
             self._draw_trail(canvas, rect, frame, bob)
         self._draw_banner(canvas, rect, frame, now)
@@ -1261,7 +1961,9 @@ class FriendScreen:
 
     def _draw_status(self, canvas, snap, now):
         th, s = self.theme, self.session
-        tgt = s.target()
+        if s.listening_free():
+            self._draw_free(canvas, snap, now)
+            return
         msg = {"watch": "Watch your friend sign - then answer.", "idle": "",
                "turn": ""}[s.phase]
         if s.phase == "turn" and s.turn is not None:
@@ -1286,6 +1988,43 @@ class FriendScreen:
                 line = wrap_text(f"{o.word}: {SIGN_WORDS[o.word].how}", 700, 0.44)[0]
                 ui.draw_text(canvas, line, (44, 424 + i * 21), scale=0.44, anchor="midleft",
                              color=th.text if th.light else th.muted, shadow=False, max_width=560)
+
+    def _draw_free(self, canvas, snap, now):
+        """Free signing: what you've signed so far, what the camera thinks you're signing, the bar."""
+        th, s = self.theme, self.session
+        free = (snap or {}).get("free") or {}
+        said = s.free_text()
+        live = ""
+        if free.get("undo", 0) > 0:
+            live = "erasing..."
+        elif free.get("best") and free.get("progress", 0) > 0.3:
+            live = f"{sign_display(free['best'])}?"
+        msg = "You: " + (said or "(sign anything)") + (f"   {live}" if live else "")
+        ui.draw_text(canvas, msg, (640, 432), scale=0.58, thickness=2, font=ui.FONT_BOLD, anchor="midleft",
+                     color=th.text if th.light else "#FFFFFF", shadow=False, max_width=600)
+        what, p = s.free_progress(now)
+        if free.get("undo", 0) > 0:
+            p, col = float(free["undo"]), th.warn
+        elif what == "sending":
+            col = th.accent2
+        else:
+            col = th.good
+            if not what:
+                p = float(free.get("progress", 0.0)) if free.get("best") else 0.0
+        bar = (640, 452, 600, 14)
+        ui.draw_shape(canvas, "rounded_rect", bar, th.panel_hi if not th.light else "#FFFFFF",
+                      outline=th.ink if th.light else None, outline_width=2, border_radius=7)
+        if p > 0.01:
+            ui.draw_shape(canvas, "rounded_rect", (bar[0], bar[1], max(14, bar[2] * min(1.0, p)), bar[3]),
+                          col, border_radius=7)
+        ideas = " / ".join(s.turn.words()) if s.turn is not None else ""
+        lines = ["Sign freely: word signs, or spell letter by letter (pause 3 s between words).",
+                 "Hands down 2 s (or Send) sends.  Thumbs down (or Backspace) erases."]
+        if ideas:
+            lines.append(f"Ideas: {ideas}")
+        for i, line in enumerate(lines):
+            ui.draw_text(canvas, line, (44, 416 + i * 21), scale=0.44, anchor="midleft",
+                         color=th.text if th.light else th.muted, shadow=False, max_width=580)
 
     def _draw_chat(self, canvas, now):
         th, s = self.theme, self.session
@@ -1325,11 +2064,17 @@ def run(*, name=None, camera_index=config.CAMERA_INDEX, theme=ui.DEFAULT_THEME, 
     brain = brain or make_brain(name, signs)
     worker = VisionWorker(camera_index, SignClassifier(), {k: s.min_confidence for k, s in signs.items()})
     worker.sign_refs = sign_refs(signs)
+    worker.free_signs = tuple(SIGN_WORDS[w].sign_id for w in usable_sign_words(signs))   # free signing
     worker.start()
     session = FriendSession(brain, signs, name=name)
+    voice = Voice()                                       # starts in the background (~2 s)
+    voice.enabled = config.FRIEND_VOICE
+    voice.use_cloud(gemini.find_key())                    # natural voice when a Gemini key is set
+    session.voice = voice
     screen = FriendScreen(session, theme)
     open_window(window, W, H)
     screen.attach(window)
+    screen.locate = lambda: (startasl.find_window(window), cv2.getWindowImageRect(window))
     canvas = ui.new_canvas(W, H)
     session.start(time.perf_counter())
     try:
@@ -1341,6 +2086,8 @@ def run(*, name=None, camera_index=config.CAMERA_INDEX, theme=ui.DEFAULT_THEME, 
             snap = worker.latest()
             session.update(snap, events, now)
             primary, extra = session.vision_targets()           # tell the vision thread what to watch for
+            worker.sign_free = session.listening_free()
+            worker.free_spelling = session.spelling(now)
             worker.trail_letter = None
             worker.sign_target = primary
             worker.sign_extra = extra
@@ -1353,6 +2100,9 @@ def run(*, name=None, camera_index=config.CAMERA_INDEX, theme=ui.DEFAULT_THEME, 
                 screen.closed = True
                 break
     finally:
+        voice.close()
+        if screen.popup is not None:
+            screen.popup.close()
         worker.stop()
         worker.join(timeout=2)
         if close_window:

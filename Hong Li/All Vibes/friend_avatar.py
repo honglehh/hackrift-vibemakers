@@ -263,10 +263,29 @@ def _rounded_mask(w, h, r):
     return m
 
 
-def draw_avatar(canvas: np.ndarray, rect, look: Look, *, ink, fill, accent, radius=22, custom=None) -> None:
+def body_points(scale: float = FIGURE_SCALE, top: float = 0.0) -> dict:
+    """Where things are on the drawn figure, as (x from the card's centre, y from the card's top) in
+    logical px, for a figure drawn with the same ``scale`` / ``top`` (no lean, bob or tilt).
+    x > 0 is the viewer's right: the friend signs like a mirror, so its signing hand is on that side."""
+    hy = top + 132                      # head centre
+    sh = hy + 94                        # shoulder line
+    pts = {
+        "forehead": (6, hy - 42), "temple": (44, hy - 30), "eyes": (0, hy - 4), "eye": (30, hy - 2), "ear": (60, hy + 8),
+        "cheek": (36, hy + 24), "mouth": (0, hy + 48), "mouth_side": (18, hy + 46), "chin": (0, hy + 68),
+        "spell": (118, hy + 50),        # beside the chin, in front of the shoulder: fingerspelling
+        "chest": (8, sh + 40), "cross": (-44, sh + 40), "space": (70, sh + 44), "base": (-6, sh + 78),
+        "pair": (34, sh + 70),          # two hands that meet in front of the chest
+        "front": (70, sh + 74),         # two hands held apart in front of the chest (WANT, PLAY)
+        "shoulder": (116, sh + 34), "rest": (172, sh + 322),
+    }
+    return {k: (dx * scale, fy * scale) for k, (dx, fy) in pts.items()}
+
+
+def draw_avatar(canvas: np.ndarray, rect, look: Look, *, ink, fill, accent, radius=22, custom=None,
+                scale: float = FIGURE_SCALE, top: float = 0.0) -> None:
     """Draw the friend inside ``rect`` (logical px, x y w h) of ``canvas`` (BGR, HiDPI-aware via ui.px).
     ``ink`` / ``fill`` / ``accent`` are colours in any ui_toolkit format. Nothing is drawn outside the
-    card's rounded corners."""
+    card's rounded corners. ``scale`` / ``top`` size and place the drawn character (see body_points)."""
     x, y, w, h = rect
     X, Y, Wp, Hp = ui.px(x), ui.px(y), ui.px(w), ui.px(h)
     k = Wp / float(w)
@@ -287,8 +306,8 @@ def draw_avatar(canvas: np.ndarray, rect, look: Look, *, ink, fill, accent, radi
             dst = roi[y0:y0 + hh, x0:x1].astype(np.float32)
             roi[y0:y0 + hh, x0:x1] = (dst * (1 - a) + sub[:hh, x0 - sx:x1 - sx, :3] * a).astype(np.uint8)
     else:
-        pen = _Pen(roi, k * FIGURE_SCALE, ink_c, fill_c, acc_c, hair=(52, 36, 34))
-        _draw_figure(pen, w / 2 / FIGURE_SCALE, 0, look)
+        pen = _Pen(roi, k * scale, ink_c, fill_c, acc_c, hair=(52, 36, 34))
+        _draw_figure(pen, w / 2 / scale, top, look)
     mask = _rounded_mask(Wp, Hp, max(1, int(radius * k)))[..., None].astype(np.float32) / 255.0
     base = canvas[Y:Y + Hp, X:X + Wp].astype(np.float32)
     canvas[Y:Y + Hp, X:X + Wp] = (base * (1 - mask) + roi.astype(np.float32) * mask).astype(np.uint8)

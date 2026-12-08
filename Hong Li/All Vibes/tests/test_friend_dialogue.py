@@ -10,16 +10,20 @@ import urllib.error
 from pathlib import Path
 from unittest import mock
 
+import cv2
 import numpy as np
 from types import SimpleNamespace
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import config  # noqa: E402
 import friend  # noqa: E402
+config.FRIEND_BRAIN = "auto"
+config.FRIEND_FREE = False                   # pick-an-answer signing unless a test says so                 # tests never follow your saved Brain choice
+from asl.wordsigns import handshape_features  # noqa: E402
 import friend_avatar as av  # noqa: E402
 import friend_script as sc  # noqa: E402
 import ui_toolkit as ui  # noqa: E402
-from asl import db  # noqa: E402
+from asl import db, gemini  # noqa: E402
 
 _conn = db.connect()
 SIGNS = db.load_signs(_conn)
@@ -293,11 +297,45 @@ class Providers(unittest.TestCase):
             with self.env(ANTHROPIC_API_KEY="a", FRIEND_PROVIDER="offline"):
                 self.assertIsInstance(friend.make_brain("T", SIGNS), friend.OfflineBrain)
 
-    def test_no_gemini_leftovers(self):
-        self.assertFalse(hasattr(friend, "GeminiBrain"))
+    def test_gemini_brain_only_with_a_key(self):
+        with self.env(), mock.patch.object(gemini, "KEY_FILE", Path("/nonexistent/gemini")),                 mock.patch.dict("os.environ", {"GEMINI_API_KEY": ""}):
+            self.assertIsInstance(friend.make_brain("T", SIGNS, "gemini"), friend.OfflineBrain)
+            with mock.patch.dict("os.environ", {"GEMINI_API_KEY": " AIza-test "}):
+                b = friend.make_brain("T", SIGNS, "gemini")
+                self.assertIsInstance(b, friend.GeminiBrain)
+                self.assertEqual(b.api_key, "AIza-test")
+                self.assertIsInstance(friend.make_brain("T", SIGNS, "scripted"), friend.OfflineBrain)
         root = Path(__file__).resolve().parents[1]
-        for name in ("friend.py", "friend_avatar.py", "README.md", ".gitignore"):
-            self.assertNotIn("gemini", (root / name).read_text(encoding="utf-8").lower(), name)
+        self.assertIn(".gemini_api_key", (root / ".gitignore").read_text(encoding="utf-8"))
+
+    def test_gemini_brain_sends_the_chat_and_reads_the_json_reply(self):
+        seen = {}
+        reply = {"say": "Hi Tze! How are you?", "ask": "How are you?",
+                 "expect": [{"mode": "sign", "word": "GOOD"}, {"mode": "sign", "word": "BAD"}]}
+
+        def opener(req, timeout=None):
+            seen["url"], seen["key"] = req.full_url, req.get_header("X-goog-api-key")
+            seen["body"] = json.loads(req.data.decode())
+            data = {"candidates": [{"content": {"parts": [{"text": json.dumps(reply)}]}}]}
+            return Response(data)
+
+        b = friend.GeminiBrain("AIza-k", signs=SIGNS, fallback=friend.OfflineBrain(SIGNS), opener=opener)
+        t = b.turn({"type": "start", "name": "Tze"})
+        self.assertIsNone(b.last_error)
+        self.assertEqual(t.say, "Hi Tze! How are you?")
+        self.assertIn(":generateContent", seen["url"])
+        self.assertEqual(seen["key"], "AIza-k")
+        self.assertEqual(seen["body"]["contents"][0]["role"], "user")
+        self.assertIn("ASL", seen["body"]["systemInstruction"]["parts"][0]["text"])
+        self.assertEqual(seen["body"]["generationConfig"]["responseMimeType"], "application/json")
+
+    def test_gemini_failure_falls_back_to_the_script(self):
+        def opener(req, timeout=None):
+            raise urllib.error.HTTPError(req.full_url, 429, "quota", None, None)
+        b = friend.GeminiBrain("k", signs=SIGNS, fallback=friend.OfflineBrain(SIGNS), opener=opener)
+        t = b.turn({"type": "start", "name": "Tze"})
+        self.assertTrue(t.say)
+        self.assertIn("429", b.last_error)
 
     def test_a_custom_brain_is_a_few_lines(self):
         class Echo(friend.LLMBrain):
@@ -368,13 +406,44 @@ class Phrases(unittest.TestCase):
         for w in both:
             f = friend.animate(friend.Turn("", "sign", w), friend.RAISE + 0.1, SIGNS)
             self.assertTrue(f.two_handed, w)
+            self.assertTrue(np.isfinite(f.other[0]).all())
+            if friend.SIGN_WORDS[w].sign_id in friend.BASE:
+                continue                                                    # a still base hand instead
             np.testing.assert_allclose(f.other[1][0], -f.offset[0], atol=1e-6)
             np.testing.assert_allclose(f.other[2][0], -f.anchor[0], atol=1e-6)
-            self.assertTrue(np.isfinite(f.other[0]).all())
-        one = [w for w, ws in friend.SIGN_WORDS.items() if "both" not in (ws.how or "").lower()][0]
+        one = [w for w, ws in friend.SIGN_WORDS.items()
+               if "both" not in (ws.how or "").lower() and not ws.two_handed][0]
         f = friend.animate(friend.Turn("", "sign", one), friend.RAISE + 0.1, SIGNS)
         self.assertFalse(f.two_handed)
-        np.testing.assert_allclose(f.other[0], friend._rest_features(), atol=1e-6)      # the free hand just floats
+        np.testing.assert_allclose(f.other[0], friend._rest_features(), atol=1e-6)      # the free hand rests
+
+    def test_signs_with_a_base_hand_hold_it_still_where_the_other_hand_lands(self):
+        for sid, (shape, orient, base_lm, dom_lm, carried) in friend.BASE.items():
+            word = sid.replace("-", " ")
+            ws = friend.SIGN_WORDS[word]
+            turn = friend.Turn("", "sign", word)
+            a = friend.animate(turn, friend.RAISE + friend.SIGN_LEAD + 0.2, SIGNS)
+            b = friend.animate(turn, friend.RAISE + friend.SIGN_LEAD + 0.9, SIGNS)
+            np.testing.assert_allclose(a.other[0], handshape_features(shape, orient), atol=1e-6)
+            self.assertEqual(a.other[2], b.other[2], sid)                    # the base itself stays put
+            if not carried:
+                self.assertEqual(a.other[1], (0.0, 0.0), sid)
+            else:
+                self.assertEqual(a.other[1], a.offset, sid)                  # HELP: both rise together
+            self.assertTrue(a.two_handed, sid)
+
+    def test_the_hand_touches_the_body_where_the_sign_is_made(self):
+        """The contact landmark (thumb for MOTHER/FATHER, fingertips for THANK YOU...) sits on the spot."""
+        for sid, spot in (("MOTHER", "chin"), ("FATHER", "forehead"), ("EAT", "mouth"), ("THANK-YOU", "chin"),
+                          ("HELLO", "temple"), ("DEAF", "ear")):
+            word = sid.replace("-", " ")
+            f = friend.animate(friend.Turn("", "sign", word), friend.RAISE + 0.1, SIGNS)   # before it moves
+            tip = np.array(f.anchor) + friend._landmark_vec(f.features, friend.CONTACT[sid])
+            tip += np.array(f.offset) * friend.PALM * friend.MOTION
+            np.testing.assert_allclose(tip, friend.BODY[spot], atol=1.0, err_msg=sid)
+        self.assertLess(friend.BODY["forehead"][1], friend.BODY["eyes"][1])
+        self.assertLess(friend.BODY["mouth"][1], friend.BODY["chin"][1])
+        self.assertLess(friend.BODY["chin"][1], friend.BODY["chest"][1])
 
     def test_the_free_hand_is_always_there(self):
         for turn in (friend.Turn("", "sign", "GOOD", ("HOW", "YOU")), friend.Turn("", "spell", "CAT")):
@@ -503,14 +572,77 @@ class SessionAndScreen(unittest.TestCase):
         screen.draw(canvas, snap, None, now)
         return canvas
 
-    def test_two_floating_hands_are_drawn_even_while_idle(self):
-        idle = self.draw(1.0)
+    def test_arms_hang_from_the_shoulders_with_the_elbow_low(self):
+        """Every sign, every moment: the elbow is below the wrist and not above the shoulder, stays near
+        the body's side (no elbows sticking out sideways), and the forearm is never longer than a forearm
+        (a hand raised to the forehead lifts the elbow instead)."""
+        for word in friend.SIGN_WORDS:
+            t = friend.Turn("", "sign", word)
+            length = friend.animation_length(t)
+            for frac in (0.3, 0.5, 0.7):
+                f = friend.animate(t, length * frac, SIGNS, loop=False)
+                if f is None or f.place == "rest":
+                    continue
+                wrist = (280 + f.anchor[0], f.anchor[1])
+                for along in (None, (0.0, 1.0), (1.0, 0.0)):
+                    shoulder, elbow = friend.arm_joints(wrist, 1.0, along=along)
+                    self.assertGreater(elbow[1], wrist[1], word)
+                    self.assertGreaterEqual(elbow[1], shoulder[1] + friend.ELBOW_HIGHEST * friend.PALM - 0.5, word)
+                    self.assertLess(abs(elbow[0] - shoulder[0]), 3.1 * friend.PALM, word)
+                    self.assertLessEqual(float(np.hypot(*(elbow - np.asarray(wrist)))),
+                                         (friend.FOREARM_MAX + 0.5) * friend.PALM, word)   # + the swing out
+
+    def test_a_sideways_hand_bends_its_forearm_down_not_out(self):
+        P = friend.PALM
+        wrist = (330.0, 230.0)
+        _, upright = friend.arm_joints(wrist, 1.0, P, along=(0.0, 1.0))
+        _, flat = friend.arm_joints(wrist, 1.0, P, along=(1.0, 0.0))
+        for elbow in (upright, flat):
+            self.assertGreater(elbow[1], wrist[1])                     # the elbow is below the hand
+        self.assertLess(np.hypot(*(flat - wrist)), (friend.FOREARM_MAX * friend.FLAT_SHORT + 0.3) * P)
+
+    def test_arms_line_up_with_the_hands_at_any_screen_scale(self):
+        """On a scaled screen (150%, 175% ...) the arm is drawn at the same place as the hand and body:
+        render at 100% and 175% and compare (an arm drawn at a rounded scale lands somewhere else)."""
+        class B:
+            is_llm, label, last_error = False, None, None
+
+        def card(scale, word, frac):
+            ui.set_render_scale(scale)
+            try:
+                s = friend.FriendSession(B(), SIGNS, threaded=False)
+                scr = friend.FriendScreen(s, "FESTIVAL")
+                t = friend.Turn("", "sign", word)
+                s.turn, s.phase, s.anim_at, s.phase_at = t, "watch", 0.0, 0.0
+                c = ui.new_canvas(1280, 720)
+                scr.draw(c, None, None, friend.animation_length(t) * frac)
+                x, y, w, h = (ui.px(v) for v in (40, 84, 560, 322))
+                g = cv2.cvtColor(c[y:y + h, x:x + w], cv2.COLOR_BGR2GRAY)
+                return cv2.resize(g, (140, 80), interpolation=cv2.INTER_AREA).astype(np.float32)
+            finally:
+                ui.set_render_scale(1.0)
+
+        for word in ("HELLO", "THANK YOU", "WANT"):
+            diff = np.abs(card(1.0, word, 0.6) - card(1.75, word, 0.6))
+            self.assertLess(float(np.percentile(diff, 99)), 80.0, word)   # ~60 when right, 100+ when off
+
+    def test_hands_rest_below_the_card_while_idle_and_rise_with_arms_to_sign(self):
         x, y, w, h = (ui.px(v) for v in (40, 84, 560, 322))
-        card = idle[y:y + h, x:x + w].astype(int)
-        left, right = card[:, :w // 3], card[:, 2 * w // 3:]
-        white = lambda a: int(((a > 245).all(axis=2)).sum())               # noqa: E731 - hand fill is white
-        self.assertGreater(white(left), 800)
-        self.assertGreater(white(right), 800)
+        idle = self.draw(1.0)[y:y + h, x:x + w].astype(int)
+        base = friend.FriendScreen(self.s, "FESTIVAL")
+        canvas = ui.new_canvas(friend.W, friend.H)
+        base._card(canvas, (40, 84, 560, 322))
+        look = av.mood_look(self.s.mood(1.0), 1.0, None)
+        av.draw_avatar(canvas, (40, 84, 560, 322), look, ink=base.theme.ink, fill=base.theme.panel,
+                       accent=base.PINK, **friend.FIGURE)
+        body_only = canvas[y:y + h, x:x + w].astype(int)
+        changed = lambda a, b: int((np.abs(a - b).max(axis=2) > 40).sum())   # noqa: E731
+        self.assertLess(changed(idle, body_only), 600)                      # arms down: nothing extra drawn
+        self.s.start(0.0)
+        self.s.update(None, [], 1.0)
+        self.assertIsNotNone(self.s.hand_frame(1.0 + friend.RAISE + 0.3))
+        signing = self.draw(1.0 + friend.RAISE + 0.3)[y:y + h, x:x + w].astype(int)
+        self.assertGreater(changed(signing, body_only), 1500)               # hand + arm in view
 
     def test_the_signing_hand_goes_to_where_the_sign_is_made(self):
         self.s.start(0.0)

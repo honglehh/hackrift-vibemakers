@@ -20,11 +20,31 @@ python -m venv .venv
   - **Host a game** runs the server on your computer. Name the room, pick the match type, and choose how many bots fill empty seats and how good they are. You get a **room code**.
   - **Join a game:** type the host's room code (for example `R2M0-256A`).
   - **Just me + bots (offline):** the same setup screen as Host, but nothing goes on the network. Pick the match type, 1–9 bots and their difficulty, then **Start match**.
-- **Chat with your Digital Friend** is a short, friendly chat in sign language. A line-art friend (curly hair, glasses) asks you a short question in plain English. The question is shown above its head and it signs every word that has a sign with two floating hands, lighting up each word as it signs it (for example "How are you?"). Small words that ASL leaves out ("are", "do", "to") are shown but not signed, and long sentences scroll sideways. You then sign back **any one** of the answers shown (for example GOOD, BAD or FINE) on your camera. You can also type to it.
+- **Chat with your Digital Friend** is a short, friendly chat in sign language. A line-art friend (curly hair, glasses) asks you a short question in plain English. The question is shown above its head and it signs every word that has a sign with its own arms and hands, lighting up each word as it signs it (for example "How are you?"). Small words that ASL leaves out ("are", "do", "to") are shown but not signed, and long sentences scroll sideways. You then sign back **any one** of the answers shown (for example GOOD, BAD or FINE) on your camera. You can also type to it.
   - **It branches.** Every answer gets its own reaction and leads somewhere different: GOOD gets cheer and a question about your day, BAD gets sympathy and an offer to help, and so on. Each time you get a few different answers to choose from, and a fresh topic comes up when a thread ends, so no two chats go the same way.
   - Answers are a whole word sign or fingerspelled letter by letter, depending on Settings > **Words**. Some answers (TIRED, OK, MOM) have no sign, so they only show up when fingerspelling is allowed.
+  - **It talks.** The friend reads its lines aloud in a male voice, and the **Voice: on/off** button at the top right mutes it (the choice is saved). With a Gemini key (see below), it uses Gemini's natural-sounding voice. If that hits Google's free daily limit, or there's no key, it uses Windows' built-in *Microsoft Mark*, which needs nothing installed. The header shows which voice is speaking. The code is in `asl/voice.py`; replayed lines are cached, so Replay doesn't use up the free limit.
+  - **Brain: Scripted / Gemini.** The **Brain** button at the top switches between the built-in scripted chat (fixed questions, fixed answers) and Google Gemini, which chats freely but still offers 2-4 answers you can sign. If Gemini fails, that turn falls back to the script, and your choice is saved.
+    - **Give it your Gemini key (free):** click **Brain: Scripted**. A *Connect Gemini* panel opens.
+      1. Click **1. Get a free key**: <https://aistudio.google.com/apikey> opens in your browser. Sign in with a Google account, click **Create API key**, then copy the key (it starts with `AIza`).
+      2. Back in the game, click **2. Paste key** or press **Ctrl+V**. The game checks the key with Google, saves it and switches to Gemini.
+    - The key is saved only on your PC, in `.gemini_api_key` next to `main.py`. It's git-ignored, so it never gets committed.
+    - You can also set the `GEMINI_API_KEY` environment variable, or put the key on one line in that file yourself.
+    - To remove it, delete the file.
+    - Optional overrides: `GEMINI_MODEL` (default `gemini-flash-latest`), `GEMINI_TTS_MODEL` (default `gemini-3.8-flash-tts`) and `GEMINI_VOICE` (default `Achird`; others include `Charon`, `Puck` and `Orus`).
+    - What you type and the answers you sign are sent to Google while Gemini is on.
+  - **Free signing (with Gemini).** The **Signing: Free / Pick** button at the top left chooses how you answer. In **Free** mode you don't have to pick one of the offered words: sign whatever you like and Gemini works out what you meant.
+    - The camera listens for all 50 word signs at once, plus fingerspelled letters (hold a letter about 0.7 s to add it; letters in a row make one spelled word).
+    - While you're spelling (within 1.5 s of your last letter), only word signs that clearly move your hand count, so changing from one letter to the next isn't read as NO, YES or FRIEND. Finish the spelled word, pause a moment, then sign. A pause of about 3 s between letters starts a new spelled word.
+    - What it has read so far is shown above the chat, e.g. `You: HELLO NAME N-O-A-H`, with a live guess (`WANT?`) while you sign.
+    - **Thumbs down** (a fist, thumb pointing at the floor) held for about half a second erases the last sign, or the last letter of a spelled word. Keep holding it to erase more. **Backspace** does the same.
+    - **Put your hands down for 2 seconds** (or click **Send** with the text box empty) to send it. Gemini is told which signs were close calls, guesses what you meant and checks with you if it isn't sure.
+    - The offered words become "Ideas". **Pick** mode is the original answer-one-of-these game, and it's always used with the scripted brain.
+  - **Signs you can copy.** The hands are drawn in the same style as the face, on arms from the friend's shoulders, and touch the right spot on its body with the right part of the hand. MOTHER puts the thumb on the chin, FATHER the thumb on the forehead, EAT the fingertips on the lips, THANK YOU the fingertips on the chin, HELLO the index at the temple and DEAF the ear. In signs like SCHOOL, HELP, STOP, WORK, NAME, AGAIN and WHEN, the other hand is a still base (palm up, a fist or an index finger) and the signing hand lands on it. Symmetric signs (MORE, WANT, PLAY...) use two mirrored hands. A hand that isn't needed rests out of sight by the friend's side (no arm is drawn for it), and signs made in front of the body are kept wholly inside the picture. It signs like a mirror, so copy it with the same side as on screen. The spots, contact points and base hands are tables at the top of the hands section of `friend.py` (`SPOT`, `CONTACT`, `BASE`).
+  - **Dictionary.** The **Dictionary** button next to **Send** opens all 50 word signs. Click a word and the friend signs it. Hover the **Start ASL video** tile to play its clip from Start ASL (ME and I LOVE YOU have no clip). **Esc** or **Back to chat** closes it.
+  - The arms hang from the shoulders with the elbows kept by the friend's sides. The forearm follows the hand's direction and tapers to the wrist. For a hand raised high (FATHER at the forehead), the elbow lifts and swings out instead of stretching the forearm. The forearm starts at the middle of the drawn wrist and is just as wide, so arm and hand meet without a step. A hand held sideways (HOW, STOP, WHEN) has a shorter forearm that drops to the elbow, as seen from the front.
   - Works out of the box with the built-in script (`friend_script.py`: hello, how are you, hungry, school, family, friends...). Add your own topics there: each one is a few lines.
-  - Optional: for free-form AI chat, Claude can be plugged in (`ANTHROPIC_API_KEY`, or the key on one line in a git-ignored `.friend_api_key` file next to `main.py`). Without a key it just uses the scripted chat.
+  - Claude also still works: with an Anthropic key (`ANTHROPIC_API_KEY`, or a git-ignored `.friend_api_key` file) and the Brain setting left at its default, the friend uses Claude.
   - **Your own look:** drop a transparent PNG called `friend_avatar.png` next to `main.py` and it replaces the drawn character (it just bobs gently). A prompt for an image AI: *"Simple flat line-art character, front view, head and shoulders, curly dark hair, round glasses, light stubble, grey t-shirt, thick navy outline, white fill, plain transparent background, hands NOT visible, PNG."*
 - **Settings** has these options:
   - **Edit Layout** for the in-game screen;
@@ -35,6 +55,8 @@ python -m venv .venv
   - **Spell A-Z**: fingerspell each word letter by letter;
   - **ASL signs**: make the word's own ASL sign;
   - **Spell or sign**: fingerspell it letter by letter, or make its ASL sign to finish the whole word at once.
+    - The sign counts if the guided tracker follows it (shape, then place, then movement) **or** if the whole movement matches the sign's template closely (your own recordings first, if you made any). So a slightly-off start or a missed face doesn't make you spell.
+    - Once your hand takes the sign's starting shape or starts moving, the middle card switches from the letter to the sign, and a pink bar under the "or sign X" pill shows how far along it is.
 - **Your name** and the settings are saved to `user_settings.json`.
 
 Every mode runs in the one "Sign Off" window, with no extra windows opening or closing. You can still run `game.py` on its own for the trainer alone.
@@ -393,7 +415,9 @@ The suite needs no camera. It covers:
 - a real WebSocket match between two clients;
 - the HUD's spelling and targeting logic;
 - the menu screens, room codes, settings, text input and HiDPI scaling;
-- word signs: all 50 completed by the guided tracker from synthetic signing, place checks (FATHER only at the forehead), wrong movements rejected, the camera worker end to end with fake hand and face trackers, your recordings, the database upgrade, and spell / sign / both in Learn and in matches;
+- free signing: fingerspelled words not read as word signs, most of the 50 signs read right with every sign listened for at once, thumbs down erasing (and never mistaken for a sign), the transcript, letters, undo and hands-down send;
+- the Digital Friend: the Gemini brain, key check, natural voice and Connect Gemini panel (all with fake HTTP), hands touching the right body spots, base hands for SCHOOL / HELP / STOP..., hands resting out of view, the dictionary, and the voice (what is read aloud, the on/off button) with a fake speech process;
+- word signs: all 50 completed by the guided tracker from synthetic signing, place checks (FATHER only at the forehead), wrong movements rejected, the camera worker end to end with fake hand and face trackers, your recordings, the database upgrade, and spell / sign / both in Learn and in matches, the whole-movement match and the panel switching to the sign;
 - the Start ASL pop-up: every word sign's clip id, the local player page and its state, the warm off-screen window, hover / park / new-word / idle-close logic (with Edge and the cursor faked), and the tiles in Learn and the HUD.
 
 ## Project layout
