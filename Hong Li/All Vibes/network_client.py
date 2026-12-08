@@ -6,7 +6,7 @@ through lock-protected OVERWRITE slots:
 
   * outbound telemetry: ``update_telemetry(...)`` replaces the latest values;
     the network thread samples that slot ~12 times a second, shrinks the camera
-    frame to a 160x120 JPEG (quality 45, base64) and sends it. Old frames are
+    frame to a 256x192 JPEG (quality 65, base64) and sends it. Old frames are
     simply overwritten - never queued.
   * inbound room state: every server snapshot replaces the previous one;
     ``room()`` returns the newest (opponent thumbnails already decoded).
@@ -34,8 +34,8 @@ from collections import deque
 import cv2
 import numpy as np
 
-THUMB_SIZE = (160, 120)
-JPEG_QUALITY = 45
+THUMB_SIZE = (256, 192)      # opponent camera tiles (was 160x120, q45: blocky)
+JPEG_QUALITY = 65
 SEND_HZ = 12
 
 
@@ -299,16 +299,95 @@ def discover_servers(timeout=0.8, port=DISCOVERY_PORT, targets=None) -> list:
     return sorted(found.values(), key=lambda s: (s.get("state") != "WAITING", s.get("name", "")))
 
 
-class LanScanner:
-    """Background thread that keeps a fresh list of LAN servers for the menu."""
+# ----------------------------------------------------------------------------- TCP fallback
+# UDP broadcast is often dropped (school / office Wi-Fi, some hotspots, firewalls) even
+# though ordinary connections work fine. So when the broadcast finds nobody, the scanner
+# also knocks on the game port of every neighbour on its subnet. Servers answer a
+# {"type": "info"} message with their description (see server.py), so the list looks
+# the same as for UDP discovery.
+GAME_PORT = 8765
 
-    def __init__(self, interval=2.0, port=DISCOVERY_PORT, targets=None):
+
+def _subnet_hosts(ip: str, wide: bool = False) -> list:
+    """Other addresses on this adapter's /24 (or the whole surrounding /22 when wide)."""
+    a, b, c, d = (int(x) for x in ip.split("."))
+    blocks = range(c & ~3, (c & ~3) + 4) if wide else [c]
+    return [f"{a}.{b}.{blk}.{h}" for blk in blocks for h in range(1, 255)
+            if not (blk == c and h == d)]
+
+
+def _probe_server(host: str, port: int, connect_timeout: float):
+    """If a Sign Off server listens at host:port return its info dict ({} for an older
+    server that does not answer "info"), else None."""
+    try:
+        socket.create_connection((host, port), timeout=connect_timeout).close()
+    except OSError:
+        return None                                  # nothing listening (the usual case)
+    info: dict = {}
+    try:
+        from websockets.sync.client import connect as ws_connect
+        try:        # websockets >= 15 would send LAN traffic through a system proxy
+            conn = ws_connect(f"ws://{host}:{port}", open_timeout=1.5, close_timeout=0.5, proxy=None)
+        except TypeError:                            # older websockets: no proxy support at all
+            conn = ws_connect(f"ws://{host}:{port}", open_timeout=1.5, close_timeout=0.5)
+        with conn as ws:
+            ws.send(json.dumps({"type": "info"}))
+            try:
+                reply = json.loads(ws.recv(timeout=1.0))
+                if isinstance(reply, dict) and reply.get("game") == "signoff":
+                    info = reply
+            except (TimeoutError, ValueError):
+                pass                                 # older server: it just ignores "info"
+    except Exception:  # noqa: BLE001 - some other program is using that port
+        return None
+    return info
+
+
+def scan_tcp(port=GAME_PORT, connect_timeout=0.4, wide=False) -> list:
+    """Find servers by trying the game port on this PC and every neighbour on the subnet.
+    Returns the same dicts as discover_servers()."""
+    from concurrent.futures import ThreadPoolExecutor
+    own = set(_local_ipv4s())
+    hosts = ["127.0.0.1"]
+    for ip in sorted(own):
+        hosts += _subnet_hosts(ip, wide)
+    hosts = [h for h in dict.fromkeys(hosts) if h not in own]
+    with ThreadPoolExecutor(max_workers=128) as pool:
+        results = list(pool.map(lambda h: _probe_server(h, port, connect_timeout), hosts))
+    found = []
+    for host, info in zip(hosts, results):
+        if info is None:
+            continue
+        entry = {"game": "signoff", "id": f"{host}:{port}", "name": f"Game at {host}",
+                 "state": "WAITING", "humans": 0, "bots": 0, "total": 0, "max": 10,
+                 "mode": "survival", "label": ""}
+        entry.update(info)
+        entry.update(port=info.get("port", port), host=host, local=host.startswith("127."))
+        entry["url"] = f"ws://{host}:{entry['port']}"
+        found.append(entry)
+    return sorted(found, key=lambda s: (s.get("state") != "WAITING", s.get("name", "")))
+
+
+class LanScanner:
+    """Background thread that keeps a fresh list of LAN servers for the menu.
+
+    UDP broadcast first. If that finds nobody, a rate-limited TCP scan of the local
+    subnet is the fallback (every `tcp_every` seconds, and at once on refresh())."""
+
+    def __init__(self, interval=2.0, port=DISCOVERY_PORT, targets=None,
+                 tcp_fallback=True, tcp_every=6.0):
         self.interval, self.port, self.targets = interval, port, targets
+        self.tcp_fallback, self.tcp_every = tcp_fallback, tcp_every
         self._lock = threading.Lock()
         self._servers: list = []
         self._running = False
         self._thread = None
         self.scans = 0
+        self.tcp_scans = 0
+        self._tcp_found: list = []
+        self._tcp_at = 0.0
+        self._tcp_force = False
+        self._tcp_empty = 0
         self._kick = threading.Event()
 
     def start(self) -> "LanScanner":
@@ -318,6 +397,7 @@ class LanScanner:
         return self
 
     def refresh(self) -> None:
+        self._tcp_force = True              # a manual refresh may scan again straight away
         self._kick.set()
 
     def stop(self) -> None:
@@ -331,8 +411,18 @@ class LanScanner:
     def _run(self):
         while self._running:
             found = discover_servers(0.8, self.port, self.targets)
+            if not found and self.tcp_fallback:
+                if self._tcp_force or time.monotonic() - self._tcp_at >= self.tcp_every:
+                    self._tcp_force = False
+                    # every 3rd empty scan also tries the neighbouring /24s (a /22)
+                    self._tcp_found = scan_tcp(wide=(self._tcp_empty % 3 == 2))
+                    self._tcp_at = time.monotonic()
+                    self.tcp_scans += 1
+                    self._tcp_empty = 0 if self._tcp_found else self._tcp_empty + 1
+                found = list(self._tcp_found)
             with self._lock:
                 self._servers = found
                 self.scans += 1
             self._kick.wait(self.interval)
             self._kick.clear()
+            

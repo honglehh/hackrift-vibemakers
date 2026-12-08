@@ -606,6 +606,8 @@ class GameServer:
                     self.clients[ws] = pid
                     await ws.send(json.dumps({"type": "welcome", "player_id": pid}))
                     self.log(f"{p.name} joined as {pid} ({len(self.room.humans())} human(s))")
+                elif kind == "info":               # LAN-scan probe: describe this server, join nothing
+                    await ws.send(json.dumps({"type": "info", **self.describe()}))
                 elif pid is None:
                     continue
                 elif kind == "telemetry":
@@ -634,8 +636,10 @@ class GameServer:
 
     async def game_loop(self):
         last = time.monotonic()
+        tick = 0
         while True:
             await asyncio.sleep(1.0 / BROADCAST_HZ)
+            tick += 1
             now = time.monotonic()
             prev_state = self.room.state
             self.room.tick(now, now - last)
@@ -645,7 +649,9 @@ class GameServer:
                 self.log(f"match {self.room.match_no} finished - winner: {w.name if w else 'nobody'}")
             if not self.clients:
                 continue
-            data = json.dumps(self.room.snapshot(now))
+            # Thumbnails are by far the biggest part of a snapshot, so they ride along on
+            # every other tick (6 Hz); network_client keeps the last one in between.
+            data = json.dumps(self.room.snapshot(now, include_thumbs=(tick % 2 == 0)))
             await asyncio.gather(*(self._send(ws, data) for ws in list(self.clients)),
                                  return_exceptions=True)
 
