@@ -9,3 +9,6 @@ models/blaze_face_short_range.tflite
 # per-user settings
 data/calibration.csv
 user_settings.json
+
+# AI twin: your Anthropic API key (never commit this)
+.twin_api_key

@@ -19,13 +19,17 @@ python -m venv .venv
 - **Play Multiplayer**:
   - **Host a game** runs the server on your computer. Name the room, pick the match type, and choose how many bots fill empty seats and how good they are. You get a **room code**.
   - **Join a game:** type the host's room code (for example `R2M0-256A`).
-- **Play Solo (with bots)** is an offline battle against 1–9 bots, on Easy, Medium or Hard.
+  - **Just me + bots (offline):** the same setup screen as Host, but nothing goes on the network. Pick the match type, 1–9 bots and their difficulty, then **Start match**.
+- **Chat with your AI twin** is a one-on-one chat with an AI. It signs words to you with an animated hand, and you sign simple words back (letter by letter, or the whole word sign). You can also type to it.
+  - With an Anthropic API key it chats freely. Set the `ANTHROPIC_API_KEY` environment variable, or put the key on one line in a file called `.twin_api_key` next to `main.py` (git ignores that file). Each player needs their own key.
+  - With no key, or if the network drops, it falls back to built-in scripted replies, so it always works.
+  - Settings > **Words** decides whether it spells, signs, or does both.
 - **Settings** has these options:
   - **Edit Layout** for the in-game screen;
   - **Words**: how words are played (see below);
   - **Reverse J / Z direction**;
   - **Record my own signs** opens Learn in developer mode.
-- The **Words** button on the Solo and Host screens (and **T** in Learn) picks how words are played:
+- The **Words** button on the Host screen (and **T** in Learn) picks how words are played:
   - **Spell A-Z**: fingerspell each word letter by letter;
   - **ASL signs**: make the word's own ASL sign;
   - **Spell or sign**: fingerspell it letter by letter, or make its ASL sign to finish the whole word at once.
@@ -213,7 +217,7 @@ Everything is in `config.py`: thresholds, hold time, buffer length, camera size,
 
 ## Battle Royale (multiplayer)
 
-Up to 10 players spell the same words against each other. When you host a game, or start Solo, you choose one of two match types.
+Up to 10 players spell the same words against each other. When you host a game (online or offline), you choose one of two match types.
 
 ### Survival: last one standing
 
@@ -295,6 +299,8 @@ You can also run everything from the command line:
 # offline practice against local bots, no server needed
 .\.venv\Scripts\python main.py --mode solo --bots 3 --difficulty hard
 .\.venv\Scripts\python main.py --mode solo --match sprint --minutes 2
+# chat with your AI twin
+.\.venv\Scripts\python main.py --mode twin --name Ana
 ```
 
 - The server listens on `ws://0.0.0.0:8765` and prints its room code. Press **Start Match** (or **S**) in any client to begin. A 3 s countdown follows.
@@ -391,8 +397,9 @@ The suite needs no camera. It covers:
 ## Project layout
 
 ```
-main.py            launcher: Sign Off menu (default) | --mode solo | battle | classic
-menu.py            main menu: Learn, Host/Join (room codes), Solo with bots, Settings
+main.py            launcher: Sign Off menu (default) | --mode solo | twin | battle | classic
+menu.py            main menu: Learn, Multiplayer (Host/Join/offline bots), AI twin, Settings
+twin.py            AI twin chat mode: Claude or offline brain, animated signing hand
 server.py          WebSocket Battle Royale server (rules in the Room class, bots)
 network_client.py  threaded WebSocket client (overwrite buffers, JPEG thumbnails)
 multiplayer_ui.py  Battle HUD, spelling logic, offline LocalClient

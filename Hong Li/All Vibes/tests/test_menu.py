@@ -140,18 +140,21 @@ class MenuScreens(unittest.TestCase):
 
     def test_main_screen_buttons_in_order(self):
         ids = [w.id for w in self.m.ui.widgets]
-        for wid in ("learn", "multi", "solo", "settings", "quit", "name"):
+        for wid in ("learn", "multi", "twin", "settings", "quit", "name"):
             self.assertIn(wid, ids)
+        self.assertNotIn("solo", ids)                            # Solo is part of Multiplayer now
         y = {w.id: w.rect[1] for w in self.m.ui.widgets}
         self.assertLess(y["learn"], y["multi"])
-        self.assertLess(y["multi"], y["solo"])
+        self.assertLess(y["multi"], y["twin"])
 
     def test_navigation_and_steppers(self):
         self.m.run_action(("screen", "multi"))
         self.assertEqual(self.m.screen, "multi")
         self.assertIsNotNone(self.m.ui.get("host"))
         self.assertIsNotNone(self.m.ui.get("join"))
-        self.m.run_action(("screen", "solo"))
+        self.assertIsNotNone(self.m.ui.get("offline"))           # Solo lives here now
+        self.m.run_action(("setup", True))
+        self.assertEqual(self.m.screen, "host")
         self.m.bots["solo"] = 9
         self.m.run_action(("step", "solo", +1, 1, 9))
         self.assertEqual(self.m.bots["solo"], 9)
@@ -161,15 +164,15 @@ class MenuScreens(unittest.TestCase):
         self.assertEqual(self.m.difficulty, 2)
 
     def test_match_type_choice(self):
-        self.m.run_action(("screen", "solo"))
+        self.m.run_action(("setup", True))
         self.assertIsNone(self.m.ui.get("minutes_plus"))          # survival: no minutes
         self.m.run_action(("match", "sprint"))
-        self.assertEqual(self.m.screen, "solo")
+        self.assertEqual(self.m.screen, "host")
         self.assertIsNotNone(self.m.ui.get("minutes_plus"))
         self.m.run_action(("step", "minutes", +1, 1, 10))
         self.assertEqual(self.m.match_settings(), {"mode": "sprint", "duration": 180.0})
         with mock.patch("multiplayer_ui.LocalClient") as lc, mock.patch.object(self.m, "play"):
-            self.m.run_action(("solo",))
+            self.m.run_action(("host",))                          # offline: starts a local match
             self.assertEqual(lc.call_args.kwargs["match_mode"], "sprint")
             self.assertEqual(lc.call_args.kwargs["duration"], 180.0)
         self.m.run_action(("match", "survival"))
@@ -222,7 +225,7 @@ class MenuScreens(unittest.TestCase):
         before = config.WORD_STYLE
         try:
             with mock.patch.object(config, "save_user_settings"):
-                for scr in ("solo", "host", "settings"):
+                for scr in ("host", "settings"):
                     self.m.run_action(("screen", scr))
                     self.assertIsNotNone(self.m.ui.get("words"))
                 config.WORD_STYLE = "spell"
@@ -252,12 +255,66 @@ class MenuScreens(unittest.TestCase):
 
     def test_screens_render(self):
         c = ui.new_canvas(1280, 720)
-        for scr in ("main", "multi", "host", "solo", "join", "settings"):
-            self.m.show(scr)
-            c[:] = 0
-            self.m.draw_screen(c, time.perf_counter())
-            self.m.ui.draw(c, time.perf_counter())
-            self.assertGreater(int(c.max()), 0, scr)
+        for offline in (False, True):
+            self.m.offline = offline
+            for scr in ("main", "multi", "host", "join", "settings"):
+                self.m.show(scr)
+                c[:] = 0
+                self.m.draw_screen(c, time.perf_counter())
+                self.m.ui.draw(c, time.perf_counter())
+                self.assertGreater(int(c.max()), 0, (scr, offline))
+        self.m.offline = False
+
+    def test_multiplayer_screen_offers_host_join_and_offline(self):
+        self.m.run_action(("screen", "multi"))
+        for wid in ("host", "join", "offline", "back"):
+            self.assertIsNotNone(self.m.ui.get(wid), wid)
+        self.m.run_action(("setup", False))
+        self.assertFalse(self.m.offline)
+        self.assertIsNotNone(self.m.ui.get("room"))               # online: name the room
+        self.assertEqual(self.m.ui.get("go").text, "Start hosting")
+
+    def test_offline_host_screen_has_solo_options_but_no_server(self):
+        self.m.run_action(("setup", True))
+        self.assertTrue(self.m.offline)
+        self.assertIsNone(self.m.ui.get("room"))                  # nothing to name: no server
+        self.assertEqual(self.m.ui.get("go").text, "Start match")
+        for wid in ("match_survival", "match_sprint", "diff0", "diff1", "diff2", "words",
+                    "solo_minus", "solo_plus"):                   # everything Solo used to offer
+            self.assertIsNotNone(self.m.ui.get(wid), wid)
+        self.assertIsNone(self.m.ui.get("host_minus"))
+        # a match needs at least one bot
+        self.m.bots["solo"] = 1
+        self.m.ui.get("solo_minus").on_click(self.m.ui.get("solo_minus"))
+        self.m.run_action(self.m.pending)
+        self.assertEqual(self.m.bots["solo"], 1)
+
+    def test_offline_start_uses_a_local_client_not_a_server(self):
+        self.m.run_action(("setup", True))
+        self.m.bots["solo"] = 4
+        self.m.run_action(("diff", 2))
+        with mock.patch("multiplayer_ui.LocalClient") as lc, mock.patch.object(self.m, "play") as play, \
+                mock.patch("server.BackgroundServer") as bs:
+            self.m.run_action(("host",))
+            bs.assert_not_called()
+            self.assertEqual(lc.call_args.kwargs["bots"], 4)
+            self.assertEqual(lc.call_args.kwargs["bot_speed"], server.BOT_SPEEDS["hard"])
+            self.assertEqual(play.call_args.kwargs["mode"], "solo")
+
+    def test_online_host_does_not_use_the_offline_path(self):
+        self.m.run_action(("setup", False))
+        with mock.patch.object(self.m, "host_game") as hg, mock.patch.object(self.m, "play_offline") as po:
+            self.m.run_action(("host",))
+            hg.assert_called_once()
+            po.assert_not_called()
+
+    def test_ai_twin_button_launches_the_twin(self):
+        import twin
+        with mock.patch.object(twin, "run") as run:
+            self.m.run_action(("twin",))
+            run.assert_called_once()
+            self.assertEqual(run.call_args.kwargs["window"], menu.WINDOW)
+            self.assertFalse(run.call_args.kwargs["close_window"])
 
 
 class LearnModeScaling(unittest.TestCase):

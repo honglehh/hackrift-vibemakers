@@ -3,11 +3,11 @@
     python main.py            (or python menu.py)
 
 Screens
-  MAIN         Learn | Play Multiplayer | Play Solo (with bots) | Settings | Quit, your name
-  MULTIPLAYER  Host a game | Join a game
+  MAIN         Learn | Play Multiplayer | Chat with your AI twin | Settings | Quit, your name
+  MULTIPLAYER  Host a game | Join a game | Just me + bots (offline)
   HOST         room name, match type, bots -> starts a server on this PC, shows its ROOM CODE
+               (offline: match type, bots + difficulty -> a match against bots, no network)
   JOIN         type the host's room code (e.g. R2M0-256A) - no network scanning
-  SOLO         match type, bots + difficulty -> offline match against bots
   SETTINGS     Edit Layout (the in-game screen), hand / J-Z direction fixes
 
 Everything runs in this one window. ESC goes back a screen (quits from MAIN).
@@ -43,6 +43,7 @@ class Menu:
         self.bots = {"host": 0, "solo": 3, "minutes": 2}   # stepper values
         self.match_mode = "survival"
         self.difficulty = 1
+        self.offline = False              # Host screen: True = just me + bots, no server
         self._bg = None
         self.poses = {}
         try:
@@ -118,8 +119,9 @@ class Menu:
                          tooltip="Practise letters, words and word signs with hints")
             self._button("multi", "Play Multiplayer", (x, 390, w, 70), ("screen", "multi"),
                          color=th.accent2, scale=0.8, tooltip="Host or join a game on your Wi-Fi")
-            self._button("solo", "Play Solo (with bots)", (x, 480, w, 70), ("screen", "solo"),
-                         color=th.good, scale=0.8, tooltip="Offline battle against 1-9 bots")
+            self._button("twin", "Chat with your AI twin", (x, 480, w, 70), ("twin",),
+                         color=th.good, scale=0.8,
+                         tooltip="One-on-one: your twin signs words to you, you sign them back")
             self.ui.add(ui.UITextInput("name", config.PLAYER_NAME, (x, 588, w, 46),
                                        placeholder="your name", max_len=16, label="YOUR NAME",
                                        on_submit=lambda b: self._save_name()))
@@ -127,19 +129,25 @@ class Menu:
                          tooltip="Edit the game screen layout, hand settings")
             self._button("quit", "Quit", (x + 220, 650, 200, 44), ("quit",), scale=0.58)
         elif screen == "multi":
-            self._button("host", "Host a game", (180, 280, 420, 90), ("screen", "host"),
+            self._button("host", "Host a game", (180, 280, 420, 90), ("setup", False),
                          primary=True, scale=0.85)
             self._button("join", "Join a game", (680, 280, 420, 90), ("screen", "join"),
                          color=th.accent2, scale=0.85)
+            self._button("offline", "Just me + bots (offline)", (430, 480, 420, 80), ("setup", True),
+                         color=th.good, scale=0.78,
+                         tooltip="Practise against 1-9 bots on this computer - no Wi-Fi needed")
             self._button("back", "Back", (60, 640, 160, 50), ("screen", "main"), scale=0.6)
         elif screen == "host":
-            self.ui.add(ui.UITextInput("room", room_text or f"{self.name}'s room", (380, 212, 520, 50),
-                                       max_len=28, label="ROOM NAME (shown to friends)"))
+            if not self.offline:
+                self.ui.add(ui.UITextInput("room", room_text or f"{self.name}'s room",
+                                           (380, 212, 520, 50), max_len=28,
+                                           label="ROOM NAME (shown to friends)"))
             self._match_controls(300)
-            self._steppers("host", 0, 9, 448)
+            lo = 1 if self.offline else 0                # a match needs someone to play against
+            self._steppers(self.bot_key, lo, 9, 448)
             self._difficulty_buttons(548)
-            self._button("go", "Start hosting", (440, 610, 400, 56), ("host",), primary=True,
-                         scale=0.78, icon=">")
+            self._button("go", "Start match" if self.offline else "Start hosting", (440, 610, 400, 56),
+                         ("host",), primary=True, scale=0.78, icon=">")
             self._words_button((870, 610, 290, 56))
             self._button("back", "Back", (60, 640, 160, 50), ("screen", "multi"), scale=0.6)
         elif screen == "join":
@@ -152,14 +160,6 @@ class Menu:
             self._button("joincode", "Join", (540, 380, 200, 60), ("join_code",), primary=True,
                          scale=0.75, icon=">")
             self._button("back", "Back", (60, 640, 160, 50), ("screen", "multi"), scale=0.6)
-        elif screen == "solo":
-            self._match_controls(222)
-            self._steppers("solo", 1, 9, 370)
-            self._difficulty_buttons(478)
-            self._button("go", "Start", (440, 556, 400, 64), ("solo",), color=th.good, scale=0.85,
-                         icon=">")
-            self._words_button((870, 560, 290, 56))
-            self._button("back", "Back", (60, 640, 160, 50), ("screen", "main"), scale=0.6)
         elif screen == "settings":
             self._button("layout", "Edit Layout", (440, 200, 400, 60), ("layout",), primary=True,
                          scale=0.8)
@@ -255,15 +255,15 @@ class Menu:
             config.WORD_STYLE = styles[(styles.index(cur) + 1) % len(styles)]
             config.save_user_settings()
             self.show(self.screen)
-        elif kind == "solo":
-            from multiplayer_ui import LocalClient
-            ms = self.match_settings()
-            client = LocalClient(self.name, bots=self.bots["solo"], bot_speed=self.bot_speed,
-                                 match_mode=ms["mode"], duration=ms["duration"],
-                                 word_style=config.WORD_STYLE)
-            self.play(client, mode="solo")
+        elif kind == "setup":                    # Host screen: online (False) or offline (True)
+            self._save_name()
+            self.offline = bool(action[1])
+            self.show("host")
         elif kind == "host":
-            self.host_game()
+            self.play_offline() if self.offline else self.host_game()
+        elif kind == "twin":
+            self._save_name()
+            self.launch_twin()
         elif kind == "join":
             self.join(action[1], action[2])
         elif kind == "join_code":
@@ -304,6 +304,27 @@ class Menu:
                 session.close()
             if self.running:
                 self.open()                          # re-attach the menu's mouse handler
+
+    def play_offline(self):
+        """Host screen, offline: a match against bots in this process (no server, no network)."""
+        from multiplayer_ui import LocalClient
+        ms = self.match_settings()
+        client = LocalClient(self.name, bots=max(1, self.bots["solo"]), bot_speed=self.bot_speed,
+                             match_mode=ms["mode"], duration=ms["duration"],
+                             word_style=config.WORD_STYLE)
+        self.play(client, mode="solo")
+
+    def launch_twin(self):
+        """Chat with your AI twin (twin.py), inside the menu window, then come back."""
+        self.draw_busy("Waking up your AI twin...")
+        try:
+            import twin
+            twin.run(name=self.name, camera_index=self.camera_index, theme=self.theme.name,
+                     window=WINDOW, close_window=False)
+        except Exception as exc:  # noqa: BLE001 - show it and stay in the menu
+            self.say(f"AI twin error: {exc}", self.theme.bad, 8)
+        self.open()
+        self.show(self.screen)
 
     def host_game(self):
         import server
@@ -369,6 +390,11 @@ class Menu:
     @property
     def bot_speed(self) -> float:
         return DIFFICULTY[self.difficulty][1]
+
+    @property
+    def bot_key(self) -> str:
+        """Which bot-count stepper the Host screen uses (offline keeps its own count)."""
+        return "solo" if self.offline else "host"
 
     def edit_layout(self):
         """Settings > Edit Layout: the in-game screen with 9 sample opponents and the
@@ -484,25 +510,26 @@ class Menu:
                          anchor="center", color=th.muted, shadow=False)
             ui.draw_text(c, "the host's screen.", (890, 422), scale=0.5,
                          anchor="center", color=th.muted, shadow=False)
+            ui.draw_text(c, "Practise against bots on this computer - no Wi-Fi needed.", (W / 2, 584),
+                         scale=0.5, anchor="center", color=th.muted, shadow=False)
         elif self.screen == "host":
-            self.title(c, "Host a game", "Your computer runs the match - keep this window open")
-            self.draw_match_info(c, 300, "host", "BOTS TO FILL EMPTY SEATS")
+            if self.offline:
+                self.title(c, "Play with bots", "Offline battle against bots - no network needed")
+            else:
+                self.title(c, "Host a game", "Your computer runs the match - keep this window open")
+            self.draw_match_info(c, 300, self.bot_key,
+                                 "NUMBER OF BOTS" if self.offline else "BOTS TO FILL EMPTY SEATS")
             ui.draw_text(c, "BOT DIFFICULTY", (W / 2, 530), scale=0.45, anchor="center",
                          color=th.text if th.light else th.muted, shadow=False, thickness=2)
             for i in range(len(DIFFICULTY)):
                 self.ui.get(f"diff{i}").on = i == self.difficulty
-            import server
-            ui.draw_text(c, f"Your room code will be  {server.room_code()}  - friends type it to join",
-                         (W / 2, 690), scale=0.5, anchor="center", color=th.muted, shadow=False)
-        elif self.screen == "solo":
-            self.title(c, "Play Solo", "Offline battle against bots - no network needed")
-            self.draw_match_info(c, 222, "solo", "NUMBER OF BOTS")
-            ui.draw_text(c, "BOT DIFFICULTY", (W / 2, 460), scale=0.45, anchor="center",
-                         color=th.text if th.light else th.muted, shadow=False, thickness=2)
-            for i in range(len(DIFFICULTY)):
-                self.ui.get(f"diff{i}").on = i == self.difficulty
-            ui.draw_text(c, self.WORD_HELP.get(config.WORD_STYLE, ""), (1015, 636), scale=0.4,
-                         anchor="center", color=th.muted, shadow=False, max_width=300)
+            if not self.offline:
+                import server
+                ui.draw_text(c, f"Your room code will be  {server.room_code()}  - friends type it to join",
+                             (W / 2, 690), scale=0.5, anchor="center", color=th.muted, shadow=False)
+            else:
+                ui.draw_text(c, self.WORD_HELP.get(config.WORD_STYLE, ""), (1015, 676), scale=0.4,
+                             anchor="center", color=th.muted, shadow=False, max_width=300)
         elif self.screen == "join":
             self.title(c, "Join a game", "Type the room code shown on the host's screen")
             for i, line in enumerate((
