@@ -308,12 +308,13 @@ def discover_servers(timeout=0.8, port=DISCOVERY_PORT, targets=None) -> list:
 GAME_PORT = 8765
 
 
-def _subnet_hosts(ip: str, wide: bool = False) -> list:
-    """Other addresses on this adapter's /24 (or the whole surrounding /22 when wide)."""
+def _subnet_hosts(ip: str, blocks: int = 1) -> list:
+    """Other addresses around this adapter: its own /24 (blocks=1), the aligned /22
+    (blocks=4) or the aligned /20 (blocks=16, ~4000 addresses)."""
     a, b, c, d = (int(x) for x in ip.split("."))
-    blocks = range(c & ~3, (c & ~3) + 4) if wide else [c]
-    return [f"{a}.{b}.{blk}.{h}" for blk in blocks for h in range(1, 255)
-            if not (blk == c and h == d)]
+    start = c - c % blocks
+    return [f"{a}.{b}.{blk}.{h}" for blk in range(start, min(start + blocks, 256))
+            for h in range(1, 255) if not (blk == c and h == d)]
 
 
 def _probe_server(host: str, port: int, connect_timeout: float):
@@ -343,16 +344,16 @@ def _probe_server(host: str, port: int, connect_timeout: float):
     return info
 
 
-def scan_tcp(port=GAME_PORT, connect_timeout=0.4, wide=False) -> list:
+def scan_tcp(port=GAME_PORT, connect_timeout=0.4, blocks=1) -> list:
     """Find servers by trying the game port on this PC and every neighbour on the subnet.
     Returns the same dicts as discover_servers()."""
     from concurrent.futures import ThreadPoolExecutor
     own = set(_local_ipv4s())
     hosts = ["127.0.0.1"]
     for ip in sorted(own):
-        hosts += _subnet_hosts(ip, wide)
+        hosts += _subnet_hosts(ip, blocks)
     hosts = [h for h in dict.fromkeys(hosts) if h not in own]
-    with ThreadPoolExecutor(max_workers=128) as pool:
+    with ThreadPoolExecutor(max_workers=256) as pool:
         results = list(pool.map(lambda h: _probe_server(h, port, connect_timeout), hosts))
     found = []
     for host, info in zip(hosts, results):
@@ -387,7 +388,7 @@ class LanScanner:
         self._tcp_found: list = []
         self._tcp_at = 0.0
         self._tcp_force = False
-        self._tcp_empty = 0
+        self._tcp_level = 0                 # 0: own /24, 1: /22, 2: /20 (widens while nothing is found)
         self._kick = threading.Event()
 
     def start(self) -> "LanScanner":
@@ -414,11 +415,12 @@ class LanScanner:
             if not found and self.tcp_fallback:
                 if self._tcp_force or time.monotonic() - self._tcp_at >= self.tcp_every:
                     self._tcp_force = False
-                    # every 3rd empty scan also tries the neighbouring /24s (a /22)
-                    self._tcp_found = scan_tcp(wide=(self._tcp_empty % 3 == 2))
+                    # school Wi-Fi often puts PCs on different /24s: widen until something answers
+                    self._tcp_found = scan_tcp(blocks=(1, 4, 16)[self._tcp_level])
                     self._tcp_at = time.monotonic()
                     self.tcp_scans += 1
-                    self._tcp_empty = 0 if self._tcp_found else self._tcp_empty + 1
+                    if not self._tcp_found:
+                        self._tcp_level = min(self._tcp_level + 1, 2)
                 found = list(self._tcp_found)
             with self._lock:
                 self._servers = found
