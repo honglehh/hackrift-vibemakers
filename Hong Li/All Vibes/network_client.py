@@ -310,7 +310,8 @@ GAME_PORT = 8765
 
 def _subnet_hosts(ip: str, blocks: int = 1) -> list:
     """Other addresses around this adapter: its own /24 (blocks=1), the aligned /22
-    (blocks=4) or the aligned /20 (blocks=16, ~4000 addresses)."""
+    (blocks=4) or the aligned /20 (blocks=16, ~4000 addresses)
+    or the whole /16 (blocks=256, ~65000 addresses)."""
     a, b, c, d = (int(x) for x in ip.split("."))
     start = c - c % blocks
     return [f"{a}.{b}.{blk}.{h}" for blk in range(start, min(start + blocks, 256))
@@ -353,7 +354,7 @@ def scan_tcp(port=GAME_PORT, connect_timeout=0.4, blocks=1) -> list:
     for ip in sorted(own):
         hosts += _subnet_hosts(ip, blocks)
     hosts = [h for h in dict.fromkeys(hosts) if h not in own]
-    with ThreadPoolExecutor(max_workers=256) as pool:
+    with ThreadPoolExecutor(max_workers=512 if blocks > 4 else 256) as pool:
         results = list(pool.map(lambda h: _probe_server(h, port, connect_timeout), hosts))
     found = []
     for host, info in zip(hosts, results):
@@ -388,7 +389,7 @@ class LanScanner:
         self._tcp_found: list = []
         self._tcp_at = 0.0
         self._tcp_force = False
-        self._tcp_level = 0                 # 0: own /24, 1: /22, 2: /20 (widens while nothing is found)
+        self._tcp_level = 0                 # 0: own /24, 1: /22, 2: /20, 3: whole /16 (widens while nothing is found)
         self._kick = threading.Event()
 
     def start(self) -> "LanScanner":
@@ -416,15 +417,15 @@ class LanScanner:
                 if self._tcp_force or time.monotonic() - self._tcp_at >= self.tcp_every:
                     self._tcp_force = False
                     # school Wi-Fi often puts PCs on different /24s: widen until something answers
-                    self._tcp_found = scan_tcp(blocks=(1, 4, 16)[self._tcp_level])
+                    blocks = (1, 4, 16, 256)[self._tcp_level]
+                    self._tcp_found = scan_tcp(blocks=blocks, connect_timeout=0.4 if blocks < 256 else 0.3)
                     self._tcp_at = time.monotonic()
                     self.tcp_scans += 1
                     if not self._tcp_found:
-                        self._tcp_level = min(self._tcp_level + 1, 2)
+                        self._tcp_level = min(self._tcp_level + 1, 3)
                 found = list(self._tcp_found)
             with self._lock:
                 self._servers = found
                 self.scans += 1
             self._kick.wait(self.interval)
             self._kick.clear()
-            
