@@ -2,7 +2,13 @@
 
 Usage:
     python init_db.py           # create if missing (keeps existing data)
-    python init_db.py --reset   # recreate signs/prompts (your recorded samples are kept)
+    python init_db.py --reset   # recreate signs/prompts (your recordings are kept)
+
+Signs are the 26 letters plus 50 everyday word signs (asl/wordsigns.py). A
+word prompt is stored with its fingerspelling; prompts.sign_id links it to its
+word sign, so the game can ask for the spelling, the sign, or both.
+An older database (letters only) is upgraded in place, keeping your recordings
+and any reference hands you set in developer mode.
 """
 from __future__ import annotations
 
@@ -12,20 +18,26 @@ import json
 import config
 from asl import db
 from asl.handmodel import DYNAMIC_LETTERS, canonical_features
+from asl.wordsigns import WORD_SIGNS, handshape_features, spelling
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS signs (
-    sign_id             TEXT PRIMARY KEY CHECK (length(sign_id) = 1 AND sign_id BETWEEN 'A' AND 'Z'),
-    motion_type         TEXT NOT NULL CHECK (motion_type IN ('static', 'dynamic')),
+    sign_id             TEXT PRIMARY KEY CHECK (length(sign_id) >= 1 AND sign_id NOT GLOB '*[^A-Z-]*'),
+    kind                TEXT NOT NULL DEFAULT 'letter' CHECK (kind IN ('letter', 'word')),
+    motion_type         TEXT NOT NULL CHECK (motion_type IN ('static', 'dynamic', 'sign')),
     min_confidence      REAL NOT NULL CHECK (min_confidence BETWEEN 0 AND 1),
-    canonical_landmarks TEXT NOT NULL,          -- JSON array of 63 floats
-    coaching_tip        TEXT NOT NULL
+    canonical_landmarks TEXT NOT NULL,          -- JSON array of 63 floats (start handshape for words)
+    coaching_tip        TEXT NOT NULL,          -- how to make it
+    word                TEXT,                   -- word signs: what is shown ("THANK YOU")
+    place               TEXT,                   -- word signs: forehead / face / chin / chest / space
+    two_handed          INTEGER NOT NULL DEFAULT 0
 );
 CREATE TABLE IF NOT EXISTS prompts (
     prompt_id   INTEGER PRIMARY KEY AUTOINCREMENT,
     prompt_text TEXT NOT NULL UNIQUE,
     prompt_type TEXT NOT NULL CHECK (prompt_type IN ('alphabet', 'word')),
-    difficulty  INTEGER NOT NULL CHECK (difficulty BETWEEN 1 AND 3)
+    difficulty  INTEGER NOT NULL CHECK (difficulty BETWEEN 1 AND 3),
+    sign_id     TEXT REFERENCES signs(sign_id)  -- the word's own ASL sign, if it has one
 );
 CREATE TABLE IF NOT EXISTS prompt_sequence (
     prompt_id  INTEGER NOT NULL REFERENCES prompts(prompt_id) ON DELETE CASCADE,
@@ -34,7 +46,7 @@ CREATE TABLE IF NOT EXISTS prompt_sequence (
     PRIMARY KEY (prompt_id, step_index)
 );
 CREATE INDEX IF NOT EXISTS idx_prompts_filter ON prompts(prompt_type, difficulty);
-""" + db.SAMPLES_SCHEMA  # your own recordings; never dropped by --reset
+""" + db.SAMPLES_SCHEMA + db.CLIPS_SCHEMA  # your own recordings; never dropped by --reset
 
 COACHING_TIPS = {
     "A": "Make a fist with the thumb resting straight up against the SIDE of your index finger.",
@@ -80,9 +92,41 @@ WORDS = {
 }
 
 
-def create(reset: bool = False) -> None:
+def _word_difficulty(word: str) -> int:
+    n = len(spelling(word))
+    return 1 if n <= 3 else 2 if n <= 5 else 3
+
+
+def _upgrade(conn) -> None:
+    """Letters-only database -> current schema. Keeps your reference hands."""
+    cols = {r[1] for r in conn.execute("PRAGMA table_info(signs)")}
+    pcols = {r[1] for r in conn.execute("PRAGMA table_info(prompts)")}
+    if not cols or ("kind" in cols and "sign_id" in pcols):
+        return
+    refs = conn.execute("SELECT sign_id, canonical_landmarks FROM signs").fetchall()
+    conn.executescript("DROP TABLE IF EXISTS prompt_sequence; DROP TABLE IF EXISTS prompts;"
+                       " DROP TABLE IF EXISTS signs;")
+    conn.executescript(SCHEMA)
+    conn.executemany(
+        "INSERT INTO signs (sign_id, motion_type, min_confidence, canonical_landmarks, coaching_tip)"
+        " VALUES (?, 'static', 0.7, ?, '')", [(r[0], r[1]) for r in refs])
+
+
+def is_current(conn) -> bool:
+    try:
+        cols = {r[1] for r in conn.execute("PRAGMA table_info(prompts)")}
+        n = conn.execute("SELECT COUNT(*) FROM signs WHERE kind = 'word'").fetchone()[0]
+    except Exception:  # noqa: BLE001 - old or missing tables
+        return False
+    return "sign_id" in cols and n >= len(WORD_SIGNS)
+
+
+def create(reset: bool = False, quiet: bool = False) -> None:
     conn = db.connect()
+    conn.execute("PRAGMA foreign_keys = OFF")          # while tables are rebuilt
     with conn:
+        if not reset:
+            _upgrade(conn)
         if reset:
             conn.executescript(
                 "DROP TABLE IF EXISTS prompt_sequence; DROP TABLE IF EXISTS prompts;"
@@ -97,26 +141,48 @@ def create(reset: bool = False) -> None:
                 "INSERT INTO signs (sign_id, motion_type, min_confidence, canonical_landmarks, coaching_tip)"
                 " VALUES (?, ?, ?, ?, ?)"
                 " ON CONFLICT(sign_id) DO UPDATE SET motion_type=excluded.motion_type,"
+                " min_confidence=excluded.min_confidence,"
                 " coaching_tip=excluded.coaching_tip",  # keeps references you set in dev mode
                 (letter, motion, min_conf, json.dumps(canon), COACHING_TIPS[letter]))
 
+        for ws in WORD_SIGNS:
+            canon = [round(float(v), 5) for v in handshape_features(*ws.start)]
+            conn.execute(
+                "INSERT INTO signs (sign_id, kind, motion_type, min_confidence, canonical_landmarks,"
+                " coaching_tip, word, place, two_handed) VALUES (?, 'word', 'sign', ?, ?, ?, ?, ?, ?)"
+                " ON CONFLICT(sign_id) DO UPDATE SET kind='word', motion_type='sign',"
+                " coaching_tip=excluded.coaching_tip, word=excluded.word, place=excluded.place,"
+                " two_handed=excluded.two_handed",
+                (ws.sign_id, config.CONFIDENCE_THRESHOLD, json.dumps(canon), ws.how, ws.word,
+                 ws.place, int(ws.two_handed)))
+
         prompts = [(c, "alphabet", d) for c, d in ALPHABET_DIFFICULTY.items()]
         prompts += [(w, "word", d) for d, words in WORDS.items() for w in words]
+        seen = {t for t, _, _ in prompts}
+        prompts += [(ws.word, "word", _word_difficulty(ws.word)) for ws in WORD_SIGNS
+                    if ws.word not in seen]
+        sign_of = {ws.word: ws.sign_id for ws in WORD_SIGNS}
         for text, ptype, diff in prompts:
             cur = conn.execute(
                 "INSERT OR IGNORE INTO prompts (prompt_text, prompt_type, difficulty) VALUES (?, ?, ?)",
                 (text, ptype, diff))
+            if ptype == "word":
+                conn.execute("UPDATE prompts SET sign_id = ? WHERE prompt_text = ?",
+                             (sign_of.get(text), text))
             if cur.rowcount == 0:
                 continue
             pid = cur.lastrowid
             conn.executemany(
                 "INSERT INTO prompt_sequence (prompt_id, step_index, sign_id) VALUES (?, ?, ?)",
-                [(pid, i, ch) for i, ch in enumerate(text)])
+                [(pid, i, ch) for i, ch in enumerate(spelling(text))])
 
     counts = {t: conn.execute(f"SELECT COUNT(*) FROM {t}").fetchone()[0]
               for t in ("signs", "prompts", "prompt_sequence")}
     by_type = dict(conn.execute("SELECT prompt_type, COUNT(*) FROM prompts GROUP BY prompt_type").fetchall())
+    conn.execute("PRAGMA foreign_keys = ON")
     conn.close()
+    if quiet:
+        return
     print(f"Database ready at {config.DB_PATH}: {counts} prompts by type: {by_type}")
 
 

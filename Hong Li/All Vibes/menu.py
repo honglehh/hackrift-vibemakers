@@ -30,10 +30,10 @@ DIFFICULTY = (("Easy", 0.45), ("Medium", 0.7), ("Hard", 1.0))   # bot speed (see
 
 
 class Menu:
-    def __init__(self, camera_index=config.CAMERA_INDEX, layout_path=None, theme="CYBER_DARK"):
+    def __init__(self, camera_index=config.CAMERA_INDEX, layout_path=None, theme=ui.DEFAULT_THEME):
         self.camera_index = camera_index
         self.layout_path = layout_path or str(config.ROOT / "layout_config.json")
-        self.theme = ui.get_theme(theme)
+        self.theme = ui.use_theme(theme)
         self.ui = ui.UIManager(self.theme)
         self.screen = "main"
         self.pending = None               # action to run after the event callback returns
@@ -66,6 +66,14 @@ class Menu:
                 scale=0.62, tooltip=None, shape="pill"):
         th = self.theme
         col = color or (th.accent if primary else None)
+        if th.light:                         # flat sticker buttons (outline + hard shadow)
+            colors = {}
+            if col:
+                colors.update(normal=col, hover=ui.mix(col, "#FFFFFF", 0.14),
+                              pressed=ui.mix(col, th.ink, 0.18))
+            return self.ui.add(ui.UIButton(
+                wid, text, rect, shape=shape, icon=icon, colors=colors, font_scale=scale,
+                tooltip=tooltip, border_radius=16, on_click=lambda b: self._queue(action)))
         colors = {"outline": col or th.accent}
         if col:
             colors.update(normal=col, hover=ui.mix(col, "#FFFFFF", 0.22), pressed=ui.mix(col, "#000000", 0.2),
@@ -75,6 +83,18 @@ class Menu:
             effects=ui.Effects(shadow_alpha=0.5, shadow_blur=12, shadow_offset=(0, 6)),
             hover_effects=ui.Effects(glow_color=col or th.accent, glow_radius=18, glow_intensity=0.9),
             on_click=lambda b: self._queue(action)))
+
+    WORD_LABELS = {"spell": "Spell A-Z", "sign": "ASL signs", "both": "Spell + sign"}
+    WORD_HELP = {"spell": "Words are fingerspelled letter by letter",
+                 "sign": "Make each word's own ASL sign (50 signs)",
+                 "both": "Fingerspell each word, then make its sign"}
+
+    def _words_button(self, rect, scale=0.6):
+        """Cycles how words are played: spell / sign / both (saved)."""
+        style = config.WORD_STYLE
+        return self._button("words", f"Words: {self.WORD_LABELS.get(style, style)}", rect,
+                            ("words",), scale=scale, shape="rounded_rect", color=self.theme.accent2,
+                            tooltip="Click to switch: Spell A-Z / ASL signs / Spell + sign")
 
     def _queue(self, action):
         self.pending = action
@@ -94,7 +114,7 @@ class Menu:
         if screen == "main":
             x, w = 110, 420
             self._button("learn", "Learn", (x, 300, w, 70), ("learn",), primary=True, scale=0.8,
-                         tooltip="Practise the alphabet with hints (the trainer)")
+                         tooltip="Practise letters, words and word signs with hints")
             self._button("multi", "Play Multiplayer", (x, 390, w, 70), ("screen", "multi"),
                          color=th.accent2, scale=0.8, tooltip="Host or join a game on your Wi-Fi")
             self._button("solo", "Play Solo (with bots)", (x, 480, w, 70), ("screen", "solo"),
@@ -119,6 +139,7 @@ class Menu:
             self._difficulty_buttons(548)
             self._button("go", "Start hosting", (440, 610, 400, 56), ("host",), primary=True,
                          scale=0.78, icon=">")
+            self._words_button((870, 610, 290, 56))
             self._button("back", "Back", (60, 640, 160, 50), ("screen", "multi"), scale=0.6)
         elif screen == "join":
             box = self.ui.add(ui.UITextInput("code", "", (440, 280, 400, 72), max_len=24,
@@ -136,17 +157,22 @@ class Menu:
             self._difficulty_buttons(478)
             self._button("go", "Start", (440, 556, 400, 64), ("solo",), color=th.good, scale=0.85,
                          icon=">")
+            self._words_button((870, 560, 290, 56))
             self._button("back", "Back", (60, 640, 160, 50), ("screen", "main"), scale=0.6)
         elif screen == "settings":
-            self._button("layout", "Edit Layout", (440, 230, 400, 64), ("layout",), primary=True,
+            self._button("layout", "Edit Layout", (440, 200, 400, 60), ("layout",), primary=True,
                          scale=0.8)
-            for i, (key, label) in enumerate((("SWAP_HANDEDNESS", "Swap left / right hand"),
-                                              ("REVERSE_STROKES", "Reverse J / Z direction"))):
+            self._words_button((440, 310, 400, 56), scale=0.62)
+            for i, (key, label) in enumerate((("REVERSE_STROKES", "Reverse J / Z direction"),)):
                 state = "ON" if getattr(config, key) else "OFF"
-                b = self._button(f"cfg_{key}", f"{label}:  {state}", (440, 400 + i * 110, 400, 56),
+                b = self._button(f"cfg_{key}", f"{label}:  {state}", (440, 420 + i * 110, 400, 56),
                                  ("toggle_cfg", key), scale=0.62, shape="rounded_rect")
                 b.toggle = True
                 b.on = bool(getattr(config, key))
+            if config.DEV_TOOLS_AVAILABLE:
+                self._button("calibrate", "Record my own signs", (440, 530, 400, 56), ("calibrate",),
+                             scale=0.62, shape="rounded_rect", color=th.good,
+                             tooltip="Learn in developer mode: record letters and word signs")
             self._button("back", "Back", (60, 640, 160, 50), ("screen", "main"), scale=0.6)
 
     def _match_controls(self, y):
@@ -176,8 +202,8 @@ class Menu:
 
     def draw_match_info(self, c, y, key, label):
         th = self.theme
-        ui.draw_text(c, "MATCH TYPE", (W / 2, y - 16), scale=0.45, anchor="center", color=th.muted,
-                     shadow=False)
+        ui.draw_text(c, "MATCH TYPE", (W / 2, y - 18), scale=0.45, anchor="center",
+                     color=th.text if th.light else th.muted, shadow=False, thickness=2)
         if self.match_mode == "sprint":
             desc = f"Most words in {self.bots['minutes']} min wins - nobody gets knocked out"
         else:
@@ -220,11 +246,20 @@ class Menu:
         elif kind == "learn":
             self._save_name()
             self.launch_learn()
+        elif kind == "calibrate":
+            self.launch_learn(dev=True)
+        elif kind == "words":
+            styles = config.WORD_STYLES
+            cur = config.WORD_STYLE if config.WORD_STYLE in styles else styles[0]
+            config.WORD_STYLE = styles[(styles.index(cur) + 1) % len(styles)]
+            config.save_user_settings()
+            self.show(self.screen)
         elif kind == "solo":
             from multiplayer_ui import LocalClient
             ms = self.match_settings()
             client = LocalClient(self.name, bots=self.bots["solo"], bot_speed=self.bot_speed,
-                                 match_mode=ms["mode"], duration=ms["duration"])
+                                 match_mode=ms["mode"], duration=ms["duration"],
+                                 word_style=config.WORD_STYLE)
             self.play(client, mode="solo")
         elif kind == "host":
             self.host_game()
@@ -233,15 +268,16 @@ class Menu:
         elif kind == "join_code":
             self.join_code(self.ui.get("code").text if self.ui.get("code") else "")
 
-    def launch_learn(self):
-        """Run Learn mode (game.LearnSession) inside the menu window, then come back."""
+    def launch_learn(self, dev=False):
+        """Run Learn mode (game.LearnSession) inside the menu window, then come back.
+        dev=True opens it in developer mode (record your own letters and word signs)."""
         import game
         self.draw_busy("Opening Learn mode...")
         game.S = ui.render_scale()                 # same pixel density as the menu
         cv2.setMouseCallback(WINDOW, lambda *a: None)   # Learn mode is keyboard-only
         session = None
         try:
-            session = game.LearnSession(self.camera_index)
+            session = game.LearnSession(self.camera_index, dev=dev)
             while session.running:
                 frame = game.surface_to_bgr(session.frame(time.perf_counter()))
                 cv2.imshow(WINDOW, frame)
@@ -275,7 +311,8 @@ class Menu:
         self.draw_busy("Starting server...")
         ms = self.match_settings()
         srv = server.BackgroundServer(bots=self.bots["host"], bot_speed=self.bot_speed,
-                                      name=room_name, mode=ms["mode"], duration=ms["duration"]).start()
+                                      name=room_name, mode=ms["mode"], duration=ms["duration"],
+                                      word_style=config.WORD_STYLE).start()
         if srv.error:
             srv.stop()
             msg = "Port 8765 is already in use - is another game being hosted on this PC?" \
@@ -372,8 +409,7 @@ class Menu:
 
     def draw_busy(self, text):
         c = self.background().copy()
-        ui.draw_text(c, "SIGN OFF", (W / 2, H / 2 - 40), scale=2.0, thickness=3,
-                     font=ui.FONT_BOLD, anchor="center", color=self.theme.accent)
+        big_title(c, "Sign Off", (W / 2, H / 2 - 40), 2.4, self.theme, anchor="center")
         ui.draw_text(c, text, (W / 2, H / 2 + 40), scale=0.7, anchor="center", color=self.theme.muted)
         cv2.imshow(WINDOW, c)
         cv2.waitKey(1)
@@ -382,8 +418,11 @@ class Menu:
         size = (ui.px(W), ui.px(H), self.theme.name)
         if self._bg is None or self._bg[0] != size:
             th = self.theme
-            img = ui.create_radial_gradient(size[0], size[1], th.bg2, th.bg,
-                                            center=(size[0] * .25, size[1] * .2))
+            if th.light:
+                img = ui.festival_background(size[0], size[1], th.name)
+            else:
+                img = ui.create_radial_gradient(size[0], size[1], th.bg2, th.bg,
+                                                center=(size[0] * .25, size[1] * .2))
             self._bg = (size, img)
         return self._bg[1]
 
@@ -419,35 +458,35 @@ class Menu:
     # ------------------------------------------------------------------ per-screen drawing
     def title(self, c, text, sub=None):
         th = self.theme
-        ui.draw_text(c, text, (W / 2, 120), scale=1.6, thickness=3, font=ui.FONT_BOLD,
-                     anchor="center", color=th.text)
+        big_title(c, text, (W / 2, 104), 1.65, th, anchor="center")
         if sub:
-            ui.draw_text(c, sub, (W / 2, 175), scale=0.6, anchor="center", color=th.muted,
-                         shadow=False)
+            ui.draw_text(c, sub, (W / 2, 160), scale=0.6, anchor="center",
+                         color=th.text if th.light else th.muted, shadow=False)
 
     def draw_screen(self, c, now):
         th = self.theme
         if self.screen == "main":
-            ui.draw_text(c, "Sign Off", (104, 150), scale=3.4, thickness=3, font=ui.FONT_BOLD,
-                         anchor="midleft", color=th.accent)
-            ui.draw_text(c, "Learn and battle with ASL fingerspelling", (112, 228), scale=0.66,
-                         color=th.muted, shadow=False)
-            self.draw_hand_panel(c, (700, 90, 480, 540), now)
+            col = 110 + 420 / 2                     # centre of the button column
+            big_title(c, "Sign Off", (col, 172), 3.2, th, anchor="center")
+            ui.draw_text(c, "Learn and battle with ASL fingerspelling", (col, 248), scale=0.66,
+                         anchor="center", color=th.text if th.light else th.muted, shadow=False,
+                         thickness=2, max_width=420)
+            self.draw_hand_panel(c, (W - 110 - 480, 90, 480, 540), now)   # same 110 px margins
         elif self.screen == "multi":
             self.title(c, "Play Multiplayer", "Up to 10 players on the same Wi-Fi network")
-            ui.draw_text(c, "Run the server on this computer.", (390, 395), scale=0.5,
+            ui.draw_text(c, "Run the match on this computer.", (390, 395), scale=0.5,
                          anchor="center", color=th.muted, shadow=False)
-            ui.draw_text(c, "Friends pick it from their Join list.", (390, 422), scale=0.5,
+            ui.draw_text(c, "Friends join with your room code.", (390, 422), scale=0.5,
                          anchor="center", color=th.muted, shadow=False)
-            ui.draw_text(c, "Find games hosted on your network,", (890, 395), scale=0.5,
+            ui.draw_text(c, "Type the room code from", (890, 395), scale=0.5,
                          anchor="center", color=th.muted, shadow=False)
-            ui.draw_text(c, "or type the host's IP address.", (890, 422), scale=0.5,
+            ui.draw_text(c, "the host's screen.", (890, 422), scale=0.5,
                          anchor="center", color=th.muted, shadow=False)
         elif self.screen == "host":
             self.title(c, "Host a game", "Your computer runs the match - keep this window open")
             self.draw_match_info(c, 300, "host", "BOTS TO FILL EMPTY SEATS")
-            ui.draw_text(c, "BOT DIFFICULTY", (W / 2, 532), scale=0.45, anchor="center",
-                         color=th.muted, shadow=False)
+            ui.draw_text(c, "BOT DIFFICULTY", (W / 2, 530), scale=0.45, anchor="center",
+                         color=th.text if th.light else th.muted, shadow=False, thickness=2)
             for i in range(len(DIFFICULTY)):
                 self.ui.get(f"diff{i}").on = i == self.difficulty
             import server
@@ -456,10 +495,12 @@ class Menu:
         elif self.screen == "solo":
             self.title(c, "Play Solo", "Offline battle against bots - no network needed")
             self.draw_match_info(c, 222, "solo", "NUMBER OF BOTS")
-            ui.draw_text(c, "BOT DIFFICULTY", (W / 2, 462), scale=0.45, anchor="center",
-                         color=th.muted, shadow=False)
+            ui.draw_text(c, "BOT DIFFICULTY", (W / 2, 460), scale=0.45, anchor="center",
+                         color=th.text if th.light else th.muted, shadow=False, thickness=2)
             for i in range(len(DIFFICULTY)):
                 self.ui.get(f"diff{i}").on = i == self.difficulty
+            ui.draw_text(c, self.WORD_HELP.get(config.WORD_STYLE, ""), (1015, 636), scale=0.4,
+                         anchor="center", color=th.muted, shadow=False, max_width=300)
         elif self.screen == "join":
             self.title(c, "Join a game", "Type the room code shown on the host's screen")
             for i, line in enumerate((
@@ -470,29 +511,41 @@ class Menu:
         elif self.screen == "settings":
             self.title(c, "Settings")
             ui.draw_text(c, "Move and resize the game screen: camera, opponents, buttons.",
-                         (W / 2, 318), scale=0.48, anchor="center", color=th.muted, shadow=False)
-            ui.draw_text(c, "Use if the game says left hand when you sign with your right.",
-                         (W / 2, 472), scale=0.45, anchor="center", color=th.muted, shadow=False)
+                         (W / 2, 284), scale=0.48, anchor="center", color=th.muted, shadow=False)
+            ui.draw_text(c, self.WORD_HELP.get(config.WORD_STYLE, "") + " - in Learn and in matches.",
+                         (W / 2, 390), scale=0.45, anchor="center", color=th.muted, shadow=False)
             ui.draw_text(c, "Use if J and Z only work when you draw them backwards.",
-                         (W / 2, 582), scale=0.45, anchor="center", color=th.muted, shadow=False)
+                         (W / 2, 500), scale=0.45, anchor="center", color=th.muted, shadow=False)
+            if config.DEV_TOOLS_AVAILABLE:
+                ui.draw_text(c, "Record your own version of any letter or word sign (opens Learn, F12 leaves).",
+                             (W / 2, 610), scale=0.45, anchor="center", color=th.muted, shadow=False)
 
     def draw_stepper(self, c, key, x, y, label):
         th = self.theme
-        ui.draw_text(c, label, (x + 116, y - 22), scale=0.45, anchor="center", color=th.muted,
-                     shadow=False)
-        ui.draw_shape(c, "rounded_rect", (x + 66, y, 100, 56), th.panel, outline=th.panel_hi,
-                      border_radius=12)
+        ui.draw_text(c, label, (x + 116, y - 22), scale=0.45, anchor="center",
+                     color=th.text if th.light else th.muted, shadow=False, thickness=2)
+        if th.light:
+            ui.draw_sticker(c, (x + 66, y, 100, 56), "#FFFFFF", th, border_radius=14, depth=4)
+        else:
+            ui.draw_shape(c, "rounded_rect", (x + 66, y, 100, 56), th.panel, outline=th.panel_hi,
+                          border_radius=12)
         ui.draw_text(c, str(self.bots[key]), (x + 116, y + 28), scale=1.1, thickness=3,
-                     font=ui.FONT_BOLD, anchor="center")
+                     font=ui.FONT_BOLD, anchor="center", color=th.text, shadow=False)
 
     def draw_hand_panel(self, c, rect, now):
         """Glass card with a hand fingerspelling S-I-G-N-O-F-F on a loop."""
         th = self.theme
         x, y, w, h = rect
-        ui.draw_shape(c, "rounded_rect", rect, ui._gradient_cached(w, h, th.panel_hi, th.panel,
-                                                                   "vertical"),
-                      outline=th.panel_hi, border_radius=26,
-                      effects=ui.Effects(shadow_alpha=0.55, shadow_blur=18, shadow_offset=(0, 10)))
+        if th.light:
+            sky = th.confetti[5] if len(th.confetti) > 5 else th.accent
+            ui.draw_sticker(c, rect, ui._gradient_cached(ui.px(w), ui.px(h), ui.mix(sky, "#FFFFFF", .25),
+                                                         sky, "vertical"),
+                            th, border_radius=28, depth=8, outline_width=3)
+        else:
+            ui.draw_shape(c, "rounded_rect", rect, ui._gradient_cached(w, h, th.panel_hi, th.panel,
+                                                                       "vertical"),
+                          outline=th.panel_hi, border_radius=26,
+                          effects=ui.Effects(shadow_alpha=0.55, shadow_blur=18, shadow_offset=(0, 10)))
         per = 1.1
         i = int(now / per) % len(SPELL)
         k = min(1.0, (now % per) / 0.35)
@@ -502,10 +555,30 @@ class Menu:
         if pa and pb:
             from multiplayer_ui import draw_bot_skeleton
             pts = [[(1 - k) * p[0] + k * q[0], (1 - k) * p[1] + k * q[1]] for p, q in zip(pa, pb)]
-            draw_bot_skeleton(c, (x + 40, y + 40, w - 80, h - 190), pts, th.accent)
+            if th.light:
+                draw_bot_skeleton(c, (x + 40, y + 40, w - 80, h - 190), pts, "#FFFFFF",
+                                  joint=th.accent2, joint_outline=th.ink)
+            else:
+                draw_bot_skeleton(c, (x + 40, y + 40, w - 80, h - 190), pts, th.accent)
         # the word with the current letter highlighted
         from multiplayer_ui import draw_word
-        draw_word(c, list(SPELL), i, (x + w / 2, y + h - 80), 1.05, th, max_width=w - 60)
+        if th.light:
+            ui.draw_sticker(c, (x + 40, y + h - 120, w - 80, 80), th.panel, th, border_radius=20,
+                            depth=4)
+        draw_word(c, list(SPELL), i, (x + w / 2, y + h - 80), 1.05, th, max_width=w - 100)
+
+
+def big_title(c, text, pos, scale, th, anchor="midleft"):
+    """Chunky display heading; on light themes it gets a hard pink offset shadow."""
+    if th.light:
+        o = 1.5 + scale * 1.2
+        ui.draw_text(c, text, (pos[0] + o, pos[1] + o), scale=scale, font=ui.FONT_BOLD,
+                     anchor=anchor, color=th.accent2, shadow=False)
+        ui.draw_text(c, text, pos, scale=scale, font=ui.FONT_BOLD, anchor=anchor, color=th.accent,
+                     shadow=False)
+    else:
+        ui.draw_text(c, text, pos, scale=scale, thickness=3, font=ui.FONT_BOLD, anchor=anchor,
+                     color=th.accent)
 
 
 def _upper_code(box):

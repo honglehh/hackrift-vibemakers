@@ -7,7 +7,7 @@
     python main.py --mode classic                         the original pygame trainer (game.py)
 
 Start a server for battle mode first:  python server.py --bots 5
-Options: --camera N | --layout layout_config.json | --theme CYBER_DARK|NEON_ARCADE|CLEAN_SLATE
+Options: --camera N | --layout layout_config.json | --theme FESTIVAL|CYBER_DARK|NEON_ARCADE|CLEAN_SLATE
 """
 from __future__ import annotations
 
@@ -33,7 +33,7 @@ def main(argv=None):
     ap.add_argument("--minutes", type=float, default=2.0, help="sprint length (solo mode)")
     ap.add_argument("--camera", type=int, default=config.CAMERA_INDEX)
     ap.add_argument("--layout", default=str(config.ROOT / "layout_config.json"))
-    ap.add_argument("--theme", choices=list(ui.THEMES), default="CYBER_DARK")
+    ap.add_argument("--theme", choices=list(ui.THEMES), default=ui.DEFAULT_THEME)
     args = ap.parse_args(argv)
 
     from game import ensure_assets

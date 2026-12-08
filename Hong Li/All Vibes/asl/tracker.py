@@ -22,7 +22,7 @@ class HandObservation:
 
 def handedness_swapped() -> bool:
     """MediaPipe's label is right only for mirrored frames; correct otherwise."""
-    return (not config.FLIP_CAMERA) != config.SWAP_HANDEDNESS
+    return not config.FLIP_CAMERA
 
 
 def prepare_frame(frame_bgr: np.ndarray) -> np.ndarray:

@@ -11,8 +11,7 @@ Usage:
     python calibrate.py --letters MNSTE     # just the ones you struggle with
     python calibrate.py --samples 80 --train   # more samples, retrain at the end
 
-Keys: SPACE record | S skip | B back | I swap left/right hand label | ESC save & quit
-Check the on-screen hand label matches the hand you are using before recording.
+Keys: SPACE record | S skip | B back | ESC save & quit
 """
 from __future__ import annotations
 
@@ -105,7 +104,7 @@ def main():
         if not hands:
             put(frame, "No hand detected", (w - 330, 50), 1.0, (0, 0, 255))
         else:
-            put(frame, f"{hands[0].handedness} hand (I = swap)", (w - 330, 50), 0.8, (0, 255, 255))
+            put(frame, f"{hands[0].handedness} hand", (w - 330, 50), 0.8, (0, 255, 255))
         cv2.imshow(win, frame)
 
         key = cv2.waitKey(1) & 0xFF
@@ -117,9 +116,6 @@ def main():
             idx += 1
         elif key in (ord("b"), ord("B")) and not recording:
             idx = max(0, idx - 1)
-        elif key in (ord("i"), ord("I")) and not recording:
-            config.SWAP_HANDEDNESS = not config.SWAP_HANDEDNESS
-            config.save_user_settings()
 
     if buffer and recording:
         saved += db.add_samples(conn, buffer[0][0], [f for _, f in buffer])

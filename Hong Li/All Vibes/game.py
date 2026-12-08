@@ -3,11 +3,13 @@
     python game.py [--camera 0] [--difficulty 1|2|3] [--mode mixed|alphabet|word]
 
 Keys: SPACE skip prompt | 1/2/3 difficulty, 0 any | M mixed, L letters, W words
-      H always show tip | D debug (top-3 probabilities) | I swap left/right hand label
+      T words as: spell A-Z / make the ASL sign / both
+      H always show tip | O hand outline overlay | D debug (top-3 probabilities)
       F11 fullscreen | ESC exit (back to the menu when started from main.py)
 
 Developer mode (F12 or --dev; removed when config.DEV_TOOLS_AVAILABLE = False):
-      LEFT/RIGHT pick letter (incl. NONE) | R record samples | DEL twice: clear
+      LEFT/RIGHT pick letter (incl. NONE) or word sign | UP/DOWN letters <-> word signs
+      R record samples (a word sign: a 2.5 s clip after a countdown) | DEL twice: clear
       F set reference hand from your samples | Shift+F restore default reference
       ENTER retrain in the background, then hot-load the new model
 """
@@ -29,13 +31,21 @@ import pygame
 import config
 from asl import db
 from asl.classifier import SignClassifier
+from asl.coach import Coach
+from asl.handart import render_hand
 from asl.dynamic import DynamicRecognizer
 from asl.features import HAND_CONNECTIONS
 from asl.features import normalize_landmarks
 from asl.handmodel import canonical_features
+from asl.wordsigns import MATCH_THRESHOLD as SIGN_THRESHOLD
+from asl.wordsigns import WORD_SIGNS, WordSignRecognizer, handshape_features, is_word_sign
 from asl.tracker import HandTracker, draw_skeleton, open_camera, prepare_frame
 
+COACH_AFTER = 1.5          # seconds into a letter before the coach starts correcting
 DEV_LETTERS = [chr(c) for c in range(ord("A"), ord("Z") + 1)] + [config.NONE_LABEL]
+DEV_ITEMS = DEV_LETTERS + [ws.sign_id for ws in WORD_SIGNS]   # letters, NONE, word signs
+CLIP_SECONDS = 2.5         # length of one word-sign recording
+CLIP_LEAD = 1.5            # countdown before it starts
 MIN_SAMPLES_FOR_REFERENCE = 10
 
 W, H = 1280, 720
@@ -90,15 +100,39 @@ def init_render_scale() -> float:
     return S
 
 
-BG = (14, 17, 26)
-CARD = (26, 31, 46)
-CARD_HI = (36, 43, 64)
-TEXT = (232, 236, 245)
-MUTED = (140, 150, 172)
-ACCENT = (0, 200, 255)
-GOOD = (60, 220, 130)
-BAD = (255, 90, 100)
-WARN = (255, 196, 60)
+# Colours follow ui_toolkit's FESTIVAL theme (RGB here, for pygame).
+BG = (246, 203, 63)
+CARD = (255, 248, 231)
+CARD_HI = (255, 237, 184)
+TEXT = (30, 42, 90)
+MUTED = (94, 100, 137)
+ACCENT = (45, 78, 181)
+PINK = (230, 77, 141)
+SKY = (127, 167, 238)
+GOOD = (46, 159, 94)
+BAD = (226, 69, 59)
+WARN = (238, 131, 32)
+INK = (30, 42, 90)
+ON_INK = (255, 248, 231)
+TRACK = (222, 210, 176)
+_BG_CACHE: dict = {}
+
+
+def fill_bg(surf):
+    """Paint the festival background (cached per size)."""
+    size = surf.get_size()
+    img = _BG_CACHE.get(size)
+    if img is None:
+        try:
+            import ui_toolkit
+            bgr = ui_toolkit.festival_background(size[0], size[1], bunting=False, confetti=0.7)
+            rgb = np.ascontiguousarray(bgr[:, :, ::-1])
+            img = pygame.image.frombuffer(rgb.tobytes(), size, "RGB").copy()
+        except Exception:  # noqa: BLE001 - plain colour if the toolkit is unavailable
+            img = pygame.Surface(size)
+            img.fill(BG)
+        _BG_CACHE[size] = img
+    surf.blit(img, (0, 0))
 
 
 # --------------------------------------------------------------------------- vision thread
@@ -112,6 +146,16 @@ class VisionWorker(threading.Thread):
         self.min_conf = min_conf
         self.dynamic = DynamicRecognizer()
         self.trail_letter = None   # set by the game when the target is J or Z
+        try:
+            conn = db.connect()
+            clips = db.load_clips(conn)
+            conn.close()
+        except Exception:  # noqa: BLE001 - the built-in templates still work
+            clips = {}
+        self.words = WordSignRecognizer(clips)
+        self.sign_target = None    # set by the game when the target is a word sign
+        self.sign_all = False      # debug: score every word sign each frame
+        self._clip = None          # word-sign recording in progress (dev mode)
         self.events: queue.Queue = queue.Queue()
         self.lock = threading.Lock()
         self.snapshot = None
@@ -131,6 +175,19 @@ class VisionWorker(threading.Thread):
 
     def cancel_recording(self) -> None:
         self._rec_label = None
+        self._clip = None
+
+    def start_clip(self, label: str, seconds=CLIP_SECONDS, lead=CLIP_LEAD) -> None:
+        """Record a word sign: a countdown, then ``seconds`` of hand frames."""
+        t = time.perf_counter()
+        self._clip = {"label": label, "start": t + lead, "end": t + lead + seconds, "frames": []}
+
+    def reload_clips(self, clips: dict) -> None:
+        self.words.set_clips(clips)
+
+    @property
+    def recording(self) -> bool:
+        return self._rec_label is not None or self._clip is not None
 
     def run(self):
         try:
@@ -175,14 +232,24 @@ class VisionWorker(threading.Thread):
             event = self.dynamic.detect()
             if event:
                 self.events.put(event)
+            frame_rec = self.words.update(hand.raw, hand.features, hand.handedness, t=now,
+                                          frame_h=rgb.shape[0], pixels=hand.pixels)
+            tgt = self.sign_target
+            if tgt and self._clip is None:
+                ev = self.words.detect(tgt)
+                if ev:
+                    self.events.put(ev)
+            clip = self._clip
+            if clip is not None and clip["start"] <= now <= clip["end"]:
+                clip["frames"].append(frame_rec)
             label = self._rec_label
             if label is not None:
                 self._rec_buf.append(hand.features.copy())
                 if len(self._rec_buf) >= self._rec_target:
-                    self.dev_events.put((label, self._rec_buf))
+                    self.dev_events.put(("samples", label, self._rec_buf))
                     self._rec_label = None
             color = (60, 220, 130) if pred.label else (0, 200, 255)
-            if self._rec_label is not None:
+            if self.recording:
                 color = (255, 70, 70)
             draw_skeleton(rgb, hand.pixels, color=color)
             trail_letter = self.trail_letter
@@ -194,14 +261,31 @@ class VisionWorker(threading.Thread):
         else:
             self.classifier.reset()
             self.dynamic.mark_gap(now)       # brief drop-outs don't cancel a stroke
+            self.words.mark_gap(now)
+        clip = self._clip
+        if clip is not None and now > clip["end"]:
+            self.dev_events.put(("clip", clip["label"], clip["frames"]))
+            self._clip = None
         dyn_state = {k: self.dynamic.state(k) for k in ("J", "Z")}
+        tgt = self.sign_target
+        sign_score = self.words.last_score[1] if self.words.last_score[0] == tgt else 0.0
+        if not self.words.frames:
+            sign_score = 0.0
+        sign_all = self.words.scores() if self.sign_all and hands else {}
         view = cv2.resize(rgb, srect(CAM_RECT).size, interpolation=cv2.INTER_AREA)
         with self.lock:
             rec = None
             if self._rec_label is not None:
                 rec = (self._rec_label, len(self._rec_buf), self._rec_target)
-            self.snapshot = {"t": now, "frame": view, "hand": hand, "pred": pred,
-                             "dyn": dyn_scores, "dyn_state": dyn_state, "fps": fps, "rec": rec}
+            clip = self._clip
+            if clip is not None:      # (label, done, total, seconds until it starts)
+                total = clip["end"] - clip["start"]
+                rec = (clip["label"], max(0.0, min(total, now - clip["start"])), total,
+                       max(0.0, clip["start"] - now))
+            self.snapshot = {"t": now, "frame": view, "frame_size": (rgb.shape[1], rgb.shape[0]),
+                             "hand": hand, "pred": pred,
+                             "dyn": dyn_scores, "dyn_state": dyn_state, "fps": fps, "rec": rec,
+                             "sign_score": sign_score, "sign_all": sign_all}
 
     def latest(self):
         with self.lock:
@@ -213,10 +297,20 @@ class VisionWorker(threading.Thread):
 
 # --------------------------------------------------------------------------- drawing helpers
 class SFont:
-    """A font rendered at S x its logical size; size() reports logical units."""
+    """A font rendered at S x its logical size; size() reports logical units.
+    ``weight`` picks the same TrueType file as ui_toolkit (regular / semibold /
+    bold / display); falls back to a system font."""
 
-    def __init__(self, name, size, bold=False):
-        self.f = pygame.font.SysFont(name, max(1, round(size * S)), bold=bold)
+    def __init__(self, name, size, bold=False, weight=None):
+        path, k = None, 1.0
+        try:
+            import ui_toolkit
+            path = ui_toolkit.font_path(weight or ("bold" if bold else "regular"))
+            k = ui_toolkit.font_scale(weight or ("bold" if bold else "regular"))
+        except Exception:  # noqa: BLE001
+            pass
+        px = max(1, round(size * S * k))
+        self.f = pygame.font.Font(path, px) if path else pygame.font.SysFont(name, px, bold=bold)
 
     def render(self, s, aa, color):
         return self.f.render(s, aa, color)
@@ -230,11 +324,12 @@ class Fonts:
     def __init__(self):
         name = "segoeui,helveticaneue,arial"
         self.s = SFont(name, 18)
+        self.sb = SFont(name, 18, weight="semibold")
         self.m = SFont(name, 24)
-        self.mb = SFont(name, 24, bold=True)
-        self.l = SFont(name, 34, bold=True)
-        self.xl = SFont(name, 56, bold=True)
-        self.huge = SFont(name, 110, bold=True)
+        self.mb = SFont(name, 24, bold=True, weight="semibold")
+        self.l = SFont(name, 34, bold=True, weight="display")
+        self.xl = SFont(name, 56, bold=True, weight="display")
+        self.huge = SFont(name, 96, bold=True, weight="display")
 
 
 def text(surf, font, s, pos, color=TEXT, anchor="topleft"):
@@ -246,11 +341,27 @@ def text(surf, font, s, pos, color=TEXT, anchor="topleft"):
                        round(prect.w / S), round(prect.h / S))
 
 
-def card(surf, rect, color=CARD, radius=14):
+def card(surf, rect, color=CARD, radius=14, depth=4, outline=2):
+    """Sticker card: hard ink shadow, flat fill, ink outline."""
+    rect = pygame.Rect(rect)
+    if depth:
+        gd.rect(surf, INK, rect.move(0, depth), border_radius=radius)
     gd.rect(surf, color, rect, border_radius=radius)
+    if outline:
+        gd.rect(surf, INK, rect, outline, border_radius=radius)
 
 
-def ring(surf, center, radius, frac, color, width=12, bg=(50, 58, 80)):
+def pill_text(surf, font, s, pos, color=ON_INK, anchor="topleft", bg=INK):
+    """Text on a small ink pill - readable on top of the camera image."""
+    w, h = font.size(str(s))
+    box = pygame.Rect(0, 0, int(w) + 20, int(h) + 6)
+    setattr(box, anchor, pos)
+    gd.rect(surf, bg, box, border_radius=box.height // 2)
+    text(surf, font, s, box.center, color, "center")
+    return box
+
+
+def ring(surf, center, radius, frac, color, width=12, bg=TRACK):
     gd.circle(surf, bg, center, radius, width)
     if frac <= 0:
         return
@@ -277,17 +388,62 @@ def wrap_lines(font, s, width):
     return lines + ([cur] if cur else [])
 
 
-def draw_hand_diagram(surf, rect, feats, color, width=3, dot=4):
+FINGER_COLORS = ((230, 77, 141), (45, 78, 181), (46, 159, 94), (238, 131, 32), (123, 82, 193))
+_FINGER_IDX = ((1, 2, 3, 4), (5, 6, 7, 8), (9, 10, 11, 12), (13, 14, 15, 16), (17, 18, 19, 20))
+_PALM = (0, 1, 5, 9, 13, 17)
+
+
+def hand_fit(feats, rect, pad=0.14):
+    """Transform (feature xy -> logical px) that centres and fits a hand in rect.
+    Apply the same transform to another hand to overlay it on this one."""
+    pts = np.asarray(feats, dtype=float).reshape(21, 3)[:, :2]
+    lo, hi = pts.min(0), pts.max(0)
+    span = np.maximum(hi - lo, 0.6)               # don't over-zoom very flat hands
+    s = min(rect.width * (1 - 2 * pad) / span[0], rect.height * (1 - 2 * pad) / span[1])
+    mid = (lo + hi) / 2
+    cx, cy = rect.center
+    return lambda p: (cx + (p[0] - mid[0]) * s, cy + (p[1] - mid[1]) * s), s
+
+
+def draw_hand_diagram(surf, rect, feats, fit=None, live=False):
+    """Reference hand (palm shape + one colour per finger, nearer fingers on top),
+    or with live=True a thin overlay of the player's hand. ``fit`` comes from
+    hand_fit() so both hands share one placement."""
     if feats is None:
         return
-    pts = np.asarray(feats, dtype=float).reshape(21, 3)[:, :2]
-    cx, cy = rect.centerx, rect.centery + rect.height * 0.32
-    s = rect.height * 0.5
-    xy = [(cx + x * s, cy + y * s) for x, y in pts]
-    for a, b in HAND_CONNECTIONS:
-        gd.line(surf, color, xy[a], xy[b], width)
-    for p in xy:
-        gd.circle(surf, color, p, dot)
+    pts3 = np.asarray(feats, dtype=float).reshape(21, 3)
+    f = fit or hand_fit(feats, rect)[0]
+    xy = [f(p) for p in pts3[:, :2]]
+    old_clip = surf.get_clip()
+    surf.set_clip(srect(rect.inflate(-4, -4)))
+    if live:
+        for a, b in HAND_CONNECTIONS:
+            gd.line(surf, INK, xy[a], xy[b], 3)
+        for i, p in enumerate(xy):
+            gd.circle(surf, INK, p, 5 if i in (4, 8, 12, 16, 20) else 3.5)
+            gd.circle(surf, (255, 255, 255), p, 3 if i in (4, 8, 12, 16, 20) else 2)
+        surf.set_clip(old_clip)
+        return
+    # palm
+    palm = [spt(xy[i]) for i in _PALM]
+    pygame.draw.polygon(surf, CARD_HI, palm)
+    pygame.draw.polygon(surf, INK, palm, max(1, sc(2)))
+    # fingers, farthest first (MediaPipe z: smaller = nearer the camera)
+    order = sorted(range(5), key=lambda k: -float(np.mean(pts3[list(_FINGER_IDX[k]), 2])))
+    for k in order:
+        chain = _FINGER_IDX[k]
+        col = FINGER_COLORS[k]
+        for a, b in zip(chain, chain[1:]):
+            gd.line(surf, INK, xy[a], xy[b], 11)
+        for a in chain:
+            gd.circle(surf, INK, xy[a], 5.5)
+        for a, b in zip(chain, chain[1:]):
+            gd.line(surf, col, xy[a], xy[b], 7)
+        for a in chain[:-1]:
+            gd.circle(surf, col, xy[a], 3.5)
+        gd.circle(surf, INK, xy[chain[-1]], 7)          # fingertip
+        gd.circle(surf, col, xy[chain[-1]], 5)
+    surf.set_clip(old_clip)
 
 
 # --------------------------------------------------------------------------- game
@@ -298,11 +454,20 @@ class Game:
         self.signs = db.load_signs(self.conn)
         self.difficulty = args.difficulty
         self.mode = None if args.mode == "mixed" else args.mode
+        self.style = getattr(args, "style", None) or config.WORD_STYLE   # spell | sign | both
         self.score = 0
         self.streak = 0
         self.best_streak = 0
         self.letters_done = 0
         self.show_tip_always = False
+        self.coach = Coach()
+        self.show_overlay = True   # translucent outline of the target hand on the camera
+        self._ov = None            # smoothed (wrist x, wrist y, palm length) in logical px
+        self._ov_hand = False      # was a hand in view last frame
+        self._ov_cache: dict = {}
+        self._ov_imgs: dict = {}   # (letter, mirror) -> (RGBA array, wrist), filled in the background
+        threading.Thread(target=self._prerender_outlines, daemon=True).start()
+        self.coach_hint = None     # live correction from asl.coach ("Curl your ring finger")
         self.debug = False
         self.flash = None          # (text, color, until)
         self.prompt = None
@@ -324,22 +489,37 @@ class Game:
         self.dev = not self.dev
         if self.dev:
             self.dev_letter = self.target or self.dev_letter
-            self.dev_counts = db.sample_counts(self.conn)
-            self.dev_status = ("Dev mode: record your own samples for each letter", ACCENT)
+            self.dev_counts = self._dev_counts()
+            self.dev_status = ("Dev mode: record your own letters and word signs", ACCENT)
         else:
             if self.worker:
                 self.worker.cancel_recording()
         self.prompt = None
         self.next_prompt()
 
+    def _dev_counts(self):
+        return {**db.sample_counts(self.conn), **db.clip_counts(self.conn)}
+
     def dev_select(self, step):
-        i = (DEV_LETTERS.index(self.dev_letter) + step) % len(DEV_LETTERS)
-        self.dev_letter = DEV_LETTERS[i]
+        i = (DEV_ITEMS.index(self.dev_letter) + step) % len(DEV_ITEMS)
+        self.dev_letter = DEV_ITEMS[i]
+        self.clear_armed_until = 0.0
+        self.next_prompt()
+
+    def dev_jump(self):
+        """UP / DOWN: between the letters and the word signs."""
+        words = is_word_sign(self.dev_letter)
+        self.dev_letter = DEV_LETTERS[0] if words else WORD_SIGNS[0].sign_id
         self.clear_armed_until = 0.0
         self.next_prompt()
 
     def dev_record(self):
         L = self.dev_letter
+        if is_word_sign(L):
+            self.worker.start_clip(L)
+            self.dev_status = (f"Get ready to sign {self.signs[L].label}: recording starts after "
+                               f"the countdown and lasts {CLIP_SECONDS:.1f} s", BAD)
+            return
         if L != config.NONE_LABEL and self.signs[L].motion_type == "dynamic":
             self.dev_status = (f"{L} is a motion letter: it's matched by its path, not recorded", WARN)
             return
@@ -351,9 +531,22 @@ class Game:
 
     def dev_save_recording(self, label, feats):
         db.add_samples(self.conn, label, feats)
-        self.dev_counts = db.sample_counts(self.conn)
+        self.dev_counts = self._dev_counts()
         self.dev_status = (f"Saved {len(feats)} samples for {label} "
                            f"({self.dev_counts.get(label, 0)} total). ENTER to retrain.", GOOD)
+
+    def dev_save_clip(self, label, frames):
+        name = self.signs[label].label if label in self.signs else label
+        if len(frames) < 10:
+            self.dev_status = (f"Too little hand in view for {name} ({len(frames)} frames) - "
+                               "not saved. Press R to try again.", WARN)
+            return
+        db.add_clip(self.conn, label, frames)
+        if self.worker:
+            self.worker.reload_clips(db.load_clips(self.conn))
+        self.dev_counts = self._dev_counts()
+        self.dev_status = (f"Saved your {name} ({self.dev_counts.get(label, 0)} recordings). "
+                           "It is matched against them from now on - try it!", GOOD)
 
     def dev_clear(self, now):
         L = self.dev_letter
@@ -361,9 +554,17 @@ class Game:
             self.clear_armed_until = now + 3.0
             self.dev_status = (f"Press DEL again within 3 s to delete ALL your {L} samples", WARN)
             return
-        n = db.delete_samples(self.conn, L)
         self.clear_armed_until = 0.0
-        self.dev_counts = db.sample_counts(self.conn)
+        if is_word_sign(L):
+            n = db.delete_clips(self.conn, L)
+            if self.worker:
+                self.worker.reload_clips(db.load_clips(self.conn))
+            self.dev_counts = self._dev_counts()
+            self.dev_status = (f"Deleted {n} recordings of {self.signs[L].label}; "
+                               "back to the built-in version", WARN)
+            return
+        n = db.delete_samples(self.conn, L)
+        self.dev_counts = self._dev_counts()
         self.dev_status = (f"Deleted {n} samples for {L}. ENTER to retrain.", WARN)
 
     def dev_set_reference(self, restore_default=False):
@@ -371,7 +572,21 @@ class Game:
         if L == config.NONE_LABEL:
             self.dev_status = ("NONE has no reference hand", MUTED)
             return
-        if restore_default:
+        if is_word_sign(L):
+            name = self.signs[L].label
+            ws = next(w for w in WORD_SIGNS if w.sign_id == L)
+            if restore_default:
+                feats = handshape_features(*ws.start)
+                msg = f"{name} reference restored to the built-in hand"
+            else:
+                clips = db.load_clips(self.conn).get(L, [])
+                firsts = [np.asarray(fr["f"]) for c in clips for fr in c[: max(1, len(c) // 3)]]
+                if not firsts:
+                    self.dev_status = (f"Record {name} first (R)", WARN)
+                    return
+                feats = normalize_landmarks(np.mean(firsts, axis=0).reshape(21, 3), "Right")
+                msg = f"{name} reference hand set from how your recordings start"
+        elif restore_default:
             feats = canonical_features(L)
             msg = f"{L} reference restored to the built-in shape"
         else:
@@ -384,6 +599,7 @@ class Game:
             msg = f"{L} reference set to the average of your {len(samples)} samples"
         db.set_reference(self.conn, L, feats)
         self.signs = db.load_signs(self.conn)
+        self._ov_imgs, self._ov_cache = {}, {}   # reference hands may have changed
         self.dev_status = (msg, GOOD)
 
     def dev_retrain(self):
@@ -407,8 +623,11 @@ class Game:
         """Called every frame: pick up finished recordings and trainings."""
         if self.worker:
             while not self.worker.dev_events.empty():
-                label, feats = self.worker.dev_events.get_nowait()
-                self.dev_save_recording(label, feats)
+                kind, label, data = self.worker.dev_events.get_nowait()
+                if kind == "clip":
+                    self.dev_save_clip(label, data)
+                else:
+                    self.dev_save_recording(label, data)
         if self.training and self.train_result is not None:
             ok, summary = self.train_result
             self.training = False
@@ -423,13 +642,13 @@ class Game:
         if self.dev:
             L = self.dev_letter
             seq = [] if L == config.NONE_LABEL else [L]
-            self.prompt = db.Prompt(-1, L, "alphabet", 0, seq)
+            self.prompt = db.Prompt(-1, L, "word" if is_word_sign(L) else "alphabet", 0, seq, "sign")
             self.step, self.hold, self.cooldown_until = 0, 0.0, 0.0
             self.letter_started = time.perf_counter()
             self.word_done_at, self.last_t = None, None
             return
         exclude = self.prompt.prompt_id if self.prompt else None
-        self.prompt = db.random_prompt(self.conn, self.difficulty, self.mode, exclude)
+        self.prompt = db.random_prompt(self.conn, self.difficulty, self.mode, exclude, self.style)
         self.step = 0
         self.hold = 0.0
         self.cooldown_until = 0.0
@@ -448,7 +667,8 @@ class Game:
             self.step += 1
             self.hold = 0.0
             self.word_done_at = now
-            self.flash = (f"{self.dev_letter} recognised", GOOD, now + 1.0)
+            self.flash = (f"{self.signs[self.dev_letter].label if self.dev_letter in self.signs else self.dev_letter} recognised",
+                          GOOD, now + 1.0)
             return
         elapsed = now - self.letter_started
         self.score += config.POINTS_PER_LETTER + max(0, int(5 - elapsed))
@@ -483,10 +703,12 @@ class Game:
         if target is None or snap is None:
             return
         sign = self.signs.get(target)
-        if sign and sign.motion_type == "dynamic":
+        self.update_coach(snap, sign, target, now)
+        if sign and sign.motion_type in ("dynamic", "sign"):
             for ev in events:
                 if ev.letter == target and now >= self.cooldown_until:
-                    self.flash = (f"{ev.letter} motion recognised ({ev.score:.2f})", GOOD, now + 0.9)
+                    what = "sign" if sign.motion_type == "sign" else "motion"
+                    self.flash = (f"{sign.label} {what} recognised ({ev.score:.2f})", GOOD, now + 0.9)
                     self.complete_letter(now)
                     return
             return
@@ -500,9 +722,21 @@ class Game:
         if self.hold >= config.HOLD_SECONDS:
             self.complete_letter(now)
 
+    def update_coach(self, snap, sign, target, now):
+        """Compare the live hand with the reference once the player has had a go."""
+        hand, pred = snap.get("hand"), snap.get("pred")
+        trying = now - self.letter_started > COACH_AFTER and now >= self.cooldown_until
+        right = pred is not None and pred.label == target
+        if (sign is None or hand is None or not trying or right or self.dev
+                or sign.motion_type == "sign"):           # word signs: the description guides
+            self.coach.reset()
+            self.coach_hint = None
+            return
+        self.coach_hint = self.coach.update(hand.features, sign.canonical_landmarks, target, pred, now)
+
     # ---- rendering
     def draw(self, surf, fonts, snap, now):
-        surf.fill(BG)
+        fill_bg(surf)
         self.draw_top(surf, fonts)
         self.draw_camera(surf, fonts, snap)
         self.draw_status(surf, fonts, snap)
@@ -514,44 +748,73 @@ class Game:
             tw, th = fonts.l.size(msg)
             box = pygame.Rect(0, 0, int(tw) + 36, int(th) + 16)
             box.center = (CAM_RECT.centerx, CAM_RECT.top + 44)
-            card(surf, box, (10, 12, 20), 12)
+            card(surf, box, CARD, 14, depth=5)
             text(surf, fonts.l, msg, box.center, color, "center")
 
     def draw_dev_overlay(self, surf, fonts, snap):
         # Sample coverage strip across the top of the camera view.
-        n = len(DEV_LETTERS)
-        cw = CAM_RECT.width / n
+        words = is_word_sign(self.dev_letter)
+        items = [w.sign_id for w in WORD_SIGNS] if words else DEV_LETTERS
+        if words:                                  # 9 at a time around the selection
+            i0 = max(0, min(items.index(self.dev_letter) - 4, len(items) - 9))
+            items = items[i0:i0 + 9]
+        cw = CAM_RECT.width / len(items)
         need = config.DEV_SAMPLES_PER_LETTER
-        for i, L in enumerate(DEV_LETTERS):
+        for i, L in enumerate(items):
             r = pygame.Rect(int(CAM_RECT.x + i * cw), CAM_RECT.y, int(cw) - 1, 34)
             c = self.dev_counts.get(L, 0)
-            dynamic = L != config.NONE_LABEL and self.signs[L].motion_type == "dynamic"
-            color = (45, 50, 66) if dynamic else BAD if c == 0 else WARN if c < need else GOOD
+            if words:                              # green once you have a recording
+                color = GOOD if c >= 2 else WARN if c else CARD_HI
+            else:
+                dynamic = L != config.NONE_LABEL and self.signs[L].motion_type == "dynamic"
+                color = TRACK if dynamic else BAD if c == 0 else WARN if c < need else GOOD
             if L == self.dev_letter:
                 gd.rect(surf, TEXT, r.inflate(2, 2), 2)
             gd.rect(surf, color, r.inflate(-4, -4), border_radius=4)
-            text(surf, fonts.s, "--" if L == config.NONE_LABEL else L, r.center, (10, 12, 20), "center")
+            lab = "--" if L == config.NONE_LABEL else self.signs[L].label if words else L
+            if words and fonts.s.size(lab)[0] > cw - 10:
+                lab = lab[: max(3, int((cw - 10) / 10))] + "."
+            text(surf, fonts.s, lab, r.center, INK, "center")
         # Recording progress.
         rec = snap.get("rec") if snap else None
         if rec:
-            label, got, target = rec
+            label, got, target = rec[:3]
+            lead = rec[3] if len(rec) > 3 else 0.0
+            name = self.signs[label].label if label in self.signs else label
             bar = pygame.Rect(CAM_RECT.x, CAM_RECT.bottom - 34, CAM_RECT.width, 34)
-            gd.rect(surf, (40, 10, 14), bar)
-            fill = bar.copy()
-            fill.width = int(bar.width * got / max(target, 1))
-            gd.rect(surf, BAD, fill)
-            msg = f"REC {label}  {got}/{target}" + ("" if snap["hand"] is not None else "  (no hand - paused)")
-            text(surf, fonts.mb, msg, bar.center, TEXT, "center")
+            gd.rect(surf, INK, bar)
+            if lead > 0:                           # word-sign clip: countdown first
+                msg = f"Get ready to sign {name} ...  {math.ceil(lead)}"
+                box = pygame.Rect(0, 0, 220, 150)
+                box.center = CAM_RECT.center
+                card(surf, box, CARD, 18, depth=6)
+                text(surf, fonts.huge, str(math.ceil(lead)), box.center, BAD, "center")
+            else:
+                fill = bar.copy()
+                fill.width = int(bar.width * got / max(target, 1e-6))
+                gd.rect(surf, BAD, fill)
+                if len(rec) > 3:
+                    msg = f"REC {name}  - sign it now!  {target - got:.1f}s"
+                else:
+                    msg = f"REC {label}  {got}/{target}"
+                if snap["hand"] is None:
+                    msg += "  (no hand)"
+            text(surf, fonts.mb, msg, bar.center, ON_INK, "center")
 
     def draw_dev_panel(self, surf, fonts, rect, now):
-        card(surf, rect, (22, 34, 48))
-        gd.rect(surf, ACCENT, rect, 2, border_radius=14)
+        card(surf, rect, CARD)
+        gd.rect(surf, ACCENT, rect.inflate(-6, -6), 2, border_radius=11)
         L = self.dev_letter
         x, y = rect.x + 14, rect.y + 10
-        text(surf, fonts.mb, f"DEV  <  {L}  >", (x, y), ACCENT)
-        text(surf, fonts.s, f"your samples: {self.dev_counts.get(L, 0)}", (rect.right - 14, y + 4),
-             TEXT, "topright")
-        keys = ["R record   DEL clear   arrows: letter",
+        words = is_word_sign(L)
+        name = self.signs[L].label if words else L
+        what = "recordings" if words else "samples"
+        count = f"your {what}: {self.dev_counts.get(L, 0)}"
+        room = rect.width - 40 - fonts.s.size(count)[0]
+        head = fonts.mb if fonts.mb.size(f"DEV  <  {name}  >")[0] <= room else fonts.sb
+        text(surf, head, f"DEV  <  {name}  >", (x, y + (0 if head is fonts.mb else 3)), ACCENT)
+        text(surf, fonts.s, count, (rect.right - 14, y + 4), TEXT, "topright")
+        keys = ["R record   DEL clear   <> item  ^v " + ("letters" if words else "word signs"),
                 "F set reference   Shift+F default ref",
                 "ENTER retrain" + ("  (training...)" if self.training else "") + "   F12 exit"]
         for i, k in enumerate(keys):
@@ -561,36 +824,123 @@ class Game:
             text(surf, fonts.s, line, (x, y + 102 + i * 20), color)
 
     def draw_top(self, surf, fonts):
-        text(surf, fonts.l, "ASL Fingerspelling", (22, 22), TEXT)
-        text(surf, fonts.s, "hold each sign steadily to fill the ring", (24, 64), MUTED)
+        text(surf, fonts.l, "ASL Fingerspelling", (24, 22), PINK)
+        text(surf, fonts.l, "ASL Fingerspelling", (22, 20), ACCENT)
+        text(surf, fonts.sb, "hold each sign steadily to fill the ring", (24, 64), TEXT)
         stats = [("SCORE", self.score, ACCENT), ("STREAK", self.streak, WARN),
                  ("BEST", self.best_streak, GOOD), ("LETTERS", self.letters_done, TEXT)]
-        x = 470
+        x = W - 20 - (190 + 130 * 3 + 10 * 3)          # right edge lines up with the panels
         for label, val, color in stats:
             r = pygame.Rect(x, 16, 190 if label == "SCORE" else 130, 66)
             card(surf, r)
-            text(surf, fonts.s, label, (r.x + 14, r.y + 8), MUTED)
-            text(surf, fonts.l, val, (r.x + 14, r.y + 26), color)
+            text(surf, fonts.sb, label, (r.x + 14, r.y + 6), MUTED)
+            text(surf, fonts.l, val, (r.x + 14, r.y + 24), color)
             x = r.right + 10
 
     def draw_camera(self, surf, fonts, snap):
-        card(surf, CAM_RECT.inflate(8, 8), CARD, 10)
+        card(surf, CAM_RECT.inflate(8, 8), SKY, 12, depth=6, outline=3)
         if snap is None:
             text(surf, fonts.m, "Starting camera...", CAM_RECT.center, MUTED, "center")
             return
         frame = snap["frame"]
         img = pygame.image.frombuffer(frame.tobytes(), (frame.shape[1], frame.shape[0]), "RGB")
         surf.blit(img, srect(CAM_RECT).topleft)
-        text(surf, fonts.s, f"{snap['fps']:.0f} fps", (CAM_RECT.right - 12, CAM_RECT.bottom - 10),
-             MUTED, "bottomright")
+        if self.show_overlay and not self.dev:
+            self.draw_overlay(surf, fonts, snap)
+        pill_text(surf, fonts.s, f"{snap['fps']:.0f} fps", (CAM_RECT.right - 10, CAM_RECT.bottom - 10),
+                  anchor="bottomright")
         hand = snap["hand"]
         if hand is None:
             if not snap.get("rec"):   # the recording bar already says "no hand"
-                text(surf, fonts.m, "Show one hand to the camera",
-                     (CAM_RECT.centerx, CAM_RECT.bottom - 40), WARN, "center")
+                pill_text(surf, fonts.mb, "Show one hand to the camera",
+                          (CAM_RECT.centerx, CAM_RECT.bottom - 40), ON_INK, "center", bg=WARN)
+
+    OV_BASE = 220   # palm length the outlines are rendered at, then rescaled
+
+    def _outline_image(self, letter, mirror):
+        key = (letter, mirror)
+        hit = self._ov_imgs.get(key)
+        if hit is None:
+            hit = render_hand(self.signs[letter].canonical_landmarks, self.OV_BASE, mirror, letter,
+                              fill_alpha=0.22, line_alpha=0.95, ink=INK, halo=(255, 255, 255))
+            self._ov_imgs[key] = hit
+        return hit
+
+    def _prerender_outlines(self):
+        """Render every letter's outline (~70 ms each) off the main thread, so
+        changing letter never stalls a frame."""
+        try:
+            for mirror in (False, True):
+                for letter in list(self.signs):
+                    self._outline_image(letter, mirror)
+        except Exception:
+            pass   # drawn on demand instead
+
+    def _overlay_sprite(self, letter, mirror, palm):
+        """Line-art hand for ``letter`` as a pygame surface with the palm ``palm``
+        canvas px long, plus the wrist position inside it. One high-res render per
+        letter / hand side, rescaled (and cached) per size."""
+        base_key = (letter, mirror)
+        base = self._ov_cache.get(base_key)
+        if base is None:
+            BASE = self.OV_BASE
+            img, wrist = self._outline_image(letter, mirror)
+            surf = pygame.image.frombuffer(img.tobytes(), (img.shape[1], img.shape[0]), "RGBA").copy()
+            base = (surf, wrist, BASE)
+            self._ov_cache = {k: v for k, v in self._ov_cache.items() if len(k) == 2}
+            self._ov_cache[base_key] = base
+        surf, wrist, BASE = base
+        size = max(8, int(round(palm / 4)) * 4)               # 4 px steps -> few rescales
+        key = (letter, mirror, size)
+        hit = self._ov_cache.get(key)
+        if hit is None:
+            k = size / BASE
+            w, h = surf.get_size()
+            scaled = pygame.transform.smoothscale(surf, (max(1, int(w * k)), max(1, int(h * k))))
+            hit = (scaled, (wrist[0] * k, wrist[1] * k))
+            for old in [k_ for k_ in self._ov_cache if len(k_) == 3 and k_[:2] == base_key]:
+                del self._ov_cache[old]
+            self._ov_cache[key] = hit
+        return hit
+
+    def draw_overlay(self, surf, fonts, snap):
+        """Translucent outline of the target letter's hand on the camera: sat on
+        your wrist and sized to your palm, so you can fit your hand into it.
+        With no hand in view it waits, fainter, in the lower right."""
+        target = self.target
+        if not target or target not in self.signs:
+            return
+        hand = snap.get("hand")
+        fw, fh = snap.get("frame_size") or (CAM_RECT.width, CAM_RECT.height)
+        k = CAM_RECT.width / max(fw, 1)
+        if hand is not None:
+            px_ = np.asarray(hand.pixels, dtype=float)
+            goal = (CAM_RECT.x + px_[0, 0] * k, CAM_RECT.y + px_[0, 1] * k,
+                    max(30.0, float(np.linalg.norm(px_[9] - px_[0])) * k))
+            mirror = str(hand.handedness).lower().startswith("l")
+            self._ov_mirror = mirror
+            alpha = 255
         else:
-            text(surf, fonts.s, f"{hand.handedness} hand  (I = swap if wrong)",
-                 (CAM_RECT.left + 12, CAM_RECT.bottom - 10), TEXT, "bottomleft")
+            goal = (CAM_RECT.centerx, CAM_RECT.bottom - CAM_RECT.height * 0.2,
+                    CAM_RECT.height * 0.19)
+            mirror = getattr(self, "_ov_mirror", False)
+            alpha = 150
+        if self._ov is None or (hand is not None) != self._ov_hand:
+            self._ov = goal                                    # jump, don't glide across
+        else:
+            a = 0.35
+            self._ov = tuple(o + (g - o) * a for o, g in zip(self._ov, goal))
+        self._ov_hand = hand is not None
+        wx, wy, palm = self._ov
+        sprite, (ox, oy) = self._overlay_sprite(target, mirror, palm * S)
+        sprite.set_alpha(alpha)
+        old = surf.get_clip()
+        surf.set_clip(srect(CAM_RECT))
+        surf.blit(sprite, (round(wx * S - ox), round(wy * S - oy)))
+        surf.set_clip(old)
+        name = self.signs[target].label
+        pill_text(surf, fonts.s, f"fit your hand into the {name} outline  (O hides it)",
+                  (CAM_RECT.left + 10, CAM_RECT.top + 10))
 
     def draw_status(self, surf, fonts, snap):
         r = pygame.Rect(20, 592, CAM_RECT.width, 108)
@@ -602,7 +952,7 @@ class Game:
             label, color, reason = pred.label, GOOD, "accepted"
         else:
             label, color, reason = "Invalid / Unrecognized Sign", BAD, pred.reason
-        text(surf, fonts.s, "DETECTED", (r.x + 18, r.y + 12), MUTED)
+        text(surf, fonts.sb, "DETECTED", (r.x + 18, r.y + 12), MUTED)
         text(surf, fonts.l if pred and pred.label else fonts.mb, label, (r.x + 18, r.y + 34), color)
         text(surf, fonts.s, reason, (r.x + 18, r.y + 78), MUTED)
 
@@ -618,39 +968,56 @@ class Game:
             guess = f" ({pred.top_label})" if (pred and i == 0) else ""
             text(surf, fonts.s, f"{name}{guess}  {val:.2f}", (bx, y), MUTED)
             bar = pygame.Rect(bx, y + 27, 350, 10)
-            gd.rect(surf, (50, 58, 80), bar, border_radius=5)
+            gd.rect(surf, TRACK, bar, border_radius=5)
             fill = bar.copy()
             fill.width = int(bar.width * max(0.0, min(1.0, val)))
             gd.rect(surf, GOOD if val >= thr else BAD, fill, border_radius=5)
             tx = bar.x + int(bar.width * thr)
-            gd.line(surf, TEXT, (tx, bar.y - 3), (tx, bar.bottom + 3), 2)
+            gd.line(surf, INK, (tx, bar.y - 3), (tx, bar.bottom + 3), 2)
         if (self.debug or self.dev) and pred:
             dbg = "  ".join(f"{k}:{v:.2f}" for k, v in pred.top3)
             dyn = "  ".join(f"{k}~{v:.2f}" for k, v in (snap.get("dyn") or {}).items())
-            text(surf, fonts.s, f"{dbg}   {dyn}", (r.right - 12, r.y - 6), WARN, "bottomright")
+            allw = snap.get("sign_all") or {}
+            if allw:
+                top = sorted(allw, key=allw.get, reverse=True)[:2]
+                dyn += "   " + "  ".join(f"{k}:{allw[k]:.2f}" for k in top)
+            pill_text(surf, fonts.s, f"{dbg}   {dyn}", (r.right - 4, r.y - 6), anchor="bottomright")
 
     def draw_panel(self, surf, fonts, snap, now):
         px, pw = PANEL_X, W - PANEL_X - 20
         # Prompt word
         top = pygame.Rect(px, 96, pw, 120)
         card(surf, top)
-        kind = "LETTER" if self.prompt.prompt_type == "alphabet" else "WORD"
+        seq = self.prompt.sequence or [self.prompt.prompt_text]
+        has_sign = any(is_word_sign(c) for c in seq)
+        if self.prompt.prompt_type == "alphabet":
+            kind = "LETTER"
+        elif has_sign and len(seq) == 1:
+            kind = "WORD  -  make its ASL sign"
+        elif has_sign:
+            kind = "WORD  -  spell it, then sign it"
+        else:
+            kind = "WORD  -  fingerspell it"
         header = f"{kind}  -  difficulty {self.prompt.difficulty}"
         if self.dev:
-            header = "DEV TEST  -  hold it to check the model"
+            header = ("DEV TEST  -  sign it to check the match" if has_sign
+                      else "DEV TEST  -  hold it to check the model")
         text(surf, fonts.s, header, (top.x + 16, top.y + 10), ACCENT if self.dev else MUTED)
-        seq = self.prompt.sequence or [self.prompt.prompt_text]
-        size = fonts.xl if len(seq) <= 6 else fonts.l
-        widths = [size.size(c)[0] + 10 for c in seq]
+        labels = [self.signs[c].label if is_word_sign(c) and c in self.signs else c for c in seq]
+        size = fonts.xl if len(seq) <= 6 and not has_sign else fonts.l
+        widths = [size.size(c)[0] + 10 for c in labels]
+        while sum(widths) > top.width - 24 and size is not fonts.mb:
+            size = fonts.l if size is fonts.xl else fonts.mb
+            widths = [size.size(c)[0] + 10 for c in labels]
         x = top.centerx - sum(widths) // 2
-        for i, (c, w_) in enumerate(zip(seq, widths)):
+        for i, (c, w_) in enumerate(zip(labels, widths)):
             if i < self.step:
                 color = GOOD
             elif i == self.step:
                 color = ACCENT
                 hi = pygame.Rect(x - 2, top.y + 40, w_ - 6, 70)
-                card(surf, hi, CARD_HI, 10)
-                gd.line(surf, ACCENT, (hi.x + 6, hi.bottom - 6), (hi.right - 6, hi.bottom - 6), 3)
+                card(surf, hi, ACCENT, 10, depth=3)
+                color = ON_INK
             else:
                 color = MUTED
             text(surf, size, c, (x + w_ // 2 - 5, top.y + 75), color, "center")
@@ -660,39 +1027,69 @@ class Game:
         mid = pygame.Rect(px, 228, pw, 230)
         card(surf, mid)
         target = self.target
-        cx, cy = mid.x + 110, mid.centery
+        cx, cy = mid.x + 88, mid.centery - 6
+        RR = 70                                   # hold-ring radius
         if target:
             sign = self.signs[target]
-            if sign.motion_type == "dynamic":
+            if sign.motion_type == "sign":
+                score = (snap or {}).get("sign_score", 0.0)
+                ring(surf, (cx, cy), RR, min(score / SIGN_THRESHOLD, 1.0),
+                     GOOD if score >= SIGN_THRESHOLD else ACCENT)
+                lines = wrap_lines(fonts.s, "make the whole sign - ring fills as it matches", 168)
+                for i, line in enumerate(reversed(lines[:2])):
+                    text(surf, fonts.s, line, (cx, mid.bottom - 8 - i * 20), MUTED, "midbottom")
+                if sign.two_handed:
+                    text(surf, fonts.s, "two hands", (cx, mid.y + 6), PINK, "midtop")
+            elif sign.motion_type == "dynamic":
                 state, arm = (snap or {}).get("dyn_state", {}).get(target, ("idle", 0.0))
                 shape = "point your index finger" if target == "Z" else "raise your pinky"
                 if state == "drawing":
                     # ring = how close the stroke is to the template
                     score = (snap or {}).get("dyn", {}).get(target, 0.0)
-                    ring(surf, (cx, cy), 85, min(score / config.DYNAMIC_MATCH_THRESHOLD, 1.0), WARN)
+                    ring(surf, (cx, cy), RR, min(score / config.DYNAMIC_MATCH_THRESHOLD, 1.0), WARN)
                     msg, color = f"now draw the {target}!", WARN
                 elif state == "arming":
-                    ring(surf, (cx, cy), 85, arm, ACCENT)          # ring = hold-still progress
+                    ring(surf, (cx, cy), RR, arm, ACCENT)          # ring = hold-still progress
                     msg, color = "hold still...", ACCENT
                 else:
-                    ring(surf, (cx, cy), 85, 0.0, ACCENT)
+                    ring(surf, (cx, cy), RR, 0.0, ACCENT)
                     msg, color = f"{shape} & hold still", MUTED
-                text(surf, fonts.s, msg, (cx, mid.bottom - 14), color, "midbottom")
+                lines = wrap_lines(fonts.s, msg, 168)[:2]
+                for i, line in enumerate(reversed(lines)):        # fits the ring column
+                    text(surf, fonts.s, line, (cx, mid.bottom - 8 - i * 20), color, "midbottom")
                 text(surf, fonts.s, "backwards? press V", (cx, mid.y + 6), MUTED, "midtop")
             else:
                 frac = self.hold / config.HOLD_SECONDS
-                ring(surf, (cx, cy), 85, frac, GOOD if frac > 0 else ACCENT)
+                ring(surf, (cx, cy), RR, frac, GOOD if frac > 0 else ACCENT)
                 if now < self.cooldown_until:
                     text(surf, fonts.s, "get ready...", (cx, mid.bottom - 14), MUTED, "midbottom")
-            text(surf, fonts.huge, target, (cx, cy + 4), TEXT, "center")
+            if sign.motion_type == "sign":
+                wl = wrap_lines(fonts.mb, sign.label, 120)[:2]
+                big = fonts.l if len(wl) == 1 and fonts.l.size(sign.label)[0] <= 124 else fonts.mb
+                wl = [sign.label] if big is fonts.l else wl
+                lh = 38 if big is fonts.l else 28
+                for i, line in enumerate(wl):
+                    text(surf, big, line, (cx, cy + 2 + (i - (len(wl) - 1) / 2) * lh), TEXT, "center")
+            else:
+                text(surf, fonts.huge, target, (cx, cy + 2), TEXT, "center")
             # Reference hand from DB canonical landmarks + live hand overlay
-            ref = pygame.Rect(mid.x + 220, mid.y + 12, mid.width - 232, mid.height - 24)
-            gd.rect(surf, (20, 24, 36), ref, border_radius=10)
-            text(surf, fonts.s, "reference", (ref.x + 8, ref.y + 4), MUTED)
-            text(surf, fonts.s, "you", (ref.right - 8, ref.y + 4), ACCENT, "topright")
-            draw_hand_diagram(surf, ref, sign.canonical_landmarks, (110, 120, 145), 4, 5)
+            ref = pygame.Rect(mid.x + 176, mid.y + 12, mid.width - 188, mid.height - 24)
+            card(surf, ref, (255, 255, 255), 10, depth=0, outline=2)
+            box = pygame.Rect(ref.x, ref.y + 24, ref.width, ref.height - 24)
+            fit = hand_fit(sign.canonical_landmarks, box)[0]
+            draw_hand_diagram(surf, box, sign.canonical_landmarks, fit)
             if snap and snap["hand"] is not None:
-                draw_hand_diagram(surf, ref, snap["hand"].features, ACCENT, 2, 3)
+                draw_hand_diagram(surf, box, snap["hand"].features, fit, live=True)
+            cap = f"how {target} looks"
+            if sign.motion_type == "sign":
+                cap = f"{sign.label} starts like this"
+                if fonts.sb.size(cap)[0] > ref.width - 70:
+                    cap = "it starts like this"
+            text(surf, fonts.sb, cap, (ref.x + 10, ref.y + 4), MUTED)
+            if snap and snap["hand"] is not None:
+                r_you = text(surf, fonts.sb, "you", (ref.right - 10, ref.y + 4), INK, "topright")
+                gd.line(surf, INK, (r_you.x - 26, r_you.centery), (r_you.x - 8, r_you.centery), 3)
+                gd.circle(surf, (255, 255, 255), (r_you.x - 8, r_you.centery), 2.5)
         elif self.dev and self.dev_letter == config.NONE_LABEL:
             text(surf, fonts.mb, "NONE (invalid) class", (mid.centerx, mid.y + 60), WARN, "center")
             for i, line in enumerate(wrap_lines(fonts.s, "Record half-open hands, wiggles and "
@@ -708,31 +1105,60 @@ class Game:
             self.draw_dev_panel(surf, fonts, tip_r, now)
             text(surf, fonts.s, "DEVELOPER MODE  (scores paused)", (px, 638), ACCENT)
             text(surf, fonts.s, "Recordings are saved in asl_game.db", (px, 662), MUTED)
-            text(surf, fonts.s, "H hints  D debug  I swap hand  ESC exit", (px, 686), MUTED)
+            text(surf, fonts.s, "H hints  D debug  ESC exit", (px, 686), MUTED)
             return
         struggling = target and (now - self.letter_started) > config.STRUGGLE_SECONDS
-        card(surf, tip_r, (44, 38, 20) if struggling else CARD)
-        if target and (struggling or self.show_tip_always):
-            text(surf, fonts.mb, f"Tip for {target}", (tip_r.x + 16, tip_r.y + 12), WARN)
+        card(surf, tip_r, (255, 226, 170) if struggling else CARD)
+        tsign = self.signs.get(target) if target else None
+        if tsign is not None and tsign.motion_type == "sign":
+            text(surf, fonts.mb, f"How to sign {tsign.label}", (tip_r.x + 16, tip_r.y + 12), PINK)
+            where = {"forehead": "at your forehead", "face": "in front of your face",
+                     "chin": "at your chin / mouth", "chest": "on your chest"}.get(tsign.place or "")
+            extra = "  ".join(x for x in (where and f"Where: {where}.",
+                                          tsign.two_handed and "Uses both hands.") if x)
+            lines = wrap_lines(fonts.s, tsign.coaching_tip, pw - 32)
+            for i, line in enumerate(lines[:4]):
+                text(surf, fonts.s, line, (tip_r.x + 16, tip_r.y + 46 + i * 22), TEXT)
+            if extra:
+                text(surf, fonts.s, extra, (tip_r.x + 16, tip_r.y + 52 + min(4, len(lines)) * 22),
+                     ACCENT)
+        elif target and self.coach_hint:
+            x0 = tip_r.x + 16
+            gd.circle(surf, PINK, (x0 + 7, tip_r.y + 27), 7)
+            text(surf, fonts.mb, "Coach", (x0 + 22, tip_r.y + 12), PINK)
+            lines = wrap_lines(fonts.mb, self.coach_hint, pw - 32)[:2]
+            for i, line in enumerate(lines):
+                text(surf, fonts.mb, line, (x0, tip_r.y + 44 + i * 28), ACCENT)
+            if struggling or self.show_tip_always:
+                y0 = tip_r.y + 52 + 28 * len(lines)
+                room = max(1, (tip_r.bottom - 8 - y0) // 22)
+                for i, line in enumerate(wrap_lines(fonts.s, self.signs[target].coaching_tip,
+                                                    pw - 32)[:room]):
+                    text(surf, fonts.s, line, (x0, y0 + i * 22), TEXT)
+        elif target and (struggling or self.show_tip_always):
+            text(surf, fonts.mb, f"Tip for {target}", (tip_r.x + 16, tip_r.y + 12), BAD)
             for i, line in enumerate(wrap_lines(fonts.s, self.signs[target].coaching_tip, pw - 32)[:5]):
                 text(surf, fonts.s, line, (tip_r.x + 16, tip_r.y + 46 + i * 22), TEXT)
         elif target:
             left = max(0.0, config.STRUGGLE_SECONDS - (now - self.letter_started))
-            text(surf, fonts.mb, "Coaching", (tip_r.x + 16, tip_r.y + 12), MUTED)
-            text(surf, fonts.s, f"A hint appears if you're stuck ({left:.0f}s)", (tip_r.x + 16, tip_r.y + 46), MUTED)
-            text(surf, fonts.s, "Press H to always show hints", (tip_r.x + 16, tip_r.y + 70), MUTED)
+            text(surf, fonts.mb, "Coach", (tip_r.x + 16, tip_r.y + 12), MUTED)
+            text(surf, fonts.s, "Watching your hand - it will tell you what to fix.",
+                 (tip_r.x + 16, tip_r.y + 46), MUTED)
+            text(surf, fonts.s, f"A written tip appears if you're stuck ({left:.0f}s)",
+                 (tip_r.x + 16, tip_r.y + 70), MUTED)
+            text(surf, fonts.s, "Press H to always show tips", (tip_r.x + 16, tip_r.y + 94), MUTED)
 
         diff = {None: "any", 1: "easy", 2: "medium", 3: "hard"}[self.difficulty]
         mode = self.mode or "mixed"
-        text(surf, fonts.s, f"level: {diff}  |  mode: {mode}", (px, 638), TEXT)
-        text(surf, fonts.s, "SPACE skip   1-3/0 level   M/L/W mode", (px, 662), MUTED)
-        text(surf, fonts.s, "H hints  D debug  I swap hand  F11  ESC exit", (px, 686), MUTED)
+        text(surf, fonts.s, f"level: {diff}  |  mode: {mode}  |  words: {self.style}", (px, 638), TEXT)
+        text(surf, fonts.s, "SPACE skip  1-3/0 level  M/L/W mode  T spell/sign", (px, 662), MUTED)
+        text(surf, fonts.s, "H hints  O outline  D debug  ESC", (px, 686), MUTED)
 
 
 # --------------------------------------------------------------------------- main
 def handle_dev_key(game: Game, k: int, shift: bool, now) -> bool:
     """Developer-mode keys (pygame key codes). Returns True if the key was consumed."""
-    recording = bool(game.worker and game.worker._rec_label is not None)
+    recording = bool(game.worker and game.worker.recording)
     if k == pygame.K_ESCAPE and recording:
         game.worker.cancel_recording()
         game.dev_status = ("Recording cancelled (nothing saved)", WARN)
@@ -741,6 +1167,8 @@ def handle_dev_key(game: Game, k: int, shift: bool, now) -> bool:
         return True                                  # ignore other keys mid-recording
     if k in (pygame.K_LEFT, pygame.K_RIGHT):
         game.dev_select(-1 if k == pygame.K_LEFT else 1)
+    elif k in (pygame.K_UP, pygame.K_DOWN):
+        game.dev_jump()
     elif k == pygame.K_r:
         game.dev_record()
     elif k in (pygame.K_DELETE, pygame.K_BACKSPACE):
@@ -757,9 +1185,15 @@ def handle_dev_key(game: Game, k: int, shift: bool, now) -> bool:
 
 
 def ensure_assets():
+    import init_db
     if not config.DB_PATH.exists():
-        import init_db
         init_db.create()
+    else:
+        conn = db.connect()
+        current = init_db.is_current(conn)
+        conn.close()
+        if not current:                      # older letters-only database: add word signs
+            init_db.create(quiet=True)
     if not config.CLASSIFIER_PATH.exists():
         print("No trained model yet - training the synthetic bootstrap model (~15 s)...")
         subprocess.run([sys.executable, str(config.ROOT / "train_model.py")], check=True)
@@ -777,10 +1211,12 @@ class LearnSession:
         sess.close()
     """
 
-    def __init__(self, camera_index=config.CAMERA_INDEX, difficulty=None, mode="mixed", dev=False):
+    def __init__(self, camera_index=config.CAMERA_INDEX, difficulty=None, mode="mixed", dev=False,
+                 style=None):
         if not pygame.font.get_init():
             pygame.font.init()
-        args = argparse.Namespace(camera=camera_index, difficulty=difficulty, mode=mode)
+        ensure_assets()
+        args = argparse.Namespace(camera=camera_index, difficulty=difficulty, mode=mode, style=style)
         self.game = Game(args)
         self.classifier = SignClassifier()
         min_conf = {k: s.min_confidence for k, s in self.game.signs.items()}
@@ -795,7 +1231,7 @@ class LearnSession:
     def frame(self, now) -> "pygame.Surface":
         g, worker, surf, fonts = self.game, self.worker, self.canvas, self.fonts
         if not worker.ready.is_set():
-            surf.fill(BG)
+            fill_bg(surf)
             text(surf, fonts.l, "Starting camera + hand tracker...", (W // 2, H // 2), TEXT, "center")
             text(surf, fonts.s, "ESC to go back", (W // 2, H // 2 + 46), MUTED, "center")
             return surf
@@ -803,7 +1239,7 @@ class LearnSession:
             self._dev_pending = False
             g.toggle_dev()
         if worker.error:
-            surf.fill(BG)
+            fill_bg(surf)
             text(surf, fonts.l, "Camera / tracker error", (W // 2, H // 2 - 40), BAD, "center")
             text(surf, fonts.m, worker.error, (W // 2, H // 2 + 10), TEXT, "center")
             text(surf, fonts.s, "Press ESC to go back. Try --camera 1 if you have several cameras.",
@@ -817,6 +1253,7 @@ class LearnSession:
         g.update(snap, events, now)
         tgt = g.target
         worker.trail_letter = tgt if tgt in ("J", "Z") else None
+        worker.sign_target = tgt if is_word_sign(tgt) else None
         g.draw(surf, fonts, snap, now)
         return surf
 
@@ -844,13 +1281,20 @@ class LearnSession:
             g.next_prompt()
         elif k == pygame.K_h:
             g.show_tip_always = not g.show_tip_always
+        elif k == pygame.K_o:
+            g.show_overlay = not g.show_overlay
+        elif k == pygame.K_t:
+            styles = config.WORD_STYLES
+            g.style = styles[(styles.index(g.style) + 1) % len(styles)] if g.style in styles else styles[0]
+            config.WORD_STYLE = g.style
+            config.save_user_settings()
+            g.flash = ({"spell": "Words: fingerspell them", "sign": "Words: make their ASL sign",
+                        "both": "Words: spell, then sign"}[g.style], ACCENT, now + 1.4)
+            g.prompt = None
+            g.next_prompt()
         elif k == pygame.K_d:
             g.debug = not g.debug
-        elif k == pygame.K_i:
-            # Read per frame by the tracker; takes effect immediately.
-            config.SWAP_HANDEDNESS = not config.SWAP_HANDEDNESS
-            config.save_user_settings()
-            g.flash = ("Left/right hand labels swapped (saved)", WARN, now + 1.2)
+            worker.sign_all = g.debug
         elif k == pygame.K_v:
             # Read every frame by the J/Z recogniser; takes effect immediately.
             config.REVERSE_STROKES = not config.REVERSE_STROKES
@@ -904,6 +1348,8 @@ def main():
     ap.add_argument("--camera", type=int, default=config.CAMERA_INDEX)
     ap.add_argument("--difficulty", type=int, choices=[1, 2, 3], default=None)
     ap.add_argument("--mode", choices=["mixed", "alphabet", "word"], default="mixed")
+    ap.add_argument("--words", choices=list(config.WORD_STYLES), default=None,
+                    help="how words are played: spell, sign, or both (default: your last choice)")
     if config.DEV_TOOLS_AVAILABLE:
         ap.add_argument("--dev", action="store_true", help="start in developer mode (F12 toggles)")
     args = ap.parse_args()
@@ -914,7 +1360,8 @@ def main():
     pygame.display.set_caption("Sign Off - Learn")
     display = pygame.display.set_mode((sc(W), sc(H)), pygame.RESIZABLE)
     fullscreen = False
-    session = LearnSession(args.camera, args.difficulty, args.mode, getattr(args, "dev", False))
+    session = LearnSession(args.camera, args.difficulty, args.mode, getattr(args, "dev", False),
+                           args.words)
     clock = pygame.time.Clock()
 
     while session.running:

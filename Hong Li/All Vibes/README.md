@@ -1,9 +1,9 @@
 # Sign Off - ASL Fingerspelling
 
-A real-time game for practising the ASL alphabet (A–Z) with your webcam.
-It uses MediaPipe hand tracking, a scikit-learn classifier that rejects
-sloppy signs, a motion detector for J and Z, SQLite for every prompt, and a
-Pygame HUD.
+A real-time game for practising ASL with your webcam: the alphabet (A–Z) and
+50 everyday word signs. It uses MediaPipe hand tracking, a scikit-learn
+classifier that rejects sloppy signs, a motion detector for J and Z, a
+template matcher for word signs, SQLite for every prompt, and a Pygame HUD.
 
 ## Quick start (Windows / PowerShell)
 
@@ -22,8 +22,13 @@ python -m venv .venv
 - **Play Solo (with bots)** is an offline battle against 1–9 bots, on Easy, Medium or Hard.
 - **Settings** has these options:
   - **Edit Layout** for the in-game screen;
-  - **Swap left / right hand**, if the game gets your hand wrong;
-  - **Reverse J / Z direction**.
+  - **Words**: how words are played (see below);
+  - **Reverse J / Z direction**;
+  - **Record my own signs** opens Learn in developer mode.
+- The **Words** button on the Solo and Host screens (and **T** in Learn) picks how words are played:
+  - **Spell A-Z**: fingerspell each word letter by letter;
+  - **ASL signs**: make the word's own ASL sign;
+  - **Spell + sign**: fingerspell it, then make its sign.
 - **Your name** and the settings are saved to `user_settings.json`.
 
 Every mode runs in the one "Sign Off" window, with no extra windows opening or closing. You can still run `game.py` on its own for the trainer alone.
@@ -97,8 +102,44 @@ Rows are normalised the same way as live frames. Labels such as `nothing`, `del`
 | Static letters (24) | `asl/classifier.py` | MLP (256-128) over 24 letters + `NONE`. Probabilities are smoothed over 5 frames. A sign is accepted only if **confidence ≥ 0.85** (0.90 for E M N S T A P Q, set by `signs.min_confidence`) **and the top-1 vs top-2 margin is ≥ 0.25**. |
 | Dynamic letters J, Z | `asl/dynamic.py` | A 30-frame rolling buffer tracks the pinky tip (J) and index tip (Z). Each stroke is resampled and matched against a template. The handshape must also be right (pinky-only or index-only) and the stroke long enough. |
 | Bootstrap data | `asl/handmodel.py` | A kinematic hand model with joint angles, finger spread, a thumb IK target and wrist rotation for each letter. It is augmented with noise. `NONE` samples are random poses, halfway blends between letters, and letters with one finger wrong; any of these that looks too much like a real letter is thrown out. |
+| Sign coach | `asl/coach.py` | Compares your hand with the letter's reference shape and says what to fix. It checks, in this order: which way the hand points, which fingers are too straight or too curled, where the thumb is, and the gap between index and middle. When the classifier recognises another letter it also says "That looks like K". A hint has to stay the same for 0.35 s before it appears, and stays at least 1.2 s, so it doesn't flicker. Runs offline, every frame. |
+| Outline overlay | `asl/handart.py` | Draws each letter's reference shape as original line art: a palm, tapered fingers and knuckle creases, with dashed arrows for J and Z. In Learn mode it lies translucently on the camera, sits on your wrist and is scaled to your palm, so you can fit your hand into it. With no hand in view it waits at the bottom of the camera. All letters are pre-drawn on a background thread when Learn starts. |
 | Database | `init_db.py`, `asl/db.py` | Tables `signs`, `prompts` (26 letters + 24 words) and `prompt_sequence`. Prompts are drawn with `ORDER BY RANDOM()`. `calibration_samples` holds your dev-mode recordings. |
-| Game | `game.py` | A vision thread feeds a 60 fps Pygame UI. Hold the target sign for 0.7 s; the ring resets as soon as the sign breaks. Coaching tips come from the DB after 5 s. The reference panel draws the DB `canonical_landmarks` with your live hand on top. |
+| Game | `game.py` | A vision thread feeds a 60 fps Pygame UI. Hold the target sign for 0.7 s; the ring resets as soon as the sign breaks. After 1.5 s on a letter the **Coach** tells you what to fix. The written tip from the DB appears after 5 s. The reference panel fits the letter's `canonical_landmarks` into its card, with a palm and one colour per finger. Your live hand is drawn on top at the same position and scale. |
+
+### Word signs
+
+The 50 word signs come from common "first signs" beginner lists: greetings
+(HELLO, THANK YOU, PLEASE, SORRY), answers (YES, NO), family (MOTHER, FATHER,
+FAMILY, FRIEND), questions (WHAT, WHERE, WHO, WHY, HOW, WHEN), feelings (HAPPY,
+SAD, LOVE, LIKE, WANT, NEED), daily life (EAT, DRINK, WATER, MILK, HOME, SCHOOL,
+WORK, BATHROOM, BOOK, PLAY, SLEEP) and more. They are listed, with how to make
+each one, in `asl/wordsigns.py`. Each sign is described by the dominant hand's
+starting (and ending) handshape and orientation, how the hand moves, and where
+it is made (forehead, face, chin, chest).
+
+The recogniser (`WordSignRecognizer`) keeps the last 3 seconds of hand frames
+and compares windows of them with the sign. It checks:
+- the handshape all the way through: finger curl, thumb contacts, spread, pointing direction and palm facing;
+- the shape and size of the movement;
+- roughly how high the hand is in the picture.
+
+A ring fills as the sign gets closer, and the sign counts when the match reaches 0.55.
+
+Limits worth knowing:
+- Only the dominant hand is tracked, to keep the frame rate up. For two-handed signs, the panel tells you what the other hand does, but only your dominant hand is checked.
+- The built-in versions are generated from a hand model, so they're an approximation.
+- Signs that differ only in *where* they are made (MOTHER at the chin, FATHER at the forehead) depend on how you sit in front of the camera.
+
+**Recording your own version fixes all of these.** In developer mode, press ↑/↓
+to switch from the letters to the word signs, pick one with ←/→, and press
+**R**. After a 1.5 s countdown it records 2.5 s; make the sign once during
+that time. From then on the sign is matched against your recordings as well as
+the built-in version. Record each sign 2–3 times. **DEL** twice deletes your
+recordings of that sign. **F** sets the reference hand (the outline and the
+"starts like this" picture) from how your recordings begin. Recordings are
+stored in `asl_game.db`, table `sign_clips`. The strip across the camera turns
+yellow after one recording and green after two.
 
 Why 25 classes and not 27: J and Z are recognised by **motion**, not by a static pose.
 J's handshape is the same as I, so a static "J" class would only blur the I/J boundary.
@@ -111,9 +152,10 @@ The 24 static letters plus `NONE` go to the classifier; J and Z go to the trajec
 | SPACE | skip prompt (resets streak) |
 | 1 / 2 / 3 / 0 | easy / medium / hard / any difficulty |
 | M / L / W | mixed / letters only / words only |
+| T | words as: spell A-Z / ASL sign / spell + sign (saved) |
 | H | always show the coaching tip |
-| D | debug: top-3 probabilities and J/Z match scores |
-| I | swap the left/right hand label (the camera view shows which hand is detected; it should match the hand you're using) |
+| O | show / hide the hand outline on the camera |
+| D | debug: top-3 probabilities, J/Z match scores and the best word-sign matches |
 | V | flip the J/Z drawing direction, if you find you have to draw them backwards (saved; default `REVERSE_STROKES` in `config.py`) |
 | F11 / ESC | fullscreen / quit |
 
@@ -128,7 +170,6 @@ Everything is in `config.py`: thresholds, hold time, buffer length, camera size,
 
 - `FLIP_CAMERA` (default `False`) mirrors the picture. The game and `calibrate.py` both use it, so they always agree.
 - The left/right hand label is corrected automatically to match `FLIP_CAMERA`. MediaPipe only labels hands correctly on a mirrored image.
-- If the label shown on the camera view doesn't match the hand you're using, press **I**. This flips `SWAP_HANDEDNESS` and saves it to `user_settings.json`. A wrong label makes the game expect the back of your hand, and it would also store mirrored recordings.
 
 ## Battle Royale (multiplayer)
 
@@ -172,6 +213,18 @@ A 7-player match with Hard bots lasts about 3–4 minutes.
 - Pick 1–10 minutes. Nobody is knocked out.
 - The leaderboard is live. Overtakes are announced ("UP TO #2!", "Ana passed you").
 - At the buzzer, the most words wins. Ties go to more letters, then to whoever got there first.
+
+### End of the match: the podium
+
+When a match ends, both match types show a **podium** over your camera:
+- gold, silver and bronze blocks for the top 3;
+- each player's camera picture, or a coloured initial for bots;
+- each player's word count, and a crown on the winner;
+- falling confetti.
+
+If you finish outside the top 3, a chip says where you placed. Press **Restart** (or **S**) to play again.
+
+While you play, the coach's advice appears in a pink pill above your word strip, for example "Curl your ring finger".
 
 The easiest way to play is through the menu (**Play Multiplayer**, then **Host** or **Join**).
 
@@ -233,6 +286,17 @@ Every region is a named `UIArea` stored in `layout_config.json`. The regions are
 - Right-click an opponent tile to detach it into its own slot, which you can then move freely. Right-click it again to put it back in the grid.
 - Use **Save Layout** / **Reset Default** / **Exit Edit Mode** in the floating toolbar. ESC also exits.
 
+### Look and feel
+
+The default theme, **FESTIVAL**, has a bright, hand-illustrated look:
+- a warm sunflower-yellow background with bunting flags and confetti;
+- royal-blue headings and accents, with pink, green, red and orange for the rest;
+- flat "sticker" buttons and cards with navy outlines and hard drop shadows. Buttons lift on hover and squash when pressed.
+
+All text uses **Boogaloo**, a playful rounded font. It is bundled in `fonts/` under the SIL Open Font License (`fonts/Boogaloo-OFL.txt`), so it works on every computer without installing anything. If the file is missing, the game uses Arial Rounded MT Bold and Segoe UI instead.
+
+Learn mode uses the same colours and fonts. The old dark neon look is still there: run `python main.py --theme CYBER_DARK`.
+
 ### UI toolkit
 
 `ui_toolkit.py` is a standalone OpenCV UI library. The Battle HUD is built entirely with it. It covers:
@@ -262,7 +326,7 @@ The server is the authority on letters: it accepts a `letter` only if its `word_
 
 On a laptop with 125–200 % Windows scaling, both the menu and Learn mode tell Windows they are DPI-aware and draw at the screen's real resolution. For example, a 1280×720 layout is drawn into 1920×1080 at 150 %.
 
-- Text uses Segoe UI through Pillow instead of OpenCV's built-in stroke font.
+- Text uses TrueType fonts through Pillow instead of OpenCV's built-in stroke font.
 - Layout code keeps using 1280×720 logical coordinates.
 - See `ui_toolkit.enable_hidpi()` and `game.S`.
 
@@ -280,7 +344,8 @@ The suite needs no camera. It covers:
 - match rules: drain, bonuses, attacks, KO ranks, target modes and bots;
 - a real WebSocket match between two clients;
 - the HUD's spelling and targeting logic;
-- the menu screens, room codes, settings, text input and HiDPI scaling.
+- the menu screens, room codes, settings, text input and HiDPI scaling;
+- word signs: all 50 recognised from synthetic signing, wrong ones rejected, your recordings used, the database upgrade, and spell / sign / both in Learn and in matches.
 
 ## Project layout
 
@@ -293,8 +358,9 @@ multiplayer_ui.py  Battle HUD, spelling logic, offline LocalClient
 ui_toolkit.py      standalone OpenCV UI toolkit + layout editor (python ui_toolkit.py)
 layout_config.json saved HUD layout (created by the editor)
 tests/             unittest suite
+fonts/             Boogaloo (game font, SIL Open Font License)
 config.py          settings
-init_db.py         create + seed asl_game.db
+init_db.py         create + seed asl_game.db (upgrades an older letters-only database)
 train_model.py     train classifier (synthetic + calibration + CSVs)
 calibrate.py       guided recording of all letters (dev tool)
 game.py            Learn mode: the single-player trainer (Pygame); also main.py --mode classic
@@ -303,7 +369,10 @@ asl/
   handmodel.py     synthetic hand model + NONE generator
   datasets.py      synthetic dataset, CSV loader/writer
   classifier.py    strict-rejection wrapper
+  coach.py         "what to fix" advice: your hand vs the reference
+  handart.py       line-art reference hands for the Learn outline overlay
   dynamic.py       J / Z trajectory recogniser
+  wordsigns.py     the 50 word signs + their recogniser (built-in and your recordings)
   tracker.py       MediaPipe wrapper, camera, skeleton drawing
   db.py            SQLite queries
 ```

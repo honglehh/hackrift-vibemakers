@@ -207,16 +207,36 @@ class MenuScreens(unittest.TestCase):
     def test_settings_screen(self):
         self.m.run_action(("screen", "settings"))
         self.assertIsNotNone(self.m.ui.get("layout"))
-        before = config.SWAP_HANDEDNESS
+        before = config.REVERSE_STROKES
         try:
-            self.m.run_action(("toggle_cfg", "SWAP_HANDEDNESS"))
-            self.assertEqual(config.SWAP_HANDEDNESS, not before)
-            self.assertEqual(self.m.ui.get("cfg_SWAP_HANDEDNESS").on, not before)
+            self.m.run_action(("toggle_cfg", "REVERSE_STROKES"))
+            self.assertEqual(config.REVERSE_STROKES, not before)
+            self.assertEqual(self.m.ui.get("cfg_REVERSE_STROKES").on, not before)
         finally:
-            config.SWAP_HANDEDNESS = before
+            config.REVERSE_STROKES = before
         with mock.patch.object(self.m, "edit_layout") as edit:
             self.m.run_action(("layout",))
             edit.assert_called_once()
+
+    def test_words_button_cycles_style(self):
+        before = config.WORD_STYLE
+        try:
+            with mock.patch.object(config, "save_user_settings"):
+                for scr in ("solo", "host", "settings"):
+                    self.m.run_action(("screen", scr))
+                    self.assertIsNotNone(self.m.ui.get("words"))
+                config.WORD_STYLE = "spell"
+                seen = []
+                for _ in range(3):
+                    self.m.run_action(("words",))
+                    seen.append(config.WORD_STYLE)
+                self.assertEqual(seen, ["sign", "both", "spell"])
+                self.assertIn("Spell A-Z", self.m.ui.get("words").text)
+        finally:
+            config.WORD_STYLE = before
+        with mock.patch.object(self.m, "launch_learn") as learn:
+            self.m.run_action(("calibrate",))
+            learn.assert_called_once_with(dev=True)
 
     def test_difficulty_presets(self):
         self.assertEqual([d[0] for d in menu.DIFFICULTY], ["Easy", "Medium", "Hard"])
@@ -329,7 +349,8 @@ class LearnInMenuWindow(unittest.TestCase):
             img = g.surface_to_bgr(sess.frame(time.perf_counter()))
             self.assertEqual(img.shape, (g.sc(g.H), g.sc(g.W), 3))
             self.assertTrue(img.flags["C_CONTIGUOUS"])
-            self.assertEqual(tuple(int(v) for v in img[2, 2]), tuple(reversed(g.BG)))   # BGR
+            # festival background: warm yellow in the corner (BGR), close to the theme colour
+            self.assertLess(max(abs(int(a) - b) for a, b in zip(img[2, 2], reversed(g.BG))), 40)
             before = sess.game.target
             sess.key(pg.K_h)
             self.assertTrue(sess.game.show_tip_always)

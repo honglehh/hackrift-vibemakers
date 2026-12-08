@@ -95,6 +95,28 @@ class HudOffline(unittest.TestCase):
             self.assertEqual(len(hud.tiles), k)
             self.assertGreater(int(canvas.sum()), 0)
 
+    def test_podium_at_the_end(self):
+        canvas = np.zeros((720, 1280, 3), np.uint8)
+        for mode, bots in (("survival", 4), ("sprint", 1)):
+            client = mui.LocalClient("Tester", bots=bots, match_mode=mode, duration=30)
+            hud = mui.BattleHUD(client, self.signs, layout_path=Path(self.tmp.name) / "layout.json")
+            client.request_start()
+            r = client.room_obj
+            r.countdown_until = 0
+            t, n = 10.0, 0
+            while r.state != "FINISHED" and n < 30000:
+                t += 0.1
+                r.tick(t, 0.1)
+                n += 1
+            self.assertEqual(r.state, "FINISHED", mode)
+            hud.update(snap(1.0, "A"), [], FakeWorker(), 1.0)
+            hud.draw(canvas, snap(1.0, "A"), None, 1.0)
+            ranked = hud.final_ranking(hud.room)
+            if hud.room["winner_id"]:                   # None if the last two fell together
+                self.assertEqual(ranked[0]["player_id"], hud.room["winner_id"])
+            places = [p.get("ko_rank") or p["place"] for p in ranked]
+            self.assertEqual(places, sorted(places))
+
     def test_spelling_sends_letters_and_attacks(self):
         client, hud = self.make(1)
         client.request_start()

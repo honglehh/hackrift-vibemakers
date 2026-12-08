@@ -261,6 +261,16 @@ class LayoutPersistence(unittest.TestCase):
         self.assertFalse(ed.handle_mouse(cv2.EVENT_LBUTTONDOWN, 100, 100))
 
 
+class Fonts(unittest.TestCase):
+    def test_boogaloo_is_the_game_font(self):
+        for weight in ("regular", "semibold", "bold", "display"):
+            path = ui.font_path(weight)
+            self.assertTrue(path and path.endswith("Boogaloo-Regular.ttf"), (weight, path))
+        self.assertGreater(ui.font_scale("regular"), 1.0)
+        w, h = ui.text_size("Hello", 0.6)
+        self.assertGreater(w, 20)
+
+
 class GridMath(unittest.TestCase):
     EXPECTED = {0: (0, 0), 1: (1, 1), 2: (1, 2), 3: (2, 2), 4: (2, 2), 5: (2, 3), 6: (2, 3),
                 7: (3, 3), 8: (3, 3), 9: (3, 3)}
@@ -274,7 +284,7 @@ class GridMath(unittest.TestCase):
         for k in range(1, 10):
             tiles = ui.subdivide_grid(rect, k, gap=8, pad=8, top=22)
             self.assertEqual(len(tiles), k)
-            rows, cols = ui.grid_dims(k)
+            rows, cols = ui.grid_dims(k, rect[2] - 16, rect[3] - 16 - 22)
             for (x, y, w, h) in tiles:
                 self.assertGreaterEqual(x, rect[0])
                 self.assertGreaterEqual(y, rect[1] + 22)
@@ -289,6 +299,16 @@ class GridMath(unittest.TestCase):
                     self.assertFalse(overlap, (k, a, b))
             self.assertEqual(len({t[2] for t in tiles}), 1)     # equal tile sizes
             self.assertEqual(len({t[0] for t in tiles}), cols if k > 1 else 1)
+
+    def test_tall_area_stacks_landscape_tiles(self):
+        tiles = ui.subdivide_grid((792, 72, 472, 560), 2, gap=8, pad=8, top=22)
+        (x1, y1, w1, h1), (x2, y2, w2, h2) = tiles
+        self.assertEqual(x1, x2)                 # player 2 directly above player 3
+        self.assertLess(y1 + h1, y2)
+        for k in range(1, 10):
+            for (_, _, w, h) in ui.subdivide_grid((792, 72, 472, 560), k, top=22):
+                self.assertGreaterEqual(w, h * 0.85, k)   # tiles are landscape-ish
+        self.assertEqual(ui.grid_dims(2, 900, 300), (1, 2))   # a wide area stays side by side
 
     def test_opponent_tiles_detach(self):
         layout = ui.Layout(path="unused.json")

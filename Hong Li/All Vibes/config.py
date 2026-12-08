@@ -25,12 +25,6 @@ CAMERA_HEIGHT = 720
 FLIP_CAMERA = False
 # MediaPipe labels left/right correctly only on a mirrored image, so when the
 # frame is NOT flipped the label is corrected automatically (see tracker.py).
-# SWAP_HANDEDNESS is an extra manual swap on top, for cameras whose driver
-# already mirrors. Toggle with I in game.py / calibrate.py; the camera view
-# shows the detected hand, which must match the hand you're really using
-# (otherwise the game expects the back of your hand). The I key saves its
-# choice to user_settings.json, which overrides this default.
-SWAP_HANDEDNESS = False
 # Direction of J / Z strokes. Some webcam drivers already mirror the picture,
 # which reverses the drawing direction. True = read strokes as they appear on
 # screen (right for this machine's camera); False = assume an unmirrored
@@ -50,14 +44,19 @@ DEV_SAMPLES_NONE = 240        # frames captured for the NONE class
 
 SETTINGS_PATH = ROOT / "user_settings.json"
 PLAYER_NAME = "Player"        # remembered from the menu's name box
+# How words are played: "spell" = fingerspell A-Z, "sign" = make the word's own
+# ASL sign, "both" = spell it, then sign it. Chosen in the menu / T in Learn.
+WORD_STYLES = ("spell", "sign", "both")
+WORD_STYLE = "spell"
 
 
 def _load_user_settings():
     import json
-    global SWAP_HANDEDNESS, REVERSE_STROKES, PLAYER_NAME
+    global REVERSE_STROKES, PLAYER_NAME, WORD_STYLE
     try:
         data = json.loads(SETTINGS_PATH.read_text())
-        SWAP_HANDEDNESS = bool(data.get("swap_handedness", SWAP_HANDEDNESS))
+        style = data.get("word_style", WORD_STYLE)
+        WORD_STYLE = style if style in WORD_STYLES else WORD_STYLE
         REVERSE_STROKES = bool(data.get("reverse_strokes", REVERSE_STROKES))
         PLAYER_NAME = str(data.get("player_name", PLAYER_NAME))[:16] or PLAYER_NAME
     except (OSError, ValueError):
@@ -66,8 +65,8 @@ def _load_user_settings():
 
 def save_user_settings():
     import json
-    SETTINGS_PATH.write_text(json.dumps({"swap_handedness": SWAP_HANDEDNESS,
-                                         "reverse_strokes": REVERSE_STROKES,
+    SETTINGS_PATH.write_text(json.dumps({"reverse_strokes": REVERSE_STROKES,
+                                         "word_style": WORD_STYLE,
                                          "player_name": PLAYER_NAME}, indent=2))
 
 # ---- Recognition: strict rejection ------------------------------------------

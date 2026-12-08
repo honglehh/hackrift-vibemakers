@@ -122,13 +122,23 @@ class Player:
 
 
 # ----------------------------------------------------------------------------- DB
-def load_match_words(db_path=config.DB_PATH, limit=40, rng=None) -> list:
-    """One query per match: random words with their ordered sign sequences."""
+WORD_STYLES = ("spell", "sign", "both")
+
+
+def load_match_words(db_path=config.DB_PATH, limit=40, rng=None, style="spell") -> list:
+    """One query per match: random words with their ordered sign sequences.
+    style: "spell" = fingerspell (letters), "sign" = the word's ASL sign,
+    "both" = spell it then sign it (only words that have a sign)."""
     conn = sqlite3.connect(db_path)
     try:
+        cols = {r[1] for r in conn.execute("PRAGMA table_info(prompts)")}
+        if "sign_id" not in cols:
+            style = "spell"                             # old database: letters only
+        sign_col = "p.sign_id" if "sign_id" in cols else "NULL"
+        only_signed = " AND p.sign_id IS NOT NULL" if style in ("sign", "both") else ""
         rows = conn.execute(
-            "SELECT p.prompt_id, p.prompt_text FROM prompts p WHERE p.prompt_type = 'word' "
-            "ORDER BY RANDOM() LIMIT ?", (limit,)).fetchall()
+            f"SELECT p.prompt_id, p.prompt_text, {sign_col} FROM prompts p WHERE p.prompt_type = 'word'"
+            f"{only_signed} ORDER BY RANDOM() LIMIT ?", (limit,)).fetchall()
         seqs: dict = {}
         if rows:
             ids = [r[0] for r in rows]
@@ -136,7 +146,9 @@ def load_match_words(db_path=config.DB_PATH, limit=40, rng=None) -> list:
                  "ORDER BY prompt_id, step_index" % ",".join("?" * len(ids)))
             for pid, sign in conn.execute(q, ids):
                 seqs.setdefault(pid, []).append(sign)
-        return [{"text": text, "seq": seqs.get(pid, list(text))} for pid, text in rows]
+        from asl.db import word_sequence
+        return [{"text": text, "seq": word_sequence(seqs.get(pid, list(text)), sid, style)}
+                for pid, text, sid in rows]
     finally:
         conn.close()
 
@@ -163,8 +175,10 @@ class Room:
     one asyncio task."""
 
     def __init__(self, words_provider=load_match_words, poses=None, bots=0, bot_speed=0.7,
-                 rng=None, countdown=COUNTDOWN_SECONDS, mode=SURVIVAL, duration=SPRINT_SECONDS):
+                 rng=None, countdown=COUNTDOWN_SECONDS, mode=SURVIVAL, duration=SPRINT_SECONDS,
+                 word_style="spell"):
         self.mode = mode if mode in MATCH_MODES else SURVIVAL
+        self.word_style = word_style if word_style in WORD_STYLES else "spell"
         self.duration = float(duration)
         self.next_pressure_at = 0.0
         self.phase_index = 0
@@ -227,21 +241,30 @@ class Room:
             self.events = self.events[-64:]
 
     # -- settings
-    def configure(self, mode=None, duration=None) -> bool:
+    def configure(self, mode=None, duration=None, word_style=None) -> bool:
         """Change the match mode between matches (not while one is running)."""
         if self.state == ACTIVE:
             return False
         if mode in MATCH_MODES:
             self.mode = mode
+        if word_style in WORD_STYLES:
+            self.word_style = word_style
         if duration:
             self.duration = float(max(30.0, min(600.0, duration)))
         return True
 
     def settings_label(self) -> str:
+        words = {"spell": "", "sign": "  |  ASL signs", "both": "  |  spell + sign"}[self.word_style]
         if self.mode == SPRINT:
             m = self.duration / 60
-            return f"Sprint {m:g} min"
-        return "Survival"
+            return f"Sprint {m:g} min{words}"
+        return f"Survival{words}"
+
+    def _load_words(self) -> list:
+        try:
+            return self.words_provider(style=self.word_style)
+        except TypeError:                     # a provider that takes no style (tests)
+            return self.words_provider()
 
     # -- clocks
     def elapsed(self, now: float) -> float:
@@ -293,7 +316,7 @@ class Room:
         if self.state == ACTIVE:
             return False
         self.players = {k: p for k, p in self.players.items() if p.connected}
-        self.words = self.words_provider() or [{"text": "ASL", "seq": ["A", "S", "L"]}]
+        self.words = self._load_words() or [{"text": "ASL", "seq": ["A", "S", "L"]}]
         self.match_no += 1
         self.state = ACTIVE
         self.started_at = now
@@ -539,6 +562,7 @@ class Room:
         active = self.state == ACTIVE and not self.in_countdown(now)
         return {"type": "room", "state": self.state, "match": self.match_no,
                 "mode": self.mode, "duration": self.duration, "label": self.settings_label(),
+                "word_style": self.word_style,
                 "elapsed": round(self.elapsed(now), 2), "time_left": round(self.time_left(now), 2),
                 "word_time": self.word_time(now),
                 "next_phase": [round(nxt[0], 2), nxt[1]] if nxt else None,
@@ -687,10 +711,10 @@ class BackgroundServer:
     """
 
     def __init__(self, bots=0, bot_speed=None, port=DEFAULT_PORT, name=None, host="0.0.0.0",
-                 verbose=True, room=None, mode=SURVIVAL, duration=SPRINT_SECONDS):
+                 verbose=True, room=None, mode=SURVIVAL, duration=SPRINT_SECONDS, word_style="spell"):
         bot_speed = BOT_SPEEDS["medium"] if bot_speed is None else bot_speed
         self.room = room or Room(bots=bots, bot_speed=bot_speed, poses=load_canonical_poses(),
-                                 mode=mode, duration=duration)
+                                 mode=mode, duration=duration, word_style=word_style)
         self.gs = GameServer(self.room, host, port, verbose=verbose, name=name)
         self.error: str | None = None
         self._ready = threading.Event()
@@ -758,13 +782,20 @@ def main():
     ap.add_argument("--mode", choices=MATCH_MODES, default=SURVIVAL,
                     help="survival: last one standing | sprint: most words in --minutes")
     ap.add_argument("--minutes", type=float, default=SPRINT_SECONDS / 60, help="sprint length")
+    ap.add_argument("--words", choices=WORD_STYLES, default="spell",
+                    help="spell: fingerspell words | sign: make each word's ASL sign | both")
     args = ap.parse_args()
+    import init_db
     if not config.DB_PATH.exists():
-        import init_db
         init_db.create()
+    else:
+        conn = sqlite3.connect(config.DB_PATH)
+        if not init_db.is_current(conn):
+            init_db.create(quiet=True)
+        conn.close()
     speed = args.bot_speed if args.bot_speed is not None else BOT_SPEEDS[args.difficulty]
     room = Room(bots=args.bots, bot_speed=speed, poses=load_canonical_poses(),
-                mode=args.mode, duration=args.minutes * 60)
+                mode=args.mode, duration=args.minutes * 60, word_style=args.words)
     try:
         code = room_code()
         print(f"Room code: {code}   (friends: Play Multiplayer > Join a game > type {code})")

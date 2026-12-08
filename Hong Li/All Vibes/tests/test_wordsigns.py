@@ -1,0 +1,282 @@
+"""Word signs (asl.wordsigns): the 50 signs, their recogniser, recordings, and
+the spell / sign / both word styles in the database, server and game."""
+import argparse
+import os
+import random
+import sqlite3
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+os.environ.setdefault("SDL_VIDEODRIVER", "dummy")
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import numpy as np  # noqa: E402
+
+import config  # noqa: E402
+from asl import db, wordsigns as W  # noqa: E402
+from asl.features import normalize_landmarks  # noqa: E402
+
+
+def perform(sign, rng, speed=1.0, fps=30, noise=0.025):
+    """Synthetic camera frames of someone making ``sign``: (t, raw, features)."""
+    tm = W.builtin_template(sign)
+    n = int(tm.duration * speed * fps)
+    p0, p1 = W.pose_points(*sign.start), W.pose_points(*(sign.end or sign.start))
+    path = W._resample_path(sign.path, n) * rng.uniform(0.8, 1.3)
+    cy = W.PLACE_Y.get(sign.place, 0.6)
+    out = []
+    for i in range(n):
+        u = np.clip((i / max(n - 1, 1) - 0.25) / 0.5, 0, 1)
+        pts = p0 * (1 - u) + p1 * u + rng.normal(0, noise, (21, 3))
+        raw = pts * 0.22 / np.max(np.linalg.norm(pts - pts[0], axis=1))
+        raw[:, :2] += (0.7 + path[i, 0] * 0.22, cy + path[i, 1] * 0.22)
+        out.append((i / fps, raw, normalize_landmarks(raw, "Right")))
+    return out
+
+
+class _NoMirror(unittest.TestCase):
+    """Synthetic frames are already in the signer's view: switch off mirroring."""
+
+    def setUp(self):
+        self._cfg = (config.FLIP_CAMERA, config.REVERSE_STROKES)
+        config.FLIP_CAMERA, config.REVERSE_STROKES = True, False
+
+    def tearDown(self):
+        config.FLIP_CAMERA, config.REVERSE_STROKES = self._cfg
+
+
+class Catalogue(unittest.TestCase):
+    def test_fifty_signs_with_descriptions(self):
+        self.assertEqual(len(W.WORD_SIGNS), 50)
+        ids = [s.sign_id for s in W.WORD_SIGNS]
+        self.assertEqual(len(set(ids)), 50)
+        for s in W.WORD_SIGNS:
+            self.assertRegex(s.sign_id, r"^[A-Z][A-Z-]+$")
+            self.assertTrue(W.is_word_sign(s.sign_id))
+            self.assertGreater(len(s.how), 20, s.sign_id)
+            self.assertIn(s.place, ("forehead", "face", "chin", "chest", "space"))
+            f = W.handshape_features(*s.start)
+            self.assertEqual(f.shape, (63,))
+            self.assertTrue(np.isfinite(f).all())
+        self.assertFalse(W.is_word_sign("A"))
+        self.assertFalse(W.is_word_sign(config.NONE_LABEL))
+        self.assertEqual(W.spelling("THANK YOU"), list("THANKYOU"))
+
+    def test_word_sequence_styles(self):
+        self.assertEqual(db.word_sequence(list("HI"), "HELLO", "spell"), ["H", "I"])
+        self.assertEqual(db.word_sequence(list("HI"), "HELLO", "sign"), ["HELLO"])
+        self.assertEqual(db.word_sequence(list("HI"), "HELLO", "both"), ["H", "I", "HELLO"])
+        self.assertEqual(db.word_sequence(list("CAT"), None, "sign"), list("CAT"))   # no sign
+
+
+class Recogniser(_NoMirror):
+    def test_each_sign_is_recognised(self):
+        rng = np.random.default_rng(5)
+        rec = W.WordSignRecognizer()
+        hits, missed = 0, []
+        for s in W.WORD_SIGNS:
+            rec.reset()
+            for t, raw, f in perform(s, rng, speed=rng.uniform(0.85, 1.2)):
+                rec.update(raw, f, "Right", t=10 + t)
+            sc = rec.scores([s.sign_id])[s.sign_id]
+            if sc >= W.MATCH_THRESHOLD:
+                hits += 1
+            else:
+                missed.append((s.sign_id, round(sc, 2)))
+        self.assertGreaterEqual(hits, 46, missed)
+
+    def test_detect_fires_once_then_clears(self):
+        rng = np.random.default_rng(2)
+        rec = W.WordSignRecognizer()
+        hello = W.BY_ID["HELLO"]
+        fired = []
+        for t, raw, f in perform(hello, rng):
+            rec.update(raw, f, "Right", t=t)
+            ev = rec.detect("HELLO")
+            if ev:
+                fired.append(ev)
+                self.assertEqual(rec.frames, [])     # history cleared: no double count
+        self.assertEqual(len(fired), 1)
+        self.assertEqual(fired[0].letter, "HELLO")
+
+    def test_wrong_motion_or_shape_is_not_accepted(self):
+        rng = np.random.default_rng(3)
+        rec = W.WordSignRecognizer()
+        # holding a fist still is not PLEASE (flat hand circling on the chest)
+        for t, raw, f in perform(W.BY_ID["LOVE"], rng):
+            rec.update(raw, f, "Right", t=t)
+        self.assertLess(rec.scores(["PLEASE"])["PLEASE"], W.MATCH_THRESHOLD)
+        # waving an index finger is not THANK YOU
+        rec.reset()
+        for t, raw, f in perform(W.BY_ID["WHERE"], rng):
+            rec.update(raw, f, "Right", t=t)
+        self.assertLess(rec.scores(["THANK-YOU"])["THANK-YOU"], W.MATCH_THRESHOLD)
+
+    def test_hand_gone_clears_history(self):
+        rng = np.random.default_rng(4)
+        rec = W.WordSignRecognizer()
+        for t, raw, f in perform(W.BY_ID["YES"], rng)[:10]:
+            rec.update(raw, f, "Right", t=t)
+        rec.mark_gap(t + 1.0)
+        self.assertEqual(rec.frames, [])
+
+    def test_your_recording_is_used(self):
+        """A clip recorded in dev mode becomes a template that matches you."""
+        rng = np.random.default_rng(6)
+        frames = []
+        for t, raw, f in [(-0.6, *perform(W.BY_ID["SORRY"], rng)[0][1:])] + perform(
+                W.BY_ID["SORRY"], rng):
+            frames.append(W.WordSignRecognizer.measure(raw, f, "Right", t))
+        clip = [{**fr, "f": list(fr["f"])} for fr in frames]
+        rec = W.WordSignRecognizer({"SORRY": [clip]})
+        self.assertEqual([t.source for t in rec.templates["SORRY"]], ["built-in", "yours"])
+        for t, raw, f in perform(W.BY_ID["SORRY"], rng):
+            rec.update(raw, f, "Right", t=t)
+        yours = rec.templates["SORRY"][1]
+        self.assertGreater(max(W.compare(d, p, cy, yours) for _, d, p, cy in rec._windows()),
+                           W.MATCH_THRESHOLD)
+
+
+class Database(unittest.TestCase):
+    def test_live_database_has_word_signs(self):
+        conn = db.connect()
+        signs = db.load_signs(conn)
+        words = [s for s in signs.values() if s.kind == "word"]
+        self.assertEqual(len(words), 50)
+        self.assertEqual(signs["THANK-YOU"].label, "THANK YOU")
+        self.assertEqual(signs["THANK-YOU"].motion_type, "sign")
+        for style, check in (("sign", lambda q: len(q) == 1 and W.is_word_sign(q[0])),
+                             ("both", lambda q: W.is_word_sign(q[-1]) and len(q) > 1),
+                             ("spell", lambda q: all(len(c) == 1 for c in q))):
+            for _ in range(5):
+                p = db.random_prompt(conn, None, "word", style=style)
+                self.assertTrue(check(p.sequence), (style, p))
+        letter = db.random_prompt(conn, None, "alphabet", style="sign")
+        self.assertEqual(len(letter.sequence), 1)          # letters are never word signs
+        conn.close()
+
+    def test_old_database_is_upgraded(self):
+        """A letters-only database gains the word signs and keeps your recordings."""
+        import init_db
+        tmp = Path(tempfile.mkdtemp()) / "old.db"
+        conn = sqlite3.connect(tmp)
+        conn.executescript("""
+            CREATE TABLE signs (sign_id TEXT PRIMARY KEY CHECK (length(sign_id) = 1),
+                motion_type TEXT NOT NULL, min_confidence REAL NOT NULL,
+                canonical_landmarks TEXT NOT NULL, coaching_tip TEXT NOT NULL);
+            CREATE TABLE prompts (prompt_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                prompt_text TEXT NOT NULL UNIQUE, prompt_type TEXT NOT NULL, difficulty INTEGER NOT NULL);
+            CREATE TABLE prompt_sequence (prompt_id INTEGER, step_index INTEGER, sign_id TEXT,
+                PRIMARY KEY (prompt_id, step_index));
+            """ + db.SAMPLES_SCHEMA)
+        conn.execute("INSERT INTO signs VALUES ('A', 'static', 0.9, ?, 'tip')", (str([0.5] * 63),))
+        conn.execute("INSERT INTO calibration_samples (sign_id, features) VALUES ('A', '[1]')")
+        conn.commit()
+        conn.close()
+        real = db.connect
+        with mock.patch.object(db, "connect", lambda path=tmp: real(path)):
+            init_db.create(quiet=True)
+            c = db.connect()
+            self.assertTrue(init_db.is_current(c))
+            self.assertEqual(c.execute("SELECT COUNT(*) FROM calibration_samples").fetchone()[0], 1)
+            ref = c.execute("SELECT canonical_landmarks FROM signs WHERE sign_id='A'").fetchone()[0]
+            self.assertEqual(ref, str([0.5] * 63))          # your reference hand is kept
+            self.assertEqual(c.execute("SELECT COUNT(*) FROM signs").fetchone()[0], 76)
+            c.close()
+
+    def test_clips_round_trip(self):
+        tmp = Path(tempfile.mkdtemp()) / "clips.db"
+        conn = db.connect(tmp)
+        n = db.add_clip(conn, "HELLO", [{"t": 0.0, "f": [0.0] * 63, "x": 0.1, "y": 0.2, "s": 0.3,
+                                          "cy": 0.4}, {"t": 0.1, "f": None}])
+        self.assertEqual(n, 1)
+        self.assertEqual(db.clip_counts(conn), {"HELLO": 1})
+        self.assertEqual(len(db.load_clips(conn)["HELLO"][0]), 1)
+        self.assertEqual(db.delete_clips(conn, "HELLO"), 1)
+        conn.close()
+
+
+class Matches(unittest.TestCase):
+    def test_server_words_follow_the_style(self):
+        import server
+        for style in ("spell", "sign", "both"):
+            words = server.load_match_words(style=style, limit=10)
+            self.assertTrue(words)
+            for w in words:
+                if style == "sign":
+                    self.assertEqual(len(w["seq"]), 1)
+                    self.assertTrue(W.is_word_sign(w["seq"][0]))
+                elif style == "both":
+                    self.assertTrue(W.is_word_sign(w["seq"][-1]))
+                else:
+                    self.assertTrue(all(len(c) == 1 for c in w["seq"]))
+        room = server.Room(words_provider=server.load_match_words, countdown=0, word_style="sign",
+                           rng=random.Random(1))
+        room.add_player("me")
+        room.start(0.0)
+        self.assertTrue(all(len(w["seq"]) == 1 for w in room.words))
+        self.assertIn("ASL signs", room.settings_label())
+
+    def test_speller_takes_a_sign_event(self):
+        import multiplayer_ui as mui
+        conn = db.connect()
+        signs = db.load_signs(conn)
+        conn.close()
+        sp = mui.Speller(signs)
+        sp.set_word(0, ["H", "I", "HELLO"], 2, 0.0)
+        snap = {"t": 1.0, "pred": None}
+        self.assertFalse(sp.update(snap, [], 1.0))
+        self.assertTrue(sp.update(snap, [W.WordSignResult("HELLO", 0.8)], 1.1))
+
+
+class LearnMode(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        import game
+        cls.game = game
+
+    def make(self, style="sign"):
+        return self.game.Game(argparse.Namespace(difficulty=None, mode="word", camera=0, style=style))
+
+    def test_sign_step_completes_on_event(self):
+        g = self.make()
+        g.prompt = db.Prompt(1, "HELLO", "word", 1, ["HELLO"], "sign")
+        g.step, g.cooldown_until, g.word_done_at = 0, 0.0, None
+        snap = {"t": 1.0, "hand": None, "pred": None, "frame": np.zeros((4, 4, 3), np.uint8)}
+        g.update(snap, [], 1.0)
+        self.assertEqual(g.step, 0)
+        g.update(snap, [W.WordSignResult("HELLO", 0.7)], 1.1)
+        self.assertEqual(g.step, 1)
+
+    def test_style_picks_prompts_and_draws(self):
+        import pygame
+        pygame.init()
+        g = self.make("both")
+        for _ in range(4):
+            g.next_prompt()
+            self.assertTrue(W.is_word_sign(g.prompt.sequence[-1]))
+            self.assertGreater(len(g.prompt.sequence), 1)
+        surf = pygame.Surface((self.game.sc(self.game.W), self.game.sc(self.game.H)))
+        g.step = len(g.prompt.sequence) - 1
+        snap = {"t": 1.0, "hand": None, "pred": None, "fps": 30.0, "rec": None, "dyn": {},
+                "dyn_state": {}, "sign_score": 0.3, "sign_all": {},
+                "frame": np.zeros((self.game.srect(self.game.CAM_RECT).h,
+                                   self.game.srect(self.game.CAM_RECT).w, 3), np.uint8)}
+        g.draw(surf, self.game.Fonts(), snap, 2.0)
+
+    def test_dev_mode_lists_word_signs(self):
+        self.assertIn("THANK-YOU", self.game.DEV_ITEMS)
+        g = self.make()
+        g.dev = True
+        g.dev_letter = "A"
+        g.dev_jump()
+        self.assertEqual(g.dev_letter, W.WORD_SIGNS[0].sign_id)
+        self.assertEqual(g.prompt.sequence, [W.WORD_SIGNS[0].sign_id])
+        g.dev_save_clip("HELLO", [])              # too short: refused, nothing written
+        self.assertIn("not saved", g.dev_status[0])
+
+
+if __name__ == "__main__":
+    unittest.main()

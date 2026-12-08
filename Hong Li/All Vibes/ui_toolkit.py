@@ -186,6 +186,14 @@ class Theme:
     bad: str
     warn: str
     shadow: str = "#000000"
+    ink: str = "#000000"       # outlines, hard "sticker" shadows, dark pills
+    light: bool = False        # light background: no black text shadows, sticker buttons
+    confetti: tuple = ()       # extra colours for the background decorations
+
+    @property
+    def on_ink(self) -> str:
+        """Text colour that reads on an ``ink`` pill."""
+        return "#FFF8E7" if self.light else self.text
 
 
 CYBER_DARK = Theme("CYBER_DARK", "#0B0F1A", "#141B2D", "#1A2235", "#25304A",
@@ -195,10 +203,30 @@ NEON_ARCADE = Theme("NEON_ARCADE", "#120024", "#2B0045", "#22093D", "#35105E",
 CLEAN_SLATE = Theme("CLEAN_SLATE", "#E9EDF3", "#CBD5E1", "#FFFFFF", "#F1F5F9",
                     "#2563EB", "#7C3AED", "#0F172A", "#64748B", "#16A34A", "#DC2626", "#D97706",
                     shadow="#334155")
-THEMES = {t.name: t for t in (CYBER_DARK, NEON_ARCADE, CLEAN_SLATE)}
+# Bright, illustrated look: sunflower background, royal-blue headings, flat
+# colour "sticker" buttons with navy outlines and hard offset shadows.
+FESTIVAL = Theme("FESTIVAL", "#F6CB3F", "#FBE27F", "#FFF8E7", "#FFEDB8",
+                 "#2D4EB5", "#E64D8D", "#1E2A5A", "#5E6489", "#2E9F5E", "#E2453B", "#EE8320",
+                 shadow="#1E2A5A", ink="#1E2A5A", light=True,
+                 confetti=("#2D4EB5", "#E64D8D", "#2E9F5E", "#E2453B", "#7B52C1", "#7FA7EE",
+                           "#FFFFFF"))
+THEMES = {t.name: t for t in (FESTIVAL, CYBER_DARK, NEON_ARCADE, CLEAN_SLATE)}
+DEFAULT_THEME = "FESTIVAL"
 
 
-def get_theme(name_or_theme="CYBER_DARK") -> Theme:
+def luminance(color) -> float:
+    """Perceived brightness 0..1 of a colour."""
+    b, g, r = parse_color(color)
+    return (0.299 * r + 0.587 * g + 0.114 * b) / 255.0
+
+
+def contrast_text(fill, theme=None) -> str:
+    """Navy-ish or white text, whichever reads better on ``fill``."""
+    dark = theme.ink if theme is not None and theme.light else "#10131C"
+    return dark if luminance(fill) > 0.62 else "#FFFFFF"
+
+
+def get_theme(name_or_theme=DEFAULT_THEME) -> Theme:
     if isinstance(name_or_theme, Theme):
         return name_or_theme
     return THEMES[str(name_or_theme).upper()]
@@ -498,6 +526,97 @@ def draw_shape(canvas, shape, rect, fill=None, outline=None, outline_width=2, *,
     return tuple(rect)
 
 
+@lru_cache(maxsize=8)
+def festival_background(w: int, h: int, theme="FESTIVAL", bunting=True, confetti=1.0,
+                        seed=7) -> np.ndarray:
+    """Background (canvas pixels w x h) in the illustrated style: a warm radial
+    gradient, bunting flags strung across the top corners and scattered confetti
+    (dots, sparkles, squiggles). Cached - treat the result as read-only."""
+    th = get_theme(theme)
+    img = create_radial_gradient(w, h, th.bg2, th.bg, center=(w * 0.5, h * 0.32))
+    S = w / 1280.0                                   # logical 1280-wide units -> pixels
+    rng = np.random.default_rng(seed)
+    cols = [parse_color(c) for c in (th.confetti or (th.accent, th.accent2, th.good, th.bad))]
+    ink = parse_color(th.ink)
+    sh = 4                                            # 4-bit sub-pixel coordinates
+
+    def P(pts):
+        return (np.asarray(pts, np.float64) * 16).round().astype(np.int32)
+
+    over = img.copy()
+    # big, soft paper blobs for texture
+    for _ in range(6):
+        cx, cy, r = rng.uniform(0, w), rng.uniform(0, h), rng.uniform(120, 260) * S
+        cv2.circle(over, (int(cx), int(cy)), int(r), parse_color(mix(th.bg, "#FFFFFF", 0.25)),
+                   -1, cv2.LINE_AA)
+    img = cv2.addWeighted(over, 0.35, img, 0.65, 0)
+
+    # confetti: dots, 4-point sparkles and little squiggles, kept sparse
+    n = int(46 * confetti)
+    for i in range(n):
+        x, y = rng.uniform(0, w), rng.uniform(70 * S if bunting else 0, h)
+        c = cols[int(rng.integers(len(cols)))]
+        kind = rng.integers(3)
+        a = rng.uniform(0.6, 0.9)
+        layer = img.copy()
+        if kind == 0:
+            cv2.circle(layer, (int(x), int(y)), max(2, int(rng.uniform(3, 6) * S)), c, -1, cv2.LINE_AA)
+        elif kind == 1:
+            r = rng.uniform(5, 9) * S
+            pts = [(x, y - r), (x + r * .22, y - r * .22), (x + r, y), (x + r * .22, y + r * .22),
+                   (x, y + r), (x - r * .22, y + r * .22), (x - r, y), (x - r * .22, y - r * .22)]
+            cv2.fillPoly(layer, [P(pts)], c, cv2.LINE_AA, shift=sh)
+        else:
+            r = rng.uniform(8, 13) * S
+            t = np.linspace(0, 2 * np.pi, 24)
+            ang = rng.uniform(0, np.pi)
+            xs, ys = np.linspace(-r, r, 24), np.sin(t) * r * 0.25
+            pts = np.stack([x + xs * np.cos(ang) - ys * np.sin(ang),
+                            y + xs * np.sin(ang) + ys * np.cos(ang)], 1)
+            cv2.polylines(layer, [P(pts)], False, c, max(2, int(2.2 * S)), cv2.LINE_AA, shift=sh)
+        img = cv2.addWeighted(layer, a, img, 1 - a, 0)
+
+    if bunting:
+        def string(x0, y0, x1, y1, sag, flip):
+            t = np.linspace(0, 1, 120)
+            xs = x0 + (x1 - x0) * t
+            ys = y0 + (y1 - y0) * t + sag * 4 * t * (1 - t)
+            cv2.polylines(img, [P(np.stack([xs, ys], 1))], False, ink, max(1, int(2 * S)),
+                          cv2.LINE_AA, shift=sh)
+            length = abs(x1 - x0)
+            k = int(length / (44 * S))
+            for j in range(k):
+                tt = (j + 0.5) / k
+                fx = x0 + (x1 - x0) * tt
+                fy = y0 + (y1 - y0) * tt + sag * 4 * tt * (1 - tt)
+                fw, fh = 30 * S, 40 * S
+                c = cols[(j + (3 if flip else 0)) % len(cols)]
+                if c == parse_color("#FFFFFF"):
+                    c = parse_color(th.panel)
+                tri = [(fx - fw / 2, fy), (fx + fw / 2, fy), (fx, fy + fh)]
+                cv2.fillPoly(img, [P(tri)], c, cv2.LINE_AA, shift=sh)
+                cv2.polylines(img, [P(tri)], True, ink, max(1, int(1.6 * S)), cv2.LINE_AA, shift=sh)
+        string(-20 * S, 8 * S, w * 0.34, -6 * S, 46 * S, False)
+        string(w * 0.66, -6 * S, w + 20 * S, 8 * S, 46 * S, True)
+    img.setflags(write=False)
+    return img
+
+
+def sticker_fx(theme, depth=5, alpha=1.0) -> "Effects":
+    """Flat illustrated look: a hard, unblurred offset shadow in the theme's ink."""
+    return Effects(shadow_offset=(0, depth), shadow_blur=1, shadow_alpha=alpha,
+                   shadow_color=theme.ink)
+
+
+def draw_sticker(canvas, rect, fill, theme, *, shape="rounded_rect", border_radius=16,
+                 depth=5, outline_width=2.5, alpha=1.0, outline=None, t=None) -> Rect:
+    """A card / panel in the theme's sticker style (ink outline + hard shadow)."""
+    th = get_theme(theme)
+    fx = sticker_fx(th, depth, 0.9 * alpha).with_(alpha=alpha) if depth else Effects(alpha=alpha)
+    return draw_shape(canvas, shape, rect, fill, outline=outline or th.ink,
+                      outline_width=outline_width, border_radius=border_radius, effects=fx, t=t)
+
+
 def draw_radial_ring(canvas, center, radius, thickness, progress, color, track_color=None, *,
                      start_angle=-90.0, effects=None, t=None) -> None:
     """Circular gauge: a full track ring plus an arc covering ``progress`` (0..1).
@@ -586,19 +705,35 @@ _ANCHORS = {"topleft": (0, 0), "midtop": (.5, 0), "topright": (1, 0), "midleft":
             "center": (.5, .5), "midright": (1, .5), "bottomleft": (0, 1),
             "midbottom": (.5, 1), "bottomright": (1, 1)}
 TTF_PX_PER_SCALE = 30           # font size in logical px for scale=1.0
+# The game's font is Boogaloo (fonts/, SIL Open Font License); system fonts are
+# fallbacks. Fonts that run small at a given size are scaled up to match.
+_FONT_SIZE_FACTOR = {"Boogaloo-Regular.ttf": 1.1}
 _FONT_FILES = {
-    "regular": ("segoeui.ttf", "SegoeUI.ttf", "arial.ttf", "Arial.ttf", "Helvetica.ttc",
+    "regular": ("Boogaloo-Regular.ttf", "segoeui.ttf", "SegoeUI.ttf", "arial.ttf", "Arial.ttf", "Helvetica.ttc",
                 "DejaVuSans.ttf", "LiberationSans-Regular.ttf"),
-    "semibold": ("seguisb.ttf", "segoeuib.ttf", "arialbd.ttf", "Arial Bold.ttf",
+    "semibold": ("Boogaloo-Regular.ttf", "seguisb.ttf", "segoeuib.ttf", "arialbd.ttf", "Arial Bold.ttf",
                  "DejaVuSans-Bold.ttf", "LiberationSans-Bold.ttf"),
-    "bold": ("segoeuib.ttf", "arialbd.ttf", "Arial Bold.ttf", "DejaVuSans-Bold.ttf",
+    "bold": ("Boogaloo-Regular.ttf", "segoeuib.ttf", "arialbd.ttf", "Arial Bold.ttf", "DejaVuSans-Bold.ttf",
              "LiberationSans-Bold.ttf"),
+    # headings, big letters and numbers (FONT_BOLD): rounded and chunky
+    "display": ("Boogaloo-Regular.ttf", "ARLRDBD.TTF", "Arial Rounded Bold.ttf", "seguibl.ttf", "Arial Black.ttf",
+                "ariblk.ttf", "segoeuib.ttf", "arialbd.ttf", "DejaVuSans-Bold.ttf",
+                "LiberationSans-Bold.ttf"),
 }
-_FONT_DIRS = (Path("C:/Windows/Fonts"), Path.home() / "AppData/Local/Microsoft/Windows/Fonts",
+_FONT_DIRS = (Path(__file__).resolve().parent / "fonts", Path("C:/Windows/Fonts"), Path.home() / "AppData/Local/Microsoft/Windows/Fonts",
               Path("/System/Library/Fonts"), Path("/System/Library/Fonts/Supplemental"),
               Path("/Library/Fonts"), Path("/usr/share/fonts/truetype/dejavu"),
               Path("/usr/share/fonts/TTF"), Path("/usr/share/fonts/truetype/liberation"))
 _TEXT_CACHE: dict = {}
+_TEXT_SHADOW = {"color": "#000000", "opacity": 0.75}
+
+
+def use_theme(theme) -> "Theme":
+    """Make module-level styling (text shadows) match ``theme``; returns it.
+    Light themes get no black drop shadow under text."""
+    th = get_theme(theme)
+    _TEXT_SHADOW.update(color=th.ink, opacity=0.0 if th.light else 0.75)
+    return th
 
 try:
     from PIL import Image, ImageDraw, ImageFont
@@ -617,14 +752,28 @@ def _font_path(weight: str):
     return None
 
 
+def font_scale(weight: str = "regular") -> float:
+    """Size multiplier for the font file used by ``weight`` (1.0 for most fonts)."""
+    path = _font_path(weight)
+    return _FONT_SIZE_FACTOR.get(Path(path).name, 1.0) if path else 1.0
+
+
+def font_path(weight: str = "regular"):
+    """Path of the TrueType file used for a weight ("regular", "semibold", "bold",
+    "display"), or None. Lets other renderers (pygame) use the same fonts."""
+    return _font_path(weight)
+
+
 @lru_cache(maxsize=256)
 def _ttf(weight: str, size: int):
     path = _font_path(weight)
-    return ImageFont.truetype(path, size) if path else None
+    return ImageFont.truetype(path, max(1, round(size * font_scale(weight)))) if path else None
 
 
 def _weight(font, thickness) -> str:
-    if font == FONT_BOLD or thickness >= 3:
+    if font == FONT_BOLD:
+        return "display"
+    if thickness >= 3:
         return "bold"
     return "semibold" if thickness == 2 else "regular"
 
@@ -685,16 +834,17 @@ def draw_text(canvas, text, pos, *, scale=0.6, color="#FFFFFF", thickness=1,
         size = max(6, int(round(scale * TTF_PX_PER_SCALE * _SCALE)))
         m, _, _ = _text_mask(text, _weight(font, thickness), size)
         X, Y = int(round(x * _SCALE)), int(round(y * _SCALE))
-        if shadow:
+        if shadow and _TEXT_SHADOW["opacity"] > 0:
             o = max(1, int(round(_SCALE * (1 + scale))))
-            composite(canvas, X + o, Y + o, "#000000", m, opacity=0.75)
+            composite(canvas, X + o, Y + o, _TEXT_SHADOW["color"], m,
+                      opacity=_TEXT_SHADOW["opacity"])
         composite(canvas, X, Y, color, m)
         return (x, y, tw, th)
     # Hershey fallback (draws in canvas pixels)
     sc = scale * _SCALE
     th_ = max(1, int(round(thickness * _SCALE)))
     X, base = int(x * _SCALE), int((y + th - th * 0.22) * _SCALE)
-    if shadow:
+    if shadow and _TEXT_SHADOW["opacity"] > 0:
         cv2.putText(canvas, text, (X + 1, base + 1), font, sc, (0, 0, 0), th_, cv2.LINE_AA)
     cv2.putText(canvas, text, (X, base), font, sc, parse_color(color), th_, cv2.LINE_AA)
     return (x, y, tw, th)
@@ -840,7 +990,11 @@ def _fx_alpha(key, build):
 
 def apply_shadow(canvas, x, y, mask, *, offset=(0, 6), blur=10, alpha=0.5,
                  color="#000000", cache_key=None) -> None:
-    """Soft drop shadow of ``mask`` placed at (x, y) + offset."""
+    """Soft drop shadow of ``mask`` placed at (x, y) + offset. blur <= 1 gives a
+    hard "sticker" shadow, drawn straight from the (cached) mask - no blur pass."""
+    if blur <= 1.0:
+        composite(canvas, x + offset[0], y + offset[1], color, mask, opacity=float(min(alpha, 1.0)))
+        return
     pad, b = _blur_padded(mask, blur, cache_key)
     key = None if cache_key is None else ("shadow", cache_key, round(float(blur), 1), round(alpha, 2))
     a = _fx_alpha(key, lambda: np.clip(b * alpha, 0, 1))
@@ -1050,9 +1204,15 @@ class UIButton(UIWidget):
 
     def color(self, key):
         th = self.th()
-        default = {"normal": th.panel_hi, "hover": mix(th.panel_hi, th.accent, .35),
-                   "pressed": th.accent, "disabled": mix(th.panel, th.bg, .5),
-                   "text": th.text, "outline": th.accent}
+        if th.light:
+            base = self.colors.get("normal", th.panel)
+            default = {"normal": th.panel, "hover": mix(base, "#FFFFFF", .18),
+                       "pressed": th.accent, "disabled": mix(th.panel, th.bg, .55),
+                       "text": None, "outline": th.ink}
+        else:
+            default = {"normal": th.panel_hi, "hover": mix(th.panel_hi, th.accent, .35),
+                       "pressed": th.accent, "disabled": mix(th.panel, th.bg, .5),
+                       "text": th.text, "outline": th.accent}
         return self.colors.get(key, default[key])
 
     def click(self):
@@ -1071,21 +1231,35 @@ class UIButton(UIWidget):
             fx = replace(fx, **{k: v for k, v in asdict(self.hover_effects).items()
                                 if v != getattr(Effects(), k)})
         x, y, w, h = self.rect
-        if state == "pressed":
-            y += 2
-        draw_shape(canvas, self.shape, (x, y, w, h), self.color(state),
-                   outline=self.color("outline") if state in ("hover", "pressed") else None,
-                   outline_width=2, border_radius=self.border_radius, sides=self.sides,
-                   effects=fx, t=t)
+        th = self.th()
+        fill = self.color(state)
+        if th.light:
+            # sticker: ink outline + hard shadow; lifts on hover, squashes when pressed
+            depth = {"normal": 5, "hover": 7, "pressed": 2, "disabled": 0}[state]
+            if self.toggle and self.on and not self.pressed:
+                depth = 3
+            y += {"hover": -2, "pressed": 3}.get(state, 0) if not (self.toggle and self.on) else 2
+            fx = sticker_fx(th, depth, 0.95) if depth else Effects()
+            draw_shape(canvas, self.shape, (x, y, w, h), fill,
+                       outline=self.color("outline") if state != "disabled" else mix(th.ink, th.bg, .6),
+                       outline_width=2.5, border_radius=self.border_radius, sides=self.sides,
+                       effects=fx, t=t)
+        else:
+            if state == "pressed":
+                y += 2
+            draw_shape(canvas, self.shape, (x, y, w, h), fill,
+                       outline=self.color("outline") if state in ("hover", "pressed") else None,
+                       outline_width=2, border_radius=self.border_radius, sides=self.sides,
+                       effects=fx, t=t)
         label = f"{self.icon}  {self.text}" if self.icon and self.text else (self.icon or self.text)
         if not self.enabled:
-            tc = self.th().muted
-        elif self.toggle and self.on:                 # lit toggles get dark text for contrast
-            tc = self.colors.get("text_on", self.th().bg)
+            tc = th.muted
+        elif self.toggle and self.on:                 # lit toggles: readable on the lit colour
+            tc = self.colors.get("text_on", contrast_text(fill, th) if th.light else th.bg)
         else:
-            tc = self.color("text")
+            tc = self.color("text") or contrast_text(fill, th)
         draw_text(canvas, label, (x + w / 2, y + h / 2), scale=self.font_scale, color=tc,
-                  anchor="center", thickness=1, max_width=w - 12, shadow=False)
+                  anchor="center", thickness=2 if th.light else 1, max_width=w - 12, shadow=False)
 
 
 class UILabel(UIWidget):
@@ -1235,13 +1409,19 @@ class UITextInput(UIWidget):
         th = self.th()
         x, y, w, h = self.rect
         if self.label:
-            draw_text(canvas, self.label, (x + 2, y - 4), scale=0.42, color=th.muted,
-                      anchor="bottomleft", shadow=False)
-        draw_shape(canvas, "rounded_rect", (x, y, w, h), th.panel,
-                   outline=th.accent if self.focus else (th.panel_hi if not self.hovered else th.muted),
-                   outline_width=2, border_radius=10,
-                   effects=Effects(glow_color=th.accent, glow_radius=10, glow_intensity=0.6)
-                   if self.focus else None, glow_on_outline=True)
+            draw_text(canvas, self.label, (x + 2, y - 5), scale=0.42, color=th.text if th.light
+                      else th.muted, anchor="bottomleft", shadow=False, thickness=2)
+        if th.light:
+            draw_shape(canvas, "rounded_rect", (x, y, w, h), "#FFFFFF" if self.focus else th.panel,
+                       outline=th.accent if self.focus else th.ink,
+                       outline_width=3 if self.focus else 2.5, border_radius=12,
+                       effects=sticker_fx(th, 4, 0.9))
+        else:
+            draw_shape(canvas, "rounded_rect", (x, y, w, h), th.panel,
+                       outline=th.accent if self.focus else (th.panel_hi if not self.hovered else th.muted),
+                       outline_width=2, border_radius=10,
+                       effects=Effects(glow_color=th.accent, glow_radius=10, glow_intensity=0.6)
+                       if self.focus else None, glow_on_outline=True)
         shown = self.text or self.placeholder
         col = th.text if self.text else th.muted
         r = draw_text(canvas, shown, (x + 14, y + h / 2), scale=self.font_scale, color=col,
@@ -1358,9 +1538,11 @@ class UIManager:
         if hov is not None:
             mx, my = self.mouse
             tw, th = text_size(hov.tooltip, 0.45)
-            draw_shape(canvas, "rounded_rect", (mx + 14, my + 18, tw + 16, th + 10), "#000000",
-                       border_radius=6, effects=Effects(alpha=0.75))
-            draw_text(canvas, hov.tooltip, (mx + 22, my + 23), scale=0.45, color="#FFFFFF")
+            draw_shape(canvas, "rounded_rect", (mx + 14, my + 18, tw + 16, th + 10),
+                       self.theme.ink if self.theme.light else "#000000",
+                       border_radius=8, effects=Effects(alpha=0.92 if self.theme.light else 0.75))
+            draw_text(canvas, hov.tooltip, (mx + 22, my + 23), scale=0.45,
+                      color=self.theme.on_ink if self.theme.light else "#FFFFFF", shadow=False)
         if self.editor is not None and self.editor.active:
             self.editor.draw(canvas, t)
 
@@ -1532,10 +1714,27 @@ class Layout:
         return [a for a in self.areas.values() if a.enabled and a.movable]
 
 
-def grid_dims(k: int) -> tuple:
-    """(rows, cols) for k opponents: 1->1x1, 2->1x2, 3-4->2x2, 5-6->2x3, 7-9->3x3."""
+def grid_dims(k: int, w: float = 0, h: float = 0, aspect: float = 4 / 3) -> tuple:
+    """(rows, cols) for k opponents.
+
+    Without a size: 1->1x1, 2->1x2, 3-4->2x2, 5-6->2x3, 7-9->3x3.
+    With the area's size (w, h), picks the grid whose tiles hold the biggest
+    ``aspect`` (camera, landscape) picture, so a tall area stacks tiles
+    vertically: 2 -> 2x1, 5-6 -> 3x2."""
     if k <= 0:
         return (0, 0)
+    if w > 0 and h > 0:
+        best = None
+        for rows in range(1, k + 1):
+            cols = -(-k // rows)
+            if (rows - 1) * cols >= k:          # a whole empty row: skip
+                continue
+            tw, th = w / cols, h / rows
+            pic = min(tw, th * aspect)           # width of the camera picture that fits
+            score = (round(pic, 3), -(rows * cols - k))
+            if best is None or score > best[0]:
+                best = (score, (rows, cols))
+        return best[1]
     if k == 1:
         return (1, 1)
     if k == 2:
@@ -1548,14 +1747,14 @@ def grid_dims(k: int) -> tuple:
 
 
 def subdivide_grid(rect, k: int, gap: int = 8, pad: int = 8, top: int = 0) -> list:
-    """Split ``rect`` into k equal tiles (row-major), using grid_dims(k).
+    """Split ``rect`` into k equal tiles (row-major), shaped to the rect by grid_dims.
 
     ``top`` reserves space for a title. Returns a list of k (x, y, w, h)."""
-    rows, cols = grid_dims(k)
     if not k:
         return []
     x, y, w, h = rect
     x, y, w, h = x + pad, y + pad + top, w - 2 * pad, h - 2 * pad - top
+    rows, cols = grid_dims(k, w, h)
     tw = (w - gap * (cols - 1)) / cols
     th = (h - gap * (rows - 1)) / rows
     out = []

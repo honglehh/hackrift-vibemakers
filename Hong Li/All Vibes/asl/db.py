@@ -11,10 +11,18 @@ import config
 @dataclass
 class Sign:
     sign_id: str
-    motion_type: str
+    motion_type: str            # static | dynamic (J, Z) | sign (a word sign)
     min_confidence: float
-    canonical_landmarks: list
-    coaching_tip: str
+    canonical_landmarks: list   # for a word sign: its starting handshape
+    coaching_tip: str           # how to make it
+    kind: str = "letter"        # letter | word
+    word: str | None = None     # word signs: display text ("THANK YOU")
+    place: str | None = None
+    two_handed: bool = False
+
+    @property
+    def label(self) -> str:
+        return self.word or self.sign_id
 
 
 @dataclass
@@ -24,6 +32,16 @@ class Prompt:
     prompt_type: str
     difficulty: int
     sequence: list
+    style: str = "spell"        # spell | sign | both (how a word is played)
+
+
+def word_sequence(letters: list, sign_id, style: str) -> list:
+    """Steps for a word: fingerspelling, its word sign, or the spelling then the sign."""
+    if not sign_id or style == "spell":
+        return list(letters)
+    if style == "sign":
+        return [sign_id]
+    return list(letters) + [sign_id]
 
 
 def connect(path=config.DB_PATH) -> sqlite3.Connection:
@@ -34,17 +52,28 @@ def connect(path=config.DB_PATH) -> sqlite3.Connection:
 
 
 def load_signs(conn) -> dict[str, Sign]:
+    cols = {r[1] for r in conn.execute("PRAGMA table_info(signs)")}
+    extra = ", kind, word, place, two_handed" if "kind" in cols else ""
     rows = conn.execute(
-        "SELECT sign_id, motion_type, min_confidence, canonical_landmarks, coaching_tip FROM signs"
-    ).fetchall()
-    return {r["sign_id"]: Sign(r["sign_id"], r["motion_type"], r["min_confidence"],
-                               json.loads(r["canonical_landmarks"]), r["coaching_tip"])
-            for r in rows}
+        "SELECT sign_id, motion_type, min_confidence, canonical_landmarks, coaching_tip"
+        + extra + " FROM signs").fetchall()
+    out = {}
+    for r in rows:
+        s = Sign(r["sign_id"], r["motion_type"], r["min_confidence"],
+                 json.loads(r["canonical_landmarks"]), r["coaching_tip"])
+        if extra:
+            s.kind, s.word, s.place, s.two_handed = r["kind"], r["word"], r["place"], bool(r["two_handed"])
+        out[s.sign_id] = s
+    return out
 
 
 def random_prompt(conn, difficulty: int | None = None, prompt_type: str | None = None,
-                  exclude_id: int | None = None) -> Prompt:
+                  exclude_id: int | None = None, style: str = "spell") -> Prompt:
+    """A random prompt. ``style`` says how words are played: "spell" (any word,
+    fingerspelled), "sign" or "both" (only words that have an ASL sign)."""
     where, params = [], []
+    if style in ("sign", "both") and prompt_type == "word":
+        where.append("sign_id IS NOT NULL")
     if difficulty:
         where.append("difficulty = ?")
         params.append(difficulty)
@@ -54,20 +83,25 @@ def random_prompt(conn, difficulty: int | None = None, prompt_type: str | None =
     if exclude_id is not None:
         where.append("prompt_id != ?")
         params.append(exclude_id)
-    sql = "SELECT prompt_id, prompt_text, prompt_type, difficulty FROM prompts"
+    sql = "SELECT prompt_id, prompt_text, prompt_type, difficulty, sign_id FROM prompts"
     if where:
         sql += " WHERE " + " AND ".join(where)
     sql += " ORDER BY RANDOM() LIMIT 1"
     row = conn.execute(sql, params).fetchone()
     if row is None and (difficulty or prompt_type or exclude_id is not None):
-        return random_prompt(conn)  # filters too narrow: fall back to anything
+        return random_prompt(conn, style=style)  # filters too narrow: fall back to anything
     if row is None:
         raise RuntimeError("No prompts in database. Run: python init_db.py")
     seq = [r["sign_id"] for r in conn.execute(
         "SELECT sign_id FROM prompt_sequence WHERE prompt_id = ? ORDER BY step_index",
         (row["prompt_id"],))]
+    if row["prompt_type"] == "word":
+        if style in ("sign", "both") and not row["sign_id"] and prompt_type is None:
+            # mixed mode: a word without a sign can't be signed - pick one that can
+            return random_prompt(conn, difficulty, "word", exclude_id, style)
+        seq = word_sequence(seq, row["sign_id"], style)
     return Prompt(row["prompt_id"], row["prompt_text"], row["prompt_type"],
-                  row["difficulty"], seq)
+                  row["difficulty"], seq, style)
 
 
 # ---- Developer calibration samples (your own recordings) ----------------------
@@ -80,6 +114,50 @@ CREATE TABLE IF NOT EXISTS calibration_samples (
 );
 CREATE INDEX IF NOT EXISTS idx_samples_sign ON calibration_samples(sign_id);
 """
+
+
+# Word-sign recordings: short clips of hand frames (see asl/wordsigns.py).
+CLIPS_SCHEMA = """
+CREATE TABLE IF NOT EXISTS sign_clips (
+    clip_id    INTEGER PRIMARY KEY AUTOINCREMENT,
+    sign_id    TEXT NOT NULL,
+    frames     TEXT NOT NULL,                      -- JSON list of {t, f, x, y, s, cy}
+    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+CREATE INDEX IF NOT EXISTS idx_clips_sign ON sign_clips(sign_id);
+"""
+
+
+def add_clip(conn, sign_id: str, frames: list) -> int:
+    conn.executescript(CLIPS_SCHEMA)
+    rows = [{"t": round(float(f["t"]), 4), "f": [round(float(v), 4) for v in f["f"]],
+             "x": round(float(f["x"]), 5), "y": round(float(f["y"]), 5),
+             "s": round(float(f["s"]), 5), "cy": round(float(f.get("cy", 0.5)), 4)}
+            for f in frames if f.get("f") is not None]
+    with conn:
+        conn.execute("INSERT INTO sign_clips (sign_id, frames) VALUES (?, ?)",
+                     (sign_id, json.dumps(rows)))
+    return len(rows)
+
+
+def load_clips(conn) -> dict:
+    """sign_id -> list of recordings (each a list of frame dicts)."""
+    conn.executescript(CLIPS_SCHEMA)
+    out: dict = {}
+    for sid, js in conn.execute("SELECT sign_id, frames FROM sign_clips ORDER BY clip_id"):
+        out.setdefault(sid, []).append(json.loads(js))
+    return out
+
+
+def delete_clips(conn, sign_id: str) -> int:
+    conn.executescript(CLIPS_SCHEMA)
+    with conn:
+        return conn.execute("DELETE FROM sign_clips WHERE sign_id = ?", (sign_id,)).rowcount
+
+
+def clip_counts(conn) -> dict:
+    conn.executescript(CLIPS_SCHEMA)
+    return dict(conn.execute("SELECT sign_id, COUNT(*) FROM sign_clips GROUP BY sign_id").fetchall())
 
 
 def ensure_samples_table(conn) -> None:
