@@ -37,8 +37,8 @@ from asl.dynamic import DynamicRecognizer
 from asl.features import HAND_CONNECTIONS
 from asl.features import normalize_landmarks
 from asl.handmodel import canonical_features
-from asl.wordsigns import MATCH_THRESHOLD as SIGN_THRESHOLD
-from asl.wordsigns import WORD_SIGNS, WordSignRecognizer, handshape_features, is_word_sign
+from asl.signguide import SignGuide
+from asl.wordsigns import WORD_SIGNS, WordSignRecognizer, WordSignResult, handshape_features, is_word_sign
 from asl.tracker import HandTracker, draw_skeleton, open_camera, prepare_frame
 
 COACH_AFTER = 1.5          # seconds into a letter before the coach starts correcting
@@ -154,7 +154,13 @@ class VisionWorker(threading.Thread):
             clips = {}
         self.words = WordSignRecognizer(clips)
         self.sign_target = None    # set by the game when the target is a word sign
+        self.sign_refs: dict = {}  # sign_id -> reference start hand (from the DB)
         self.sign_all = False      # debug: score every word sign each frame
+        self.guide = None          # asl.signguide.SignGuide for the current word sign
+        self.face_tracker = None   # started the first time a word sign is the target
+        self.face_error = None
+        self.face = None
+        self._face_tick = 0
         self._clip = None          # word-sign recording in progress (dev mode)
         self.events: queue.Queue = queue.Queue()
         self.lock = threading.Lock()
@@ -217,6 +223,8 @@ class VisionWorker(threading.Thread):
             last = now
         cap.release()
         tracker.close()
+        if self.face_tracker is not None:
+            self.face_tracker.close()
 
     def _process(self, tracker, frame, now, t0, fps):
         frame = prepare_frame(frame)                # config.FLIP_CAMERA
@@ -235,10 +243,12 @@ class VisionWorker(threading.Thread):
             frame_rec = self.words.update(hand.raw, hand.features, hand.handedness, t=now,
                                           frame_h=rgb.shape[0], pixels=hand.pixels)
             tgt = self.sign_target
-            if tgt and self._clip is None:
-                ev = self.words.detect(tgt)
+            if tgt and self._clip is None and self.words.has_yours(tgt):
+                ev = self.words.detect(tgt, source="yours")     # matches your recording
                 if ev:
                     self.events.put(ev)
+                    if self.guide is not None:
+                        self.guide.reset()
             clip = self._clip
             if clip is not None and clip["start"] <= now <= clip["end"]:
                 clip["frames"].append(frame_rec)
@@ -262,6 +272,7 @@ class VisionWorker(threading.Thread):
             self.classifier.reset()
             self.dynamic.mark_gap(now)       # brief drop-outs don't cancel a stroke
             self.words.mark_gap(now)
+        guide_state = self._guide_step(rgb, hand, now, t0)
         clip = self._clip
         if clip is not None and now > clip["end"]:
             self.dev_events.put(("clip", clip["label"], clip["frames"]))
@@ -271,6 +282,10 @@ class VisionWorker(threading.Thread):
         sign_score = self.words.last_score[1] if self.words.last_score[0] == tgt else 0.0
         if not self.words.frames:
             sign_score = 0.0
+        if guide_state is not None:      # ring: the guided progress (or your recording's match)
+            from asl.wordsigns import MATCH_THRESHOLD
+            sign_score = max(guide_state["progress"], min(1.0, sign_score / MATCH_THRESHOLD)
+                             if self.words.has_yours(tgt) else 0.0)
         sign_all = self.words.scores() if self.sign_all and hands else {}
         view = cv2.resize(rgb, srect(CAM_RECT).size, interpolation=cv2.INTER_AREA)
         with self.lock:
@@ -285,7 +300,51 @@ class VisionWorker(threading.Thread):
             self.snapshot = {"t": now, "frame": view, "frame_size": (rgb.shape[1], rgb.shape[0]),
                              "hand": hand, "pred": pred,
                              "dyn": dyn_scores, "dyn_state": dyn_state, "fps": fps, "rec": rec,
-                             "sign_score": sign_score, "sign_all": sign_all}
+                             "sign_score": sign_score, "sign_all": sign_all, "guide": guide_state}
+
+    def _guide_step(self, rgb, hand, now, t0):
+        """Word signs: face + guided shape/place/movement tracking, drawn on the frame."""
+        tgt = self.sign_target
+        if not tgt or self._clip is not None:
+            self.guide = None
+            return None
+        if self.guide is None or self.guide.sign_id != tgt:
+            self.guide = SignGuide(tgt, self.sign_refs.get(tgt))
+        if self.face_tracker is None and self.face_error is None:
+            try:
+                from asl.face import FaceTracker
+                self.face_tracker = FaceTracker()
+            except Exception as exc:  # noqa: BLE001 - no face model: places aren't checked
+                self.face_error = str(exc)
+                print("Face tracking unavailable (sign places won't be checked):", exc,
+                      file=sys.stderr)
+        if self.face_tracker is not None:
+            self._face_tick += 1
+            if self._face_tick % 2 == 0 or self.face is None:   # faces move slowly
+                self.face = self.face_tracker.process(rgb, int((now - t0) * 1000), now)
+        mirror = DynamicRecognizer._signer_mirror(hand.handedness) if hand is not None else False
+        st = self.guide.update(hand, self.face, now, mirror)
+        if st.stage == "done":
+            self.events.put(WordSignResult(tgt, 1.0))
+            self.guide.reset()
+            self.words.reset()
+        self._draw_guide(rgb, st)
+        return {"stage": st.stage, "progress": st.progress, "hint": st.hint,
+                "shape_ok": st.shape_ok, "place_ok": st.place_ok,
+                "face": self.face is not None, "needs_face": self.guide.place is not None}
+
+    @staticmethod
+    def _draw_guide(rgb, st):
+        if st.stage == "shape" and st.aim is not None:
+            c = (60, 220, 130) if st.place_ok else (255, 196, 60)
+            cx, cy = int(st.aim[0]), int(st.aim[1])
+            r = max(12, int(st.aim_radius))
+            for a in range(0, 360, 30):               # dashed ring: "put your hand here"
+                cv2.ellipse(rgb, (cx, cy), (r, r), 0, a, a + 18, c, 4, cv2.LINE_AA)
+        if st.stage == "move" and len(st.trail) > 1:
+            pts = np.array(st.trail, dtype=np.int32).reshape(-1, 1, 2)
+            cv2.polylines(rgb, [pts], False, (230, 77, 141), 6, cv2.LINE_AA)
+            cv2.circle(rgb, tuple(int(v) for v in st.trail[-1]), 10, (230, 77, 141), -1, cv2.LINE_AA)
 
     def latest(self):
         with self.lock:
@@ -446,6 +505,11 @@ def draw_hand_diagram(surf, rect, feats, fit=None, live=False):
     surf.set_clip(old_clip)
 
 
+def sign_refs(signs) -> dict:
+    """Word sign -> its reference start hand (yours, if you set one with F in dev mode)."""
+    return {k: s.canonical_landmarks for k, s in signs.items() if s.motion_type == "sign"}
+
+
 # --------------------------------------------------------------------------- game
 class Game:
     def __init__(self, args):
@@ -599,6 +663,9 @@ class Game:
             msg = f"{L} reference set to the average of your {len(samples)} samples"
         db.set_reference(self.conn, L, feats)
         self.signs = db.load_signs(self.conn)
+        if self.worker:
+            self.worker.sign_refs = sign_refs(self.signs)
+            self.worker.guide = None
         self._ov_imgs, self._ov_cache = {}, {}   # reference hands may have changed
         self.dev_status = (msg, GOOD)
 
@@ -910,6 +977,8 @@ class Game:
         target = self.target
         if not target or target not in self.signs:
             return
+        if ((snap.get("guide") or {}).get("stage")) == "move":
+            return                     # word sign in motion: the trail shows the way
         hand = snap.get("hand")
         fw, fh = snap.get("frame_size") or (CAM_RECT.width, CAM_RECT.height)
         k = CAM_RECT.width / max(fw, 1)
@@ -1033,11 +1102,17 @@ class Game:
             sign = self.signs[target]
             if sign.motion_type == "sign":
                 score = (snap or {}).get("sign_score", 0.0)
-                ring(surf, (cx, cy), RR, min(score / SIGN_THRESHOLD, 1.0),
-                     GOOD if score >= SIGN_THRESHOLD else ACCENT)
-                lines = wrap_lines(fonts.s, "make the whole sign - ring fills as it matches", 168)
+                guide = (snap or {}).get("guide") or {}
+                moving = guide.get("stage") == "move"
+                ring(surf, (cx, cy), RR, min(score, 1.0), PINK if moving else
+                     GOOD if score >= 0.3 else ACCENT)
+                msg = guide.get("hint") or "make the starting hand shape"
+                if guide.get("needs_face") and not guide.get("face") and not moving:
+                    msg += " (face not found: place not checked)"
+                lines = wrap_lines(fonts.s, msg, 168)
                 for i, line in enumerate(reversed(lines[:2])):
-                    text(surf, fonts.s, line, (cx, mid.bottom - 8 - i * 20), MUTED, "midbottom")
+                    text(surf, fonts.s, line, (cx, mid.bottom - 8 - i * 20),
+                         PINK if moving else ACCENT, "midbottom")
                 if sign.two_handed:
                     text(surf, fonts.s, "two hands", (cx, mid.y + 6), PINK, "midtop")
             elif sign.motion_type == "dynamic":
@@ -1223,6 +1298,7 @@ class LearnSession:
         self.fonts = Fonts()
         self.canvas = pygame.Surface((sc(W), sc(H)))
         self.worker = VisionWorker(camera_index, self.classifier, min_conf)
+        self.worker.sign_refs = sign_refs(self.game.signs)
         self.worker.start()
         self.game.worker = self.worker
         self.running = True

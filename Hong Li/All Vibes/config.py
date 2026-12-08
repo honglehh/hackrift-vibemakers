@@ -16,6 +16,14 @@ HAND_MODEL_URL = (
     "hand_landmarker/float16/latest/hand_landmarker.task"
 )
 
+# MediaPipe face detector (BlazeFace short range, ~230 KB), downloaded on first
+# use. Word signs use it to check WHERE a sign is made (forehead, chin, chest).
+FACE_MODEL_PATH = MODELS_DIR / "blaze_face_short_range.tflite"
+FACE_MODEL_URL = (
+    "https://storage.googleapis.com/mediapipe-models/face_detector/"
+    "blaze_face_short_range/float16/latest/blaze_face_short_range.tflite"
+)
+
 # ---- Camera -----------------------------------------------------------------
 CAMERA_INDEX = 0
 CAMERA_WIDTH = 1280

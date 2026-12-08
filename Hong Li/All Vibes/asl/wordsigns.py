@@ -491,23 +491,29 @@ class WordSignRecognizer:
             out.append((dur, d, p, float(np.mean(cys[i:]))))
         return out
 
-    def scores(self, ids=None) -> dict[str, float]:
+    def has_yours(self, sign_id) -> bool:
+        return any(tm.source == "yours" for tm in self.templates.get(sign_id, ()))
+
+    def scores(self, ids=None, source=None) -> dict[str, float]:
+        """Best match per sign; ``source="yours"`` uses only your recordings."""
         wins = self._windows()
         res = {}
         for sid in (ids if ids is not None else self.templates):
             best = 0.0
             for tm in self.templates.get(sid, ()):
+                if source is not None and tm.source != source:
+                    continue
                 for dur, d, p, cy in wins:
                     if 0.55 * tm.duration <= dur <= 1.8 * tm.duration + 0.2:
                         best = max(best, compare(d, p, cy, tm))
             res[sid] = best
         return res
 
-    def detect(self, target: str, threshold=MATCH_THRESHOLD):
+    def detect(self, target: str, threshold=MATCH_THRESHOLD, source=None):
         """A WordSignResult when ``target`` was just signed (then the history clears)."""
         if target not in self.templates:
             return None
-        sc = self.scores([target])[target]
+        sc = self.scores([target], source)[target]
         self.last_score = (target, sc)
         if sc >= threshold:
             self.reset()

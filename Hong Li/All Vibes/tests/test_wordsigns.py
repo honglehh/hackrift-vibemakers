@@ -280,3 +280,128 @@ class LearnMode(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+# ---- guided tracking (shape + place, then movement) ------------------------------
+from asl import signguide as G  # noqa: E402
+from asl.face import Face  # noqa: E402
+
+FH = 720
+FACE = Face(np.array([640.0, 260.0]), 190.0, (545, 160, 190, 190))
+
+
+class _Hand:
+    handedness = "Right"
+
+    def __init__(self, pts, contact, at):
+        p = pts * (0.21 * FH) / np.max(np.linalg.norm(pts - pts[0], axis=1))
+        p[:, :2] += np.asarray(at, float) - p[contact, :2]
+        self.pixels, self.raw = p[:, :2], p / FH
+        self.features = normalize_landmarks(self.raw, "Right")
+        self.score = 1.0
+
+
+def guided_frames(sign, rng, place=None, path=None, fps=30):
+    """Hold the start shape at the place for 0.5 s, then do the movement."""
+    aim = np.array(FACE.at(*G.PLACES[place or sign.place]["aim"])) \
+        if (place or sign.place) in G.PLACES else np.array([700.0, 520.0])
+    n = int(W.builtin_template(sign).duration * fps)
+    pth = W._resample_path(sign.path if path is None else path, n)
+    pth = (pth - pth[0]) * 0.21 * FH
+    contact = G.CONTACT.get(sign.sign_id, 9)
+    out = [_Hand(W.pose_points(*sign.start), contact, aim + rng.normal(0, 2, 2))
+           for _ in range(int(0.5 * fps))]
+    for i in range(n):
+        u = i / max(n - 1, 1)
+        shape = sign.end if (sign.end and u > 0.5) else sign.start
+        out.append(_Hand(W.pose_points(*shape), contact, aim + pth[i] + rng.normal(0, 2, 2)))
+    return out + [out[-1]] * 10
+
+
+def run_guide(sign_id, rng, **kw):
+    g = G.SignGuide(sign_id)
+    best = 0.0
+    for k, hand in enumerate(guided_frames(W.BY_ID[sign_id], rng, **kw)):
+        st = g.update(hand, FACE, k / 30, mirror=False)
+        best = max(best, st.progress)
+        if st.stage == "done":
+            return 1.0
+    return best
+
+
+class Guided(unittest.TestCase):
+    def test_every_sign_can_be_completed(self):
+        rng = np.random.default_rng(1)
+        missed = [s.sign_id for s in W.WORD_SIGNS if run_guide(s.sign_id, rng) < 1.0]
+        self.assertEqual(missed, [])
+
+    def test_place_matters(self):
+        rng = np.random.default_rng(2)
+        self.assertEqual(run_guide("FATHER", rng), 1.0)
+        self.assertLess(run_guide("FATHER", rng, place="chest"), 0.3)   # never starts
+        self.assertEqual(run_guide("MOTHER", rng), 1.0)
+        self.assertLess(run_guide("MOTHER", rng, place="chest"), 0.3)
+        self.assertLess(run_guide("PLEASE", rng, place="forehead"), 0.3)
+
+    def test_wrong_movement_does_not_finish(self):
+        rng = np.random.default_rng(3)
+        self.assertLess(run_guide("HELLO", rng, path=[(0, 0), (-0.9, 0.15)]), 1.0)
+        self.assertLess(run_guide("THANK-YOU", rng, path=[(0, 0), (0, -0.9)]), 1.0)
+        self.assertLess(run_guide("YES", rng, path=[(0, 0)]), 1.0)
+        self.assertLess(run_guide("PLEASE", rng, path=[(0, 0), (0.8, 0)]), 1.0)
+
+    def test_progress_and_hints(self):
+        g = G.SignGuide("HELLO")
+        frames = guided_frames(W.BY_ID["HELLO"], np.random.default_rng(4))
+        st = g.update(frames[0], FACE, 0.0, False)
+        self.assertEqual(st.stage, "shape")
+        self.assertTrue(st.shape_ok and st.place_ok)
+        self.assertIsNotNone(st.aim)                       # where to put the hand
+        for k, h in enumerate(frames[1:20], 1):
+            st = g.update(h, FACE, k / 30, False)
+        self.assertEqual(st.stage, "move")
+        self.assertIn("right", st.hint)
+        self.assertGreaterEqual(st.progress, G.ARM_SHARE)
+        # without a face the place isn't checked, but the sign still works
+        self.assertEqual(G.SignGuide("FATHER").update(frames[0], None, 0, False).place_ok, None)
+
+    def test_loose_shape_check(self):
+        self.assertTrue(G.shape_ok(W.handshape_features("5", "side"), W.handshape_features("5", "out")))
+        self.assertFalse(G.shape_ok(W.handshape_features("S", "out"), W.handshape_features("5", "out")))
+        self.assertFalse(G.shape_ok(W.handshape_features("1", "out"), W.handshape_features("Y", "out")))
+
+    def test_camera_worker_end_to_end(self):
+        """The real VisionWorker frame step, with fake hand and face trackers."""
+        import game
+        from asl.classifier import SignClassifier
+        frames = guided_frames(W.BY_ID["FATHER"], np.random.default_rng(5))
+
+        class Tracker:
+            i = 0
+
+            def process(self, rgb, ts):
+                h = frames[min(Tracker.i, len(frames) - 1)]
+                Tracker.i += 1
+                h.handedness = "Right"
+                return [h]
+
+        class FaceT:
+            def process(self, rgb, ts, now):
+                return FACE
+
+            def close(self):
+                pass
+
+        w = game.VisionWorker(0, SignClassifier(), {})
+        w.face_tracker = FaceT()
+        w.sign_target = "FATHER"
+        img = np.zeros((FH, 1280, 3), np.uint8)
+        events = []
+        with mock.patch.object(config, "FLIP_CAMERA", True), \
+                mock.patch.object(config, "REVERSE_STROKES", False):
+            for k in range(len(frames)):
+                w._process(Tracker(), img, 100 + k / 30, 100.0, 30.0)
+                while not w.events.empty():
+                    events.append(w.events.get_nowait())
+        self.assertTrue(any(getattr(e, "letter", None) == "FATHER" for e in events), events)
+        self.assertIn("guide", w.latest())

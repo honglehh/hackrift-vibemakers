@@ -118,20 +118,31 @@ each one, in `asl/wordsigns.py`. Each sign is described by the dominant hand's
 starting (and ending) handshape and orientation, how the hand moves, and where
 it is made (forehead, face, chin, chest).
 
-The recogniser (`WordSignRecognizer`) keeps the last 3 seconds of hand frames
-and compares windows of them with the sign. It checks:
-- the handshape all the way through: finger curl, thumb contacts, spread, pointing direction and palm facing;
-- the shape and size of the movement;
-- roughly how high the hand is in the picture.
+Signing a word is guided in two steps, like drawing J and Z (`asl/signguide.py`):
 
-A ring fills as the sign gets closer, and the sign counts when the match reaches 0.55.
+1. **Shape + place.** Make the sign's starting handshape (shown in the
+   "it starts like this" picture) at the right place. The camera finds your
+   face (MediaPipe's BlazeFace, ~230 KB, downloaded to `models/` the first
+   time), so "forehead", "chin" and "chest" are measured from your face. A
+   dashed ring on the camera shows where to put your hand: yellow until you're
+   there, green when you are. Hold it for a moment and the ring fills to 30 %.
+2. **Movement.** The hint says what to do next: "now move it right", "now tap /
+   nod it up and down", "now move it in a circle", "hold it still", or "change
+   the hand shape". A pink trail follows your hand and the ring fills as you do
+   it. At 100 % the sign counts.
 
-Limits worth knowing:
-- Only the dominant hand is tracked, to keep the frame rate up. For two-handed signs, the panel tells you what the other hand does, but only your dominant hand is checked.
-- The built-in versions are generated from a hand model, so they're an approximation.
-- Signs that differ only in *where* they are made (MOTHER at the chin, FATHER at the forehead) depend on how you sit in front of the camera.
+The handshape check is deliberately loose. It compares how curled each finger
+is and where the thumb is, not the exact angle of your hand, because the place
+and the movement carry most of a sign. So FATHER (thumb at the forehead) and
+MOTHER (thumb at the chin) are told apart by where your hand is. If no face is
+found, the place isn't checked and the panel says so. If the hand disappears
+for over 0.6 s, or the movement stalls for 3 s, it starts again from step 1.
 
-**Recording your own version fixes all of these.** In developer mode, press ↑/↓
+Limit worth knowing: only the dominant hand is tracked. For two-handed signs,
+the panel tells you what the other hand does, but only your dominant hand is
+checked.
+
+**Recording your own version** gives a second way to pass a sign: it also counts when your movement matches your own recording. In developer mode, press ↑/↓
 to switch from the letters to the word signs, pick one with ←/→, and press
 **R**. After a 1.5 s countdown it records 2.5 s; make the sign once during
 that time. From then on the sign is matched against your recordings as well as
@@ -345,7 +356,7 @@ The suite needs no camera. It covers:
 - a real WebSocket match between two clients;
 - the HUD's spelling and targeting logic;
 - the menu screens, room codes, settings, text input and HiDPI scaling;
-- word signs: all 50 recognised from synthetic signing, wrong ones rejected, your recordings used, the database upgrade, and spell / sign / both in Learn and in matches.
+- word signs: all 50 completed by the guided tracker from synthetic signing, place checks (FATHER only at the forehead), wrong movements rejected, the camera worker end to end with fake hand and face trackers, your recordings, the database upgrade, and spell / sign / both in Learn and in matches.
 
 ## Project layout
 
@@ -372,7 +383,9 @@ asl/
   coach.py         "what to fix" advice: your hand vs the reference
   handart.py       line-art reference hands for the Learn outline overlay
   dynamic.py       J / Z trajectory recogniser
-  wordsigns.py     the 50 word signs + their recogniser (built-in and your recordings)
+  wordsigns.py     the 50 word signs + matching against your recordings
+  signguide.py     guided word-sign tracking: shape + place, then the movement
+  face.py          face position (BlazeFace) for where a sign is made
   tracker.py       MediaPipe wrapper, camera, skeleton drawing
   db.py            SQLite queries
 ```

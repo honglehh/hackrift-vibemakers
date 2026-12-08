@@ -25,7 +25,6 @@ import ui_toolkit as ui
 from asl import db
 from asl.coach import Coach
 from asl.features import HAND_CONNECTIONS
-from asl.wordsigns import MATCH_THRESHOLD as SIGN_THRESHOLD
 from asl.wordsigns import display as sign_display
 from asl.wordsigns import is_word_sign
 
@@ -603,7 +602,7 @@ class BattleHUD:
                 wsign = self.signs.get(tgt) and self.signs[tgt].motion_type == "sign"
                 val = sp.progress
                 if wsign:
-                    val = min(1.0, (snap or {}).get("sign_score", 0.0) / SIGN_THRESHOLD)
+                    val = min(1.0, (snap or {}).get("sign_score", 0.0))
                 if dyn and snap:
                     st, prog = snap["dyn_state"].get(tgt, ("idle", 0.0))
                     val = prog if st == "arming" else (1.0 if st == "drawing" else 0.0)
@@ -619,7 +618,11 @@ class BattleHUD:
                 if wsign:
                     sign = self.signs[tgt]
                     import textwrap
-                    lines = textwrap.wrap(f"{sign.label}: {sign.coaching_tip}", 58)[:3]
+                    guide = (snap or {}).get("guide") or {}
+                    step = guide.get("hint", "")
+                    lines = textwrap.wrap(f"{sign.label}: {sign.coaching_tip}", 58)[:2]
+                    if step:
+                        lines.append(step[:1].upper() + step[1:])
                     for i, line in enumerate(reversed(lines)):     # bottom line first
                         self._note(canvas, line, (x + w / 2, y + h - 118 - i * 30), th.accent2,
                                    0.45, now, max_width=w - 60)
@@ -1146,6 +1149,8 @@ def run(client, *, camera_index=config.CAMERA_INDEX, layout_path="layout_config.
     conn.close()
     classifier = SignClassifier()
     worker = VisionWorker(camera_index, classifier, {k: s.min_confidence for k, s in signs.items()})
+    from game import sign_refs
+    worker.sign_refs = sign_refs(signs)
     worker.start()
     client.start()
     hud = BattleHUD(client, signs, layout_path=layout_path, theme=theme, mode=mode)

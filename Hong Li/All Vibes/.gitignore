@@ -2,6 +2,7 @@
 __pycache__/
 # MediaPipe tracker model - downloaded automatically on first run (7.5 MB)
 models/hand_landmarker.task
+models/blaze_face_short_range.tflite
 # shared on purpose: asl_game.db (prompts + recorded calibration samples) and
 # models/asl_classifier.joblib (classifier trained on them). Only one person should
 # record + retrain + commit these, since binary files can't be merged.
