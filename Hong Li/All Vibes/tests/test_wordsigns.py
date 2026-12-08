@@ -138,7 +138,7 @@ class Recogniser(_NoMirror):
         for t, raw, f in perform(W.BY_ID["SORRY"], rng):
             rec.update(raw, f, "Right", t=t)
         yours = rec.templates["SORRY"][1]
-        self.assertGreater(max(W.compare(d, p, cy, yours) for _, d, p, cy in rec._windows()),
+        self.assertGreater(max(W.compare(d, p, cy, yours) for _, d, p, cy, _ in rec._windows()),
                            W.MATCH_THRESHOLD)
 
 

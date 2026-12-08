@@ -80,7 +80,7 @@ OFFSCREEN = -20000                   # parking spot for the warm window (-32000 
 PLAYER_HTML = """<!DOCTYPE html><html><head><meta charset="utf-8">
 <meta name="referrer" content="strict-origin-when-cross-origin"><title>Start ASL</title>
 <style>html,body{{margin:0;height:100%;background:#1e2a5a;overflow:hidden;font-family:Segoe UI,sans-serif}}
-.w{{position:absolute;inset:0;pointer-events:none;visibility:hidden}}
+.w{{position:absolute;left:50%;top:50%;width:max(100vw,177.78vh);height:max(100vh,56.25vw);transform:translate(-50%,-50%);pointer-events:none;visibility:hidden}}
 .w.on{{visibility:visible}} .w iframe{{border:0;width:100%;height:100%}}
 #shield{{position:absolute;inset:0}}
 #wait{{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;
@@ -90,7 +90,8 @@ color:#fff8e7;font-size:20px;letter-spacing:.5px}}</style></head><body>
 <div id="shield"></div>
 <script>
 var P = "{token}", PREP = {reveal}, SLOW = 0.25, api = false, cur = null,
-    pl = [null, null], ok = [false, false], live = -1, prep = -1, prepAt = 0;
+    pl = [null, null], ok = [false, false], live = -1, prep = -1, prepAt = 0,
+    prepFrom = 0, heldAt = 0, stuckAt = 0;
 function $(i) {{ return document.getElementById(i); }}
 function card(t) {{ $("wait").textContent = t; $("wait").style.display = t ? "flex" : "none"; }}
 function show(k) {{ for (var i = 0; i < 2; i++) $("w" + i).className = i === k ? "w on" : "w"; }}
@@ -111,12 +112,12 @@ function make(k) {{
 }}
 function preroll(k) {{                        // hidden, from the start, slowly
   var p = pl[k]; if (!p || !ok[k]) return;
-  prep = k; prepAt = 0; p.mute(); p.setPlaybackRate(SLOW); p.seekTo(0, true); p.playVideo();
+  prep = k; prepAt = 0; prepFrom = Date.now(); p.mute(); p.setPlaybackRate(SLOW); p.seekTo(0, true); p.playVideo();
 }}
 function golive(k) {{
   pl[k].setPlaybackRate(1);
   if (live >= 0 && live !== k) pl[live].pauseVideo();
-  live = k; prep = -1; prepAt = 0; show(k); card("");
+  live = k; prep = -1; prepAt = 0; heldAt = 0; stuckAt = 0; show(k); card("");
 }}
 function onYouTubeIframeAPIReady() {{ api = true; if (cur) {{ make(0); make(1); }} }}
 function poll() {{
@@ -136,15 +137,27 @@ function poll() {{
 }}
 setInterval(poll, 150);
 setInterval(function () {{
-  var ready = prep >= 0 && prepAt && Date.now() - prepAt >= PREP;
+  var now = Date.now(), ready = prep >= 0 && prepAt && now - prepAt >= PREP;
+  // watchdog: a pre-roll that never got going (buffering, a hiccup) is started again
+  if (prep >= 0 && !prepAt && prepFrom && now - prepFrom > 5000) preroll(prep);
   if (live < 0) {{ if (ready) golive(prep); return; }}
-  var L = pl[live], d = L.getDuration(), t = L.getCurrentTime(), ended = L.getPlayerState() === YT.PlayerState.ENDED;
+  var L = pl[live], d = L.getDuration(), t = L.getCurrentTime(), st = L.getPlayerState(),
+      ended = st === YT.PlayerState.ENDED;
   if (!(d > 0)) return;
   if (prep < 0 && (d - t <= PREP / 1000 + 1.5 || ended)) preroll(1 - live);   // get the next one going
   if (t >= d - 0.3 || ended) {{
     if (ready) golive(prep);
-    else if (!ended && L.getPlayerState() === YT.PlayerState.PLAYING) L.pauseVideo();  // hold the last frame
-  }}
+    else {{
+      if (!ended && st === YT.PlayerState.PLAYING) L.pauseVideo();  // hold the last frame
+      heldAt = heldAt || now;
+      if (now - heldAt > PREP + 6000) {{          // the relay is stuck: just replay this player
+        heldAt = 0; prep = -1; L.seekTo(0, true); L.playVideo();
+      }}
+    }}
+  }} else if (st !== YT.PlayerState.PLAYING && st !== YT.PlayerState.BUFFERING) {{
+    stuckAt = stuckAt || now;                    // paused mid-clip (the window was hidden...): resume
+    if (now - stuckAt > 800) {{ stuckAt = 0; L.playVideo(); }}
+  }} else stuckAt = 0;
 }}, 100);
 </script>
 <script src="https://www.youtube.com/iframe_api"></script>
@@ -419,6 +432,9 @@ class VideoPopup:
         self.away_since = None
         self.idle_since = None
         self.host = None
+        self.area = None                  # screen rect the video must sit in (None: just above the tile)
+        self.fixed = None                 # pinned: the screen rect (x, y, w, h) the video fills
+        self._settled_at = 0.0
         self._profile = os.path.join(tempfile.gettempdir(), "signoff-startasl-popup")
 
     @property
@@ -439,10 +455,19 @@ class VideoPopup:
                 return True
         return False
 
-    def update(self, sign_id, tile, host_hwnd, now) -> str:
+    def update(self, sign_id, tile, host_hwnd, now, area=None, pinned=False) -> str:
+        """``area`` (screen x, y, w, h): where the video goes - it is sized to fit inside and placed at
+        its top, e.g. over a side panel so it never covers the camera. None: just above the tile.
+
+        ``pinned``: no hovering - the video fills ``tile`` (a screen rect) and stays there, looping,
+        for as long as the game window is the active one (it hides while you're in another app)."""
         if not self.supported:
             return "idle"
         self.host = host_hwnd
+        self.area = area
+        if not pinned and self.fixed is not None:     # back to the hover tile
+            self._hide()
+            self.fixed = None
         if self.proc is not None and self.proc.poll() is not None:
             self._forget()                            # the user closed the window
         if sign_id is None or video_id(sign_id) is None or tile is None:
@@ -458,6 +483,8 @@ class VideoPopup:
             self._find_window()
         if self.shown and self.hwnd is not None and _user32.IsIconic(self.hwnd):
             self.shown = False                           # minimized by hand: show it again on hover
+        if pinned:
+            return self._pinned(tile, now)
         if self.hovering(tile, cursor_pos()):
             self.away_since = None
             self.hover_since = self.hover_since or now
@@ -476,6 +503,31 @@ class VideoPopup:
             return "playing" if is_ready(self.token) else "loading"
         return "loading" if self.hover_since is not None else "idle"
 
+    def _pinned(self, rect, now) -> str:
+        self.hover_since = self.away_since = None
+        rect = tuple(int(v) for v in rect)
+        if rect != self.fixed:
+            self.fixed, self._settled_at = rect, -1e9
+        if self.hwnd is None:
+            return "loading"
+        if not self._host_active():
+            self._hide()                                 # you're in another app: don't float over it
+            return "idle"
+        if not self.shown:
+            self._show(rect)
+            self._settled_at = now
+        elif now - self._settled_at >= 0.25:             # the game window moved / Edge nudged it
+            self._settle(rect)
+            self._settled_at = now
+        return "playing" if is_ready(self.token) else "loading"
+
+    def _host_active(self) -> bool:
+        if not self.host:
+            return True
+        if _user32.IsIconic(self.host):
+            return False
+        return _user32.GetForegroundWindow() in (self.host, self.hwnd)
+
     # -- internals
     def size(self):
         """Pop-up (w, h) in screen pixels, scaled like the game window."""
@@ -485,13 +537,23 @@ class VideoPopup:
                 dpi = _user32.GetDpiForWindow(self.host) or 96
             except (AttributeError, OSError):
                 pass
+        if self.fixed is not None:
+            return self.fixed[2], self.fixed[3]
         k = dpi / 96
         w = int(POPUP_W * k)
+        if self.area is not None:                     # fit the area (width and height)
+            ax, ay, aw, ah = self.area
+            w = min(w, int(aw), int((ah - TITLE_H * k) * 16 / 9))
         return w, int(w * 9 / 16 + TITLE_H * k)
 
     def _place(self, tile):
+        if self.fixed is not None:
+            return self.fixed
         x, y, w, h = tile
         pw, ph = self.size()
+        if self.area is not None:                     # centred at the top of its area
+            ax, ay, aw, ah = self.area
+            return int(ax + (aw - pw) / 2), int(ay), pw, ph
         px = x + w - pw
         py = y - ph - 8
         if py < 0:                                       # no room above: sit beside it

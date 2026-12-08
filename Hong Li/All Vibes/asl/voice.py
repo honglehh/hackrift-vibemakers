@@ -18,6 +18,7 @@ and ``say`` does nothing.
 from __future__ import annotations
 
 import base64
+import hashlib
 import os
 import re
 import subprocess
@@ -27,12 +28,16 @@ import threading
 import time
 import urllib.error
 
+import config
+
 from . import gemini
 
 VOICES = ("Natural", "Mark", "David", "Guy", "Andrew", "James", "George")   # male voices, best first
 RATE = 1.0           # 1.0 = normal speed
 CLOUD_RETRY = 45.0   # seconds of Windows voice after a Gemini voice error, then Gemini is tried again
 PITCH = "+0%"        # pitch shifts make Windows voices sound more synthetic, so none by default
+CACHE_DIR = config.DATA_DIR / "voice_cache"   # Gemini audio kept between runs (git-ignored)
+CACHE_FILES = 200    # newest lines kept on disk (a line is ~100-300 KB)
 
 _SCRIPT = r"""
 $ErrorActionPreference = 'Stop'
@@ -129,6 +134,7 @@ class Voice:
         self.cloud_error = None       # why the natural voice is off for now ("free limit reached" ...)
         self.cloud_speech = gemini.speech
         self._cache: dict = {}        # line -> wav bytes (Replay costs nothing)
+        self.cache_dir = CACHE_DIR    # lines already spoken, kept between runs (None = memory only)
         self._want = None             # newest line for the cloud worker
         self._seq = 0
         self._wake = threading.Event()
@@ -217,21 +223,23 @@ class Voice:
             if job is None:
                 continue
             seq, line = job
-            wav = self._cache.get(line)
+            wav = self._cache.get(line) or self._disk_get(line)
             if wav is None:
                 try:
                     wav = self.cloud_speech(self.cloud_key, line)
                     self.cloud_error = None
-                    self._cache[line] = wav
-                    while len(self._cache) > 40:
-                        self._cache.pop(next(iter(self._cache)))
+                    self._disk_put(line, wav)
                 except Exception as exc:  # noqa: BLE001 - quota, offline ... -> Windows voice
                     self.cloud_error = gemini.error_text(exc)
+                    config.log_error("Gemini voice", exc)
                     bad_key = isinstance(exc, urllib.error.HTTPError) and exc.code in (400, 401, 403)
                     self.cloud_retry_at = None if bad_key else time.monotonic() + CLOUD_RETRY
                     if seq == self._seq and self.enabled:
                         self._send("SAY " + line)
                     continue
+            self._cache[line] = wav
+            while len(self._cache) > 40:
+                self._cache.pop(next(iter(self._cache)))
             if seq != self._seq or not self.enabled:
                 continue                          # a newer line (or Stop) came in while it was made
             self._tmp ^= 1
@@ -244,13 +252,56 @@ class Voice:
                 continue
             self._send("PLAY " + path)
 
+    # -- audio kept on disk, so a line Gemini has spoken once never costs quota again
+    def _cache_path(self, line: str):
+        if self.cache_dir is None:
+            return None
+        voice = os.environ.get("GEMINI_VOICE") or gemini.TTS_VOICE
+        key = hashlib.sha1(f"{voice}|{gemini.TTS_STYLE}|{line}".encode("utf-8")).hexdigest()
+        return os.path.join(self.cache_dir, key + ".wav")
+
+    def has_audio(self, line: str) -> bool:
+        """True if Gemini's audio for ``line`` is already saved (in memory or on disk)."""
+        path = self._cache_path(line)
+        return line in self._cache or (path is not None and os.path.isfile(path))
+
+    def _disk_get(self, line: str):
+        path = self._cache_path(line)
+        if path is None or not os.path.isfile(path):
+            return None
+        try:
+            with open(path, "rb") as fh:
+                wav = fh.read()
+            os.utime(path)                        # recently used: pruned last
+        except OSError:
+            return None
+        return wav if wav[:4] == b"RIFF" else None
+
+    def _disk_put(self, line: str, wav: bytes) -> None:
+        path = self._cache_path(line)
+        if path is None or wav[:4] != b"RIFF":
+            return
+        try:
+            os.makedirs(self.cache_dir, exist_ok=True)
+            tmp = path + ".part"
+            with open(tmp, "wb") as fh:
+                fh.write(wav)
+            os.replace(tmp, path)
+            files = [os.path.join(self.cache_dir, f) for f in os.listdir(self.cache_dir) if f.endswith(".wav")]
+            if len(files) > CACHE_FILES:
+                files.sort(key=os.path.getmtime)
+                for old in files[:len(files) - CACHE_FILES]:
+                    os.remove(old)
+        except OSError as exc:
+            config.log_error("voice cache", exc)
+
     def say(self, text: str) -> bool:
         """Read ``text`` aloud (returns False if there was nothing to say or speech is off)."""
         line = speakable(text)
         if not line or not self.enabled or self.proc is None:
             return False
         self._seq += 1
-        if self.natural:
+        if self.natural or (self.cloud_key and self.has_audio(line)):   # saved lines need no quota
             self._send("STOP")
             self._want = (self._seq, line)
             if self._worker is None or not self._worker.is_alive():

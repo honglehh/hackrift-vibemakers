@@ -66,7 +66,7 @@ class LocalClient:
         if p is not None:
             p.detected_sign = fields.get("detected_sign")
 
-    def send_letter(self, word_index, step_index):
+    def send_letter(self, word_index, step_index, signed=None):
         self.room_obj.submit_letter(self.player_id, word_index, step_index, time.monotonic())
         self._snapshot = None                  # refresh the view right away
 
@@ -385,8 +385,10 @@ class BattleHUD:
         if playing and self.speller.update(snap, dyn_events, now):
             w, s = self.speller.word_index, self.speller.step
             last = len(self.speller.seq) if self.speller.signed else s + 1
+            cur = self.speller.seq[s] if s < len(self.speller.seq) else None
+            signed = self.speller.alt if self.speller.signed else (cur if is_word_sign(cur) else None)
             for step in range(s, last):                # the sign sends every letter left
-                self.client.send_letter(w, step)
+                self.client.send_letter(w, step, signed=signed)
             self.pending = ((w, s, last), now)
             if self.speller.signed:
                 sign = self.signs.get(self.speller.alt)

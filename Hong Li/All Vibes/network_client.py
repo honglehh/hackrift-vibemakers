@@ -92,8 +92,12 @@ class NetworkClient:
             if frame is not None:
                 self._frame = frame
 
-    def send_letter(self, word_index: int, step_index: int) -> None:
-        self._command({"type": "letter", "word_index": word_index, "step_index": step_index})
+    def send_letter(self, word_index: int, step_index: int, signed: str | None = None) -> None:
+        """``signed``: the word sign that finished this step (the server checks it is this word's)."""
+        msg = {"type": "letter", "word_index": word_index, "step_index": step_index}
+        if signed:
+            msg["signed"] = signed
+        self._command(msg)
 
     def request_start(self) -> None:
         self._command({"type": "start"})

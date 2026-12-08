@@ -262,7 +262,8 @@ class WebSocketMatch(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.room = server.Room(words_provider=lambda: list(WORDS), rng=random.Random(3), countdown=0)
-        cls.gs = server.GameServer(cls.room, host="127.0.0.1", port=0, verbose=False)
+        cls.gs = server.GameServer(cls.room, host="127.0.0.1", port=0, verbose=False,
+                                   check_letters=False)      # LetterChecks covers the check
         cls.loop = asyncio.new_event_loop()
         started = threading.Event()
 
@@ -331,6 +332,57 @@ class WebSocketMatch(unittest.TestCase):
             a.stop()
             b.stop()
         self.assertTrue(self.wait_for(lambda: not self.gs.clients), "clients not cleaned up")
+
+
+class LetterChecks(unittest.TestCase):
+    """The server only scores a letter the player's camera saw, at a human pace."""
+
+    def setUp(self):
+        words = [{"text": "CAB", "seq": ["C", "A", "B"], "sign": None},
+                 {"text": "GOOD", "seq": list("GOOD"), "sign": "GOOD"},
+                 {"text": "HELLO", "seq": ["HELLO"], "sign": None}]
+        self.room = server.Room(words_provider=lambda: list(words), rng=random.Random(1), countdown=0)
+        self.room.words_provider = lambda: list(words)
+        self.gs = server.GameServer(self.room, verbose=False)
+        self.pid = self.room.add_player("Ana").id
+        self.room.start(0.0)
+        self.room.words = list(words)
+        self.p = self.room.players[self.pid]
+
+    def letter(self, w, i, now, **kw):
+        return self.gs.letter(self.pid, {"word_index": w, "step_index": i, **kw}, now)
+
+    def test_a_letter_the_camera_never_saw_does_not_count(self):
+        self.assertFalse(self.letter(0, 0, 1.0))
+        self.gs.check.saw(self.pid, "C", 1.0)
+        self.assertTrue(self.letter(0, 0, 1.2))
+        self.gs.check.saw(self.pid, "A", 1.3)
+        self.assertFalse(self.letter(0, 1, 1.35))               # too fast after the last one
+        self.assertTrue(self.letter(0, 1, 1.6))
+        self.gs.check.saw(self.pid, "B", 1.0)
+        self.assertFalse(self.letter(0, 2, 1.0 + server.LetterCheck.EVIDENCE + 1.0))   # seen too long ago
+
+    def test_a_word_sign_may_finish_the_word_at_once(self):
+        self.p.word_index, self.p.step_index = 1, 0
+        self.assertFalse(self.letter(1, 0, 5.0, signed="HELLO"))     # not this word's sign
+        self.assertTrue(self.letter(1, 0, 5.0, signed="GOOD"))
+        for i in range(1, 4):
+            self.assertTrue(self.letter(1, i, 5.01, signed="GOOD"))
+        self.assertEqual(self.p.word_index, 2)
+        self.assertTrue(self.letter(2, 0, 6.0, signed="HELLO"))      # a sign-only word
+        self.assertEqual(self.p.word_index, 3)
+
+    def test_a_sign_step_needs_its_sign_and_checking_can_be_off(self):
+        self.p.word_index, self.p.step_index = 2, 0
+        self.assertFalse(self.letter(2, 0, 5.0))
+        off = server.GameServer(self.room, verbose=False, check_letters=False)
+        self.assertTrue(off.letter(self.pid, {"word_index": 2, "step_index": 0}, 5.0))
+
+    def test_odd_messages_are_ignored(self):
+        self.assertFalse(self.gs.letter(self.pid, {"word_index": "x"}, 1.0))
+        self.assertFalse(self.gs.letter("nobody", {"word_index": 0, "step_index": 0}, 1.0))
+        self.gs.check.saw(self.pid, "A" * 500, 1.0)                  # absurd labels aren't stored
+        self.assertEqual(self.gs.check.seen.get(self.pid, {}), {})
 
 
 class ClientBuffers(unittest.TestCase):

@@ -15,3 +15,9 @@ user_settings.json
 
 # Digital Friend: your Google Gemini API key (never commit this)
 .gemini_api_key
+
+# profiler dumps (python -m cProfile -o x.prof)
+*.prof
+
+# Digital Friend: Gemini voice audio saved between runs
+data/voice_cache/

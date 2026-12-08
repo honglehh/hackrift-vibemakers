@@ -16,6 +16,7 @@ Developer mode (F12 or --dev; removed when config.DEV_TOOLS_AVAILABLE = False):
 from __future__ import annotations
 
 import argparse
+import dataclasses
 import math
 import queue
 import subprocess
@@ -39,7 +40,8 @@ from asl.features import normalize_landmarks
 from asl.handmodel import canonical_features
 from asl import startasl
 from asl.signguide import FreeListener, SignGuide
-from asl.wordsigns import WORD_SIGNS, WordSignRecognizer, WordSignResult, handshape_features, is_word_sign
+from asl.twohands import HandPicker
+from asl.wordsigns import WORD_SIGNS, PairedWordSigns, WordSignResult, handshape_features, is_word_sign
 from asl.tracker import HandTracker, draw_skeleton, open_camera, prepare_frame
 
 COACH_AFTER = 1.5          # seconds into a letter before the coach starts correcting
@@ -52,6 +54,10 @@ MIN_SAMPLES_FOR_REFERENCE = 10
 W, H = 1280, 720
 CAM_RECT = pygame.Rect(20, 96, 854, 480)
 PANEL_X = 896
+TIP_RECT = pygame.Rect(PANEL_X, 470, W - PANEL_X - 20, 160)
+# The Start ASL video opens over the panels above the Tip card (never over the camera): its tile is
+# at the bottom of the Tip card, so the video stays clear of the tile you are hovering.
+VIDEO_AREA = pygame.Rect(PANEL_X, 96, TIP_RECT.w, TIP_RECT.y - 96 - 8)
 
 # Render scale: all layout below is in logical 1280x720 units; drawing happens on a
 # canvas S times larger so HiDPI screens get sharp text instead of a stretched bitmap.
@@ -100,7 +106,8 @@ def init_render_scale() -> float:
     try:
         import ui_toolkit
         S = ui_toolkit.enable_hidpi((W, H))
-    except Exception:  # noqa: BLE001 - fall back to 1:1
+    except Exception as exc:  # noqa: BLE001 - fall back to 1:1
+        config.log_error("display scale", exc)
         S = 1.0
     return S
 
@@ -133,7 +140,8 @@ def fill_bg(surf):
             bgr = ui_toolkit.festival_background(size[0], size[1], bunting=False, confetti=0.7)
             rgb = np.ascontiguousarray(bgr[:, :, ::-1])
             img = pygame.image.frombuffer(rgb.tobytes(), size, "RGB").copy()
-        except Exception:  # noqa: BLE001 - plain colour if the toolkit is unavailable
+        except Exception as exc:  # noqa: BLE001 - plain colour if the toolkit is unavailable
+            config.log_error("background", exc)
             img = pygame.Surface(size)
             img.fill(BG)
         _BG_CACHE[size] = img
@@ -155,9 +163,11 @@ class VisionWorker(threading.Thread):
             conn = db.connect()
             clips = db.load_clips(conn)
             conn.close()
-        except Exception:  # noqa: BLE001 - the built-in templates still work
+        except Exception as exc:  # noqa: BLE001 - the built-in templates still work
+            config.log_error("your sign recordings", exc)
             clips = {}
-        self.words = WordSignRecognizer(clips)
+        self.words = PairedWordSigns(clips)   # word signs from both hands
+        self.picker = HandPicker()          # which hand is signing (asl/twohands.py)
         self.sign_target = None    # set by the game when the target is a word sign
         self.sign_extra = ()       # more word signs to listen for at the same time (any one finishes the
                                    # turn, e.g. the Digital Friend asking "GOOD or BAD?"); no guide is drawn
@@ -211,7 +221,7 @@ class VisionWorker(threading.Thread):
 
     def run(self):
         try:
-            tracker = HandTracker()
+            tracker = HandTracker(num_hands=2 if config.TWO_HANDS else 1)
             cap = open_camera(self.camera_index)
         except Exception as exc:  # noqa: BLE001 - surfaced in the UI
             self.error = str(exc)
@@ -244,10 +254,18 @@ class VisionWorker(threading.Thread):
         frame = prepare_frame(frame)                # config.FLIP_CAMERA
         rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
         hands = tracker.process(rgb, int((now - t0) * 1000))
-        pred, hand, dyn_scores = None, None, {}
-        if hands:
-            hand = hands[0]
+        picked = self.picker.pick(hands, now)
+        pred, hand, other, dyn_scores = None, picked.hand, picked.other, {}
+        if picked.switched:                 # you swapped hands: the old other hand now signs
+            self.classifier.reset()
+            self.dynamic.reset()
+            self.words.swap()
+        if hand is not None:
             pred = self.classifier.predict(hand.features, self.min_conf)
+            if picked.overlap:              # one hand in front of the other: no letters from this frame
+                self.classifier.reset()
+                pred = dataclasses.replace(pred, label=None,
+                                           reason="hands overlap - keep your other hand away")
             self.dynamic.update(hand.raw, hand.features, hand.handedness, t=now,
                                 pixels=hand.pixels)
             dyn_scores = self.dynamic.scores()
@@ -255,7 +273,7 @@ class VisionWorker(threading.Thread):
             if event:
                 self.events.put(event)
             frame_rec = self.words.update(hand.raw, hand.features, hand.handedness, t=now,
-                                          frame_h=rgb.shape[0], pixels=hand.pixels)
+                                          frame_h=rgb.shape[0], pixels=hand.pixels, other_hand=other)
             tgt = self.sign_target
             if tgt and self._clip is None:
                 ev = self._match_whole(tgt)
@@ -280,6 +298,8 @@ class VisionWorker(threading.Thread):
             color = (60, 220, 130) if pred.label else (0, 200, 255)
             if self.recording:
                 color = (255, 70, 70)
+            if other is not None:           # the other hand: drawn grey, not read for letters
+                draw_skeleton(rgb, other.pixels, color=(150, 150, 160), joint_color=(200, 200, 205))
             draw_skeleton(rgb, hand.pixels, color=color)
             trail_letter = self.trail_letter
             if trail_letter:   # show the stroke being traced for J / Z
@@ -320,7 +340,7 @@ class VisionWorker(threading.Thread):
                 rec = (clip["label"], max(0.0, min(total, now - clip["start"])), total,
                        max(0.0, clip["start"] - now))
             self.snapshot = {"t": now, "frame": view, "frame_size": (rgb.shape[1], rgb.shape[0]),
-                             "hand": hand, "pred": pred,
+                             "hand": hand, "other": other, "overlap": picked.overlap, "pred": pred,
                              "dyn": dyn_scores, "dyn_state": dyn_state, "fps": fps, "rec": rec,
                              "sign_score": sign_score, "sign_all": sign_all, "guide": guide_state,
                              "free": free_state}
@@ -431,8 +451,8 @@ class SFont:
             import ui_toolkit
             path = ui_toolkit.font_path(weight or ("bold" if bold else "regular"))
             k = ui_toolkit.font_scale(weight or ("bold" if bold else "regular"))
-        except Exception:  # noqa: BLE001
-            pass
+        except Exception as exc:  # noqa: BLE001 - the font's size tweak is optional
+            config.log_error("font", exc)
         px = max(1, round(size * S * k))
         self.f = pygame.font.Font(path, px) if path else pygame.font.SysFont(name, px, bold=bold)
 
@@ -592,6 +612,7 @@ class Game:
         self.video_ok = startasl.available()   # Start ASL hover pop-up (Windows + Edge)
         self.video_tile = None                 # its tile, layout px (set while drawing)
         self.video_state = "idle"              # idle | loading | playing
+        self.video_box = None                  # word sign: where its video plays, layout px (set while drawing)
         self.coach = Coach()
         self.show_overlay = True   # translucent outline of the target hand on the camera
         self._ov = None            # smoothed (wrist x, wrist y, palm length) in logical px
@@ -1024,18 +1045,25 @@ class Game:
         surf.blit(img, srect(CAM_RECT).topleft)
         if self.show_overlay and not self.dev and not self.signing_alt(snap):   # signing: the camera shows the sign guide
             self.draw_overlay(surf, fonts, snap)
-        fps_box = pill_text(surf, fonts.s, f"{snap['fps']:.0f} fps",
-                            (CAM_RECT.right - 10, CAM_RECT.bottom - 10), anchor="bottomright")
-        self.draw_video_tile(surf, fonts, (CAM_RECT.right - 10, fps_box.top - 6))
+        pill_text(surf, fonts.s, f"{snap['fps']:.0f} fps",
+                  (CAM_RECT.right - 10, CAM_RECT.bottom - 10), anchor="bottomright")
         hand = snap["hand"]
         if hand is None:
             if not snap.get("rec"):   # the recording bar already says "no hand"
                 pill_text(surf, fonts.mb, "Show one hand to the camera",
                           (CAM_RECT.centerx, CAM_RECT.bottom - 40), ON_INK, "center", bg=WARN)
 
+    def pinned_sign(self):
+        """Word sign being made right now whose Start ASL clip plays in the panel, in place of the
+        hand diagram (no hovering). None while spelling: then the hover tile offers the clip."""
+        if self.dev or self.prompt is None or not self.video_ok:
+            return None
+        t = self.target
+        return t if is_word_sign(t) and startasl.video_id(t) else None
+
     def video_sign(self):
         """Word sign whose Start ASL clip the hover tile plays (None: no tile)."""
-        if self.dev or self.prompt is None or not self.video_ok:
+        if self.dev or self.prompt is None or not self.video_ok or self.pinned_sign():
             return None
         return startasl.video_sign(self.target, self.prompt.alt_sign,
                                    self.prompt.prompt_text if self.prompt.prompt_type == "word" else None)
@@ -1076,8 +1104,8 @@ class Game:
             for mirror in (False, True):
                 for letter in list(self.signs):
                     self._outline_image(letter, mirror)
-        except Exception:
-            pass   # drawn on demand instead
+        except Exception as exc:  # noqa: BLE001 - drawn on demand instead
+            config.log_error("outline sprites", exc)
 
     def _overlay_sprite(self, letter, mirror, palm):
         """Line-art hand for ``letter`` as a pygame surface with the palm ``palm``
@@ -1239,8 +1267,12 @@ class Game:
         target = self.target
         if target and self.signing_alt(snap) and self.prompt.alt_sign in self.signs:
             target = self.prompt.alt_sign          # you're signing the word: coach the sign
-        cx, cy = mid.x + 88, mid.centery - 6
-        RR = 70                                   # hold-ring radius
+        pinned = self.pinned_sign()
+        pinned = pinned if pinned == target else None    # the video takes the hand diagram's place
+        self.video_box = None
+        col = 140 if pinned else 176                     # ring column (narrower beside a video)
+        cx, cy = mid.x + col // 2, mid.centery - 6
+        RR = 56 if pinned else 70                        # hold-ring radius
         if target:
             sign = self.signs[target]
             if sign.motion_type == "sign":
@@ -1252,7 +1284,7 @@ class Game:
                 msg = guide.get("hint") or "make the starting hand shape"
                 if guide.get("needs_face") and not guide.get("face") and not moving:
                     msg += " (face not found: place not checked)"
-                lines = wrap_lines(fonts.s, msg, 168)
+                lines = wrap_lines(fonts.s, msg, col - 8)
                 for i, line in enumerate(reversed(lines[:2])):
                     text(surf, fonts.s, line, (cx, mid.bottom - 8 - i * 20),
                          PINK if moving else ACCENT, "midbottom")
@@ -1282,32 +1314,40 @@ class Game:
                 if now < self.cooldown_until:
                     text(surf, fonts.s, "get ready...", (cx, mid.bottom - 14), MUTED, "midbottom")
             if sign.motion_type == "sign":
-                wl = wrap_lines(fonts.mb, sign.label, 120)[:2]
-                big = fonts.l if len(wl) == 1 and fonts.l.size(sign.label)[0] <= 124 else fonts.mb
+                wl = wrap_lines(fonts.mb, sign.label, 2 * RR - 20)[:2]
+                big = fonts.l if len(wl) == 1 and fonts.l.size(sign.label)[0] <= 2 * RR - 16 else fonts.mb
                 wl = [sign.label] if big is fonts.l else wl
                 lh = 38 if big is fonts.l else 28
                 for i, line in enumerate(wl):
                     text(surf, big, line, (cx, cy + 2 + (i - (len(wl) - 1) / 2) * lh), TEXT, "center")
             else:
                 text(surf, fonts.huge, target, (cx, cy + 2), TEXT, "center")
-            # Reference hand from DB canonical landmarks + live hand overlay
-            ref = pygame.Rect(mid.x + 176, mid.y + 12, mid.width - 188, mid.height - 24)
-            card(surf, ref, (255, 255, 255), 10, depth=0, outline=2)
-            box = pygame.Rect(ref.x, ref.y + 24, ref.width, ref.height - 24)
-            fit = hand_fit(sign.canonical_landmarks, box)[0]
-            draw_hand_diagram(surf, box, sign.canonical_landmarks, fit)
-            if snap and snap["hand"] is not None:
-                draw_hand_diagram(surf, box, snap["hand"].features, fit, live=True)
-            cap = f"how {target} looks"
-            if sign.motion_type == "sign":
-                cap = f"{sign.label} starts like this"
-                if fonts.sb.size(cap)[0] > ref.width - 70:
-                    cap = "it starts like this"
-            text(surf, fonts.sb, cap, (ref.x + 10, ref.y + 4), MUTED)
-            if snap and snap["hand"] is not None:
-                r_you = text(surf, fonts.sb, "you", (ref.right - 10, ref.y + 4), INK, "topright")
-                gd.line(surf, INK, (r_you.x - 26, r_you.centery), (r_you.x - 8, r_you.centery), 3)
-                gd.circle(surf, (255, 255, 255), (r_you.x - 8, r_you.centery), 2.5)
+            ref = pygame.Rect(mid.x + col, mid.y + 12, mid.width - col - 12, mid.height - 24)
+            if pinned:                     # the Start ASL video plays here (its window sits on top)
+                card(surf, ref, INK, 10, depth=0)
+                msg = ("Start ASL video" if self.video_state == "idle" else
+                       f"loading the {sign.label} video...")
+                for i, line in enumerate(wrap_lines(fonts.s, msg, ref.width - 24)[:2]):
+                    text(surf, fonts.s, line, (ref.centerx, ref.centery - 10 + i * 22), ON_INK, "center")
+                self.video_box = ref
+            else:
+                # Reference hand from DB canonical landmarks + live hand overlay
+                card(surf, ref, (255, 255, 255), 10, depth=0, outline=2)
+                box = pygame.Rect(ref.x, ref.y + 24, ref.width, ref.height - 24)
+                fit = hand_fit(sign.canonical_landmarks, box)[0]
+                draw_hand_diagram(surf, box, sign.canonical_landmarks, fit)
+                if snap and snap["hand"] is not None:
+                    draw_hand_diagram(surf, box, snap["hand"].features, fit, live=True)
+                cap = f"how {target} looks"
+                if sign.motion_type == "sign":
+                    cap = f"{sign.label} starts like this"
+                    if fonts.sb.size(cap)[0] > ref.width - 70:
+                        cap = "it starts like this"
+                text(surf, fonts.sb, cap, (ref.x + 10, ref.y + 4), MUTED)
+                if snap and snap["hand"] is not None:
+                    r_you = text(surf, fonts.sb, "you", (ref.right - 10, ref.y + 4), INK, "topright")
+                    gd.line(surf, INK, (r_you.x - 26, r_you.centery), (r_you.x - 8, r_you.centery), 3)
+                    gd.circle(surf, (255, 255, 255), (r_you.x - 8, r_you.centery), 2.5)
         elif self.dev and self.dev_letter == config.NONE_LABEL:
             text(surf, fonts.mb, "NONE (invalid) class", (mid.centerx, mid.y + 60), WARN, "center")
             for i, line in enumerate(wrap_lines(fonts.s, "Record half-open hands, wiggles and "
@@ -1318,7 +1358,8 @@ class Game:
             text(surf, fonts.xl, "OK!", (mid.centerx, mid.centery), GOOD, "center")
 
         # Coaching tip (or the developer panel)
-        tip_r = pygame.Rect(px, 470, pw, 160)
+        tip_r = TIP_RECT
+        tile_room = 34 if self.video_sign() else 0            # the Start ASL tile sits at its bottom
         if self.dev:
             self.draw_dev_panel(surf, fonts, tip_r, now)
             text(surf, fonts.s, "DEVELOPER MODE  (scores paused)", (px, 638), ACCENT)
@@ -1349,13 +1390,14 @@ class Game:
                 text(surf, fonts.mb, line, (x0, tip_r.y + 44 + i * 28), ACCENT)
             if struggling or self.show_tip_always:
                 y0 = tip_r.y + 52 + 28 * len(lines)
-                room = max(1, (tip_r.bottom - 8 - y0) // 22)
+                room = max(1, (tip_r.bottom - 8 - tile_room - y0) // 22)
                 for i, line in enumerate(wrap_lines(fonts.s, self.signs[target].coaching_tip,
                                                     pw - 32)[:room]):
                     text(surf, fonts.s, line, (x0, y0 + i * 22), TEXT)
         elif target and (struggling or self.show_tip_always):
             text(surf, fonts.mb, f"Tip for {target}", (tip_r.x + 16, tip_r.y + 12), BAD)
-            for i, line in enumerate(wrap_lines(fonts.s, self.signs[target].coaching_tip, pw - 32)[:5]):
+            for i, line in enumerate(wrap_lines(fonts.s, self.signs[target].coaching_tip,
+                                                pw - 32)[:5 if not tile_room else 4]):
                 text(surf, fonts.s, line, (tip_r.x + 16, tip_r.y + 46 + i * 22), TEXT)
         elif target:
             left = max(0.0, config.STRUGGLE_SECONDS - (now - self.letter_started))
@@ -1366,6 +1408,7 @@ class Game:
                  (tip_r.x + 16, tip_r.y + 70), MUTED)
             text(surf, fonts.s, "Press H to always show tips", (tip_r.x + 16, tip_r.y + 94), MUTED)
 
+        self.draw_video_tile(surf, fonts, (tip_r.right - 12, tip_r.bottom - 10))
         diff = {None: "any", 1: "easy", 2: "medium", 3: "hard"}[self.difficulty]
         mode = self.mode or "mixed"
         text(surf, fonts.s, f"level: {diff}  |  mode: {mode}  |  words: {self.style}", (px, 638), TEXT)
@@ -1484,18 +1527,34 @@ class LearnSession:
         return surf
 
     def _video(self, now):
-        """Open / hide the Start ASL pop-up as the tile is hovered."""
+        """Word sign: its Start ASL video plays in the panel's video box, always. Otherwise the
+        pop-up opens / hides as the tile is hovered."""
         if self.popup is None:
             return
         g, tile, hwnd = self.game, None, None
+        if g.video_box is not None and self.locate is not None:
+            try:
+                hwnd, view = self.locate()
+            except Exception as exc:  # noqa: BLE001 - window gone / not ready
+                config.log_error("Start ASL video", exc)
+                view = None
+            r = g.video_box
+            box = startasl.to_screen((r.x, r.y, r.w, r.h), view, (W, H))
+            if box is not None:
+                g.video_state = self.popup.update(g.pinned_sign(), box, hwnd, now, pinned=True)
+                return
         if g.video_tile is not None and self.locate is not None:
             try:
                 hwnd, view = self.locate()
-            except Exception:  # noqa: BLE001 - window gone / not ready
+            except Exception as exc:  # noqa: BLE001 - window gone / not ready
+                config.log_error("Start ASL video", exc)
                 hwnd, view = None, None
             r = g.video_tile
             tile = startasl.to_screen((r.x, r.y, r.w, r.h), view, (W, H))
-        g.video_state = self.popup.update(g.video_sign() if tile else None, tile, hwnd, now)
+            area = startasl.to_screen(tuple(VIDEO_AREA), view, (W, H))
+        else:
+            area = None
+        g.video_state = self.popup.update(g.video_sign() if tile else None, tile, hwnd, now, area=area)
 
     def key(self, k: int, shift: bool = False, now=None) -> None:
         """Handle a key press (pygame key code). ESC sets running = False."""

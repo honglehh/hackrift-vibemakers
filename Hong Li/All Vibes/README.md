@@ -13,6 +13,10 @@ python -m venv .venv
 .\.venv\Scripts\python main.py
 ```
 
+`requirements.txt` gives version ranges. If a newer release of a library breaks something (or for a demo machine), install the exact versions last tested instead: `pip install -r requirements-lock.txt`.
+
+Errors the game recovers from are still printed once to the terminal, e.g. `[Learn mode] ValueError: ...` with the full traceback for crashes the menu catches. Check the terminal if something on screen looks wrong.
+
 `main.py` opens the **Sign Off** main menu:
 
 - **Learn** runs the trainer with hints in the same window. Press ESC to return to the menu.
@@ -33,7 +37,7 @@ python -m venv .venv
     - To remove it, delete the file.
     - Optional overrides: `GEMINI_MODEL` (default `gemini-flash-latest`), `GEMINI_TTS_MODEL` (default `gemini-3.8-flash-tts`) and `GEMINI_VOICE` (default `Achird`; others include `Charon`, `Puck` and `Orus`).
     - What you type and the answers you sign are sent to Google while Gemini is on.
-    - **Natural voice limits.** Each Gemini voice model has a small free quota (a few lines a minute, a few dozen a day). When one is used up, the next voice model speaks (`gemini-3.8-flash-lite-tts`, then older ones). If they're all busy, the Windows voice fills in for about 45 seconds, then Gemini is tried again. Only a bad key turns the natural voice off for good.
+    - **Natural voice limits.** Each Gemini voice model has a small free quota (a few lines a minute, a few dozen a day). When one is used up, the next voice model speaks (`gemini-3.8-flash-lite-tts`, then older ones). If they're all busy, the Windows voice fills in for about 45 seconds, then Gemini is tried again. Only a bad key turns the natural voice off for good. Every line Gemini speaks is saved in `data/voice_cache/` (git-ignored, newest 200 kept), so a line the friend has said before plays straight from disk on later runs, costs no quota, and stays in the natural voice even while Gemini is resting. Delete the folder to clear it.
   - **Free signing (with Gemini).** The **Signing: Free / Pick** button at the top left chooses how you answer. In **Free** mode you don't have to pick one of the offered words: sign whatever you like and Gemini works out what you meant.
     - The camera listens for all 50 word signs at once, plus fingerspelled letters (hold a letter about 0.7 s to add it; letters in a row make one spelled word).
     - While you're spelling (within 1.5 s of your last letter), only word signs that clearly move your hand count, so changing from one letter to the next isn't read as NO, YES or FRIEND. Finish the spelled word, pause a moment, then sign. A pause of about 3 s between letters starts a new spelled word.
@@ -127,7 +131,8 @@ Rows are normalised the same way as live frames. Labels such as `nothing`, `del`
 
 | Stage | File | Details |
 |---|---|---|
-| Tracking | `asl/tracker.py` | MediaPipe HandLandmarker in VIDEO mode; 21 × (x, y, z) per hand, handedness corrected for `FLIP_CAMERA` |
+| Tracking | `asl/tracker.py` | MediaPipe HandLandmarker in VIDEO mode, up to two hands (`TWO_HANDS`); 21 × (x, y, z) per hand, handedness corrected for `FLIP_CAMERA` |
+| Signing hand | `asl/twohands.py` | With two hands in view, picks the one that signs: it sticks with the hand you were signing with, then prefers your signing hand (`SIGNING_HAND`, learned when `"auto"`), then the raised hand, then the bigger one. Letters and J/Z are read only from this hand; the other is drawn grey. While the hands overlap, no letter is accepted. |
 | Normalisation | `asl/features.py` | Subtracts the wrist, mirrors x for left hands and divides by the largest wrist distance, giving 63 features. x and z are aspect-corrected first. |
 | Static letters (24) | `asl/classifier.py` | MLP (256-128) over 24 letters + `NONE`. Probabilities are smoothed over 5 frames. A sign is accepted only if **confidence ≥ 0.85** (0.90 for E M N S T A P Q, set by `signs.min_confidence`) **and the top-1 vs top-2 margin is ≥ 0.25**. |
 | Dynamic letters J, Z | `asl/dynamic.py` | A 30-frame rolling buffer tracks the pinky tip (J) and index tip (Z). Each stroke is resampled and matched against a template. The handshape must also be right (pinky-only or index-only) and the stroke long enough. |
@@ -168,9 +173,20 @@ MOTHER (thumb at the chin) are told apart by where your hand is. If no face is
 found, the place isn't checked and the panel says so. If the hand disappears
 for over 0.6 s, or the movement stalls for 3 s, it starts again from step 1.
 
-Limit worth knowing: only the dominant hand is tracked. For two-handed signs,
-the panel tells you what the other hand does, but only your dominant hand is
-checked.
+**Two hands.** Both hands are tracked. The step-by-step guide follows your
+signing hand, and the whole-movement match tries **both** hands and keeps the
+better fit. So a sign still counts if the base hand (the flat palm in SCHOOL or
+HELP) was taken for the signing hand. A two-handed sign also scores a little
+higher when both hands are in the picture while you make it. A
+left hand is mirrored, so left-handed signers are matched the same way.
+
+**Fingerspelling with two hands in view.** Letters are read only from the
+signing hand. In `config.py`, `SIGNING_HAND` can be `"Right"`, `"Left"` or
+`"auto"`; with `"auto"` the game learns it from the hand you hold up on its
+own. The other hand is drawn grey and ignored for letters. If one hand moves in
+front of the other, no letter is accepted until they separate, and the Detected
+panel says "hands overlap". Tracking two hands costs a little speed; set
+`TWO_HANDS = False` in `config.py` to go back to one hand.
 
 **Recording your own version** gives a second way to pass a sign: it also counts when your movement matches your own recording. In developer mode, press ↑/↓
 to switch from the letters to the word signs, pick one with ←/→, and press
@@ -183,9 +199,16 @@ stored in `asl_game.db`, table `sign_clips`. The strip across the camera turns
 yellow after one recording and green after two.
 
 **Start ASL videos.** Whenever the current word has a sign, a small
-**▶ Start ASL video** tile sits at the bottom right of the camera view. It's
-there in Learn mode and in matches, and in every word style: spelling, signing,
-or spell or sign. Hover the tile and a small window pops up just above it. The
+**▶ Start ASL video** tile appears. It's there in Learn mode and in matches, and
+in every word style: spelling, signing, or spell or sign. In Learn mode, when
+the step is a **word sign**, there's no tile: the video plays in the panel where
+the hand diagram would be, on its own and looping, for as long as that sign is
+the target. It hides while another app is in front. While you **spell** a word
+that has a sign, the tile sits at the bottom of the **Tip** card, and the video
+opens over the panels above it (sized to fit them), so it never covers your
+camera. If a clip ever stalls (YouTube buffering, a hiccup), the page notices
+and restarts it. In matches the
+tile is at the bottom right of the camera view and the video pops up just above it. The
 window plays that sign's clip from [Start ASL](https://www.startasl.com/asl-dictionary/)'s
 free dictionary on their YouTube channel, muted and looping. Move the mouse
 away (off the tile and the pop-up) and it hides. The clip ids are in
@@ -392,7 +415,12 @@ Run it on its own for a sandbox, and to print the cookbook of copy-paste recipes
 
 Incoming room snapshots also overwrite the previous one, and the network thread decodes the thumbnails. Commands and events use small bounded deques. A slow network therefore drops stale frames instead of building a backlog. Disconnected clients reconnect automatically.
 
-The server is the authority on letters: it accepts a `letter` only if its `word_index` / `step_index` is the one it expects.
+The server is the authority on letters: it accepts a `letter` only if its `word_index` / `step_index` is the one it expects. It also checks the letter was plausibly signed (`LetterCheck` in `server.py`):
+- a still letter counts only if the player's own camera reported seeing it (telemetry `detected_sign`) in the last 2.5 s;
+- letters can't come faster than 0.3 s apart;
+- a word finished with its sign may send all its remaining letters at once, but the client must name the sign, and it must be that word's sign.
+
+This stops a script from scoring without signing. A rewritten client that fakes its camera reports could still cheat, so treat it as a fair-play check for friendly games, not anti-cheat. Offline play against bots doesn't use it, and `GameServer(..., check_letters=False)` turns it off. Labels a client reports are capped at 24 characters.
 
 ### Sharp rendering on high-DPI screens
 
@@ -418,22 +446,24 @@ The suite needs no camera. It covers:
 - the HUD's spelling and targeting logic;
 - the menu screens, room codes, settings, text input and HiDPI scaling;
 - free signing: fingerspelled words not read as word signs, most of the 50 signs read right with every sign listened for at once, thumbs down erasing (and never mistaken for a sign), the transcript, letters, undo and hands-down send;
-- the Digital Friend: the Gemini brain, key check, natural voice and Connect Gemini panel (all with fake HTTP), hands touching the right body spots, base hands for SCHOOL / HELP / STOP..., hands resting out of view, the dictionary, and the voice (what is read aloud, the on/off button) with a fake speech process;
+- the Digital Friend: the Gemini brain, key check, natural voice and Connect Gemini panel (all with fake HTTP), hands touching the right body spots, base hands for SCHOOL / HELP / STOP..., hands resting out of view, the dictionary, and the voice (what is read aloud, the on/off button, lines saved to disk and reused) with a fake speech process;
 - word signs: all 50 completed by the guided tracker from synthetic signing, place checks (FATHER only at the forehead), wrong movements rejected, the camera worker end to end with fake hand and face trackers, your recordings, the database upgrade, and spell / sign / both in Learn and in matches, the whole-movement match and the panel switching to the sign;
-- the Start ASL pop-up: every word sign's clip id, the local player page and its state, the warm off-screen window, hover / park / new-word / idle-close logic (with Edge and the cursor faked), and the tiles in Learn and the HUD.
+- the Start ASL pop-up: every word sign's clip id, the local player page and its state, the warm off-screen window, hover / park / new-word / idle-close logic, the pinned Learn video (with Edge and the cursor faked), and the tiles in Learn and the HUD.
 
 ## Project layout
 
 ```
 main.py            launcher: Sign Off menu (default) | --mode solo | friend | battle | classic
 menu.py            main menu: Learn, Multiplayer (Host/Join/offline bots), Digital Friend, Settings
-friend.py          Digital Friend chat mode: scripted (or optional Claude) brain, two signing hands
+friend.py          Digital Friend chat mode: brains (scripted / Gemini / Claude), chat session, screen
+friend_signing.py  the friend's signing: handshapes, where each sign is made, the animation, arm joints
 friend_script.py   the friend's branching conversation (topics, answers, reactions)
 friend_avatar.py   the friend's moving line-art face and body
 server.py          WebSocket Battle Royale server (rules in the Room class, bots)
 network_client.py  threaded WebSocket client (overwrite buffers, JPEG thumbnails)
 multiplayer_ui.py  Battle HUD, spelling logic, offline LocalClient
-ui_toolkit.py      standalone OpenCV UI toolkit + layout editor (python ui_toolkit.py)
+ui_toolkit.py      standalone OpenCV UI toolkit: colours, shapes, effects, widgets
+ui_layout.py       movable screen areas, Layout + layout editor, sandbox (python ui_layout.py)
 layout_config.json saved HUD layout (created by the editor)
 tests/             unittest suite
 fonts/             Boogaloo (game font, SIL Open Font License)
@@ -455,5 +485,6 @@ asl/
   face.py          face position (BlazeFace) for where a sign is made
   startasl.py      Start ASL video clips + the hover pop-up that plays them
   tracker.py       MediaPipe wrapper, camera, skeleton drawing
+  twohands.py      which of two hands is signing (letters ignore the other one)
   db.py            SQLite queries
 ```

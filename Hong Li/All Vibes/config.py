@@ -31,6 +31,11 @@ CAMERA_HEIGHT = 720
 # Mirror frames into a selfie view before tracking. Shared by game.py and
 # calibrate.py so recordings and gameplay always see the same orientation.
 FLIP_CAMERA = False
+# Track both hands (two-handed word signs like HELP, SCHOOL, MORE). Letters are still read from
+# one hand: the signing hand (asl/twohands.py). False = one hand only (a little faster).
+TWO_HANDS = True
+# Your signing (dominant) hand: "Right", "Left" or "auto" (learned from the hand you hold up alone).
+SIGNING_HAND = "auto"
 # MediaPipe labels left/right correctly only on a mirrored image, so when the
 # frame is NOT flipped the label is corrected automatically (see tracker.py).
 # Direction of J / Z strokes. Some webcam drivers already mirror the picture,
@@ -113,3 +118,24 @@ WORD_BONUS_PER_LETTER = 5
 
 
 _load_user_settings()
+
+
+# ---- error log ---------------------------------------------------------------------------------
+_LOGGED: set = set()
+
+
+def log_error(where: str, exc: BaseException, trace: bool = False) -> None:
+    """Note a caught error on the terminal (stderr), once per distinct message, so problems that the
+    game works around (no face model, a window gone, a brain bug...) still leave a trace to debug
+    from. ``trace``: print the full traceback (for real crashes the menu recovers from)."""
+    import sys
+    import traceback
+    msg = f"[{where}] {type(exc).__name__}: {exc}"
+    if msg in _LOGGED:
+        return
+    _LOGGED.add(msg)
+    if len(_LOGGED) > 500:
+        _LOGGED.clear()
+    if trace:
+        msg += "\n" + "".join(traceback.format_exception(type(exc), exc, exc.__traceback__)).rstrip()
+    print(msg, file=sys.stderr, flush=True)

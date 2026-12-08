@@ -11,9 +11,11 @@ shape on the way. Each sign here is described by:
 * ``place`` - roughly where the hand is: forehead, face, chin, chest, or
   anywhere in front of you ("space").
 
-Only the dominant hand is tracked (one MediaPipe hand keeps the frame rate up),
-so for two-handed signs the description says what the other hand does, and
-recognition checks the dominant hand.
+Both hands are tracked (config.TWO_HANDS). The templates describe the dominant
+hand; PairedWordSigns matches them against the signing hand *and* the other hand
+(whichever fits better, so a sign still counts if the wrong hand was taken for
+the signing one), and a two-handed sign scores a little higher when both hands
+are in the picture while it's made.
 
 Recognition (WordSignRecognizer) keeps the last few seconds of hand frames and
 compares windows of them with each sign's template: handshape all the way
@@ -290,6 +292,7 @@ PLACE_Y = {"forehead": 0.28, "face": 0.36, "chin": 0.45, "chest": 0.72}
 WINDOWS = (0.5, 0.7, 1.0, 1.4, 1.9, 2.6)   # seconds of history compared
 SHAPE_SCALE = 1.6            # mean descriptor distance that costs the whole score
 MATCH_THRESHOLD = 0.55       # score needed to count a word sign
+BOTH_BONUS = 0.08            # two-handed sign made with both hands in the picture
 
 
 def _resample_path(path, n=K) -> np.ndarray:
@@ -402,6 +405,7 @@ class _Frame:
     y: float
     s: float
     cy: float
+    both: bool = False        # the other hand was in the picture too
 
 
 @dataclass
@@ -454,12 +458,12 @@ class WordSignRecognizer:
                 "s": scale, "cy": cy}
 
     def update(self, raw_points, features, handedness: str, t=None, frame_h=None,
-               pixels=None) -> dict:
+               pixels=None, both=False) -> dict:
         t = time.perf_counter() if t is None else t
         m = self.measure(raw_points, features, handedness, t, frame_h, pixels)
         if self.frames and t - self.frames[-1].t > 0.4:
             self.frames.clear()                       # hand was gone: start afresh
-        self.frames.append(_Frame(t, descriptor(features), m["x"], m["y"], m["s"], m["cy"]))
+        self.frames.append(_Frame(t, descriptor(features), m["x"], m["y"], m["s"], m["cy"], bool(both)))
         while self.frames and t - self.frames[0].t > self.history:
             self.frames.pop(0)
         return m
@@ -470,7 +474,8 @@ class WordSignRecognizer:
             self.frames.clear()
 
     def _windows(self):
-        """Resampled (duration, desc, path, cy) for each window length the history covers."""
+        """Resampled (duration, desc, path, cy, both) for each window length the history covers
+        (both: share of its frames with the other hand in the picture)."""
         fr = self.frames
         if len(fr) < 5:
             return []
@@ -480,6 +485,7 @@ class WordSignRecognizer:
         scale = float(np.median([f.s for f in fr])) or 1.0
         pos = np.array([[f.x, f.y] for f in fr]) / scale
         cys = np.array([f.cy for f in fr])
+        both = np.array([f.both for f in fr], float)
         out = []
         for dur in WINDOWS:
             i = int(np.searchsorted(t, now - dur))
@@ -488,7 +494,7 @@ class WordSignRecognizer:
             if len(t) - i < 5:
                 continue
             d, p = _time_resample(t[i:], desc[i:], pos[i:])
-            out.append((dur, d, p, float(np.mean(cys[i:]))))
+            out.append((dur, d, p, float(np.mean(cys[i:])), float(np.mean(both[i:]))))
         return out
 
     def has_yours(self, sign_id) -> bool:
@@ -500,17 +506,93 @@ class WordSignRecognizer:
         res = {}
         for sid in (ids if ids is not None else self.templates):
             best = 0.0
+            sign = BY_ID.get(sid)
+            two = sign is not None and sign.two_handed
             for tm in self.templates.get(sid, ()):
                 if source is not None and tm.source != source:
                     continue
-                for dur, d, p, cy in wins:
+                for dur, d, p, cy, both in wins:
                     if 0.55 * tm.duration <= dur <= 1.8 * tm.duration + 0.2:
-                        best = max(best, compare(d, p, cy, tm))
+                        sc = compare(d, p, cy, tm)
+                        if two and sc > 0.3:
+                            sc = min(1.0, sc + BOTH_BONUS * min(1.0, both / 0.6))
+                        best = max(best, sc)
             res[sid] = best
         return res
 
     def detect(self, target: str, threshold=MATCH_THRESHOLD, source=None):
         """A WordSignResult when ``target`` was just signed (then the history clears)."""
+        if target not in self.templates:
+            return None
+        sc = self.scores([target], source)[target]
+        self.last_score = (target, sc)
+        if sc >= threshold:
+            self.reset()
+            return WordSignResult(target, sc)
+        return None
+
+
+class PairedWordSigns:
+    """Word signs from both hands: ``main`` follows the signing hand, ``other`` the second hand.
+
+    Each keeps its own few seconds of history; a sign's score is the better of the two (the
+    templates describe the dominant hand, and a left hand is mirrored, so either hand can make
+    it). Same interface as WordSignRecognizer, plus ``other_hand`` in ``update``."""
+
+    def __init__(self, clips=None, history: float = 3.0):
+        self.main = WordSignRecognizer(clips or {}, history)
+        self.other = WordSignRecognizer({}, history)
+        self.other.templates = self.main.templates
+        self.last_score = (None, 0.0)
+
+    @property
+    def frames(self):
+        return self.main.frames
+
+    @property
+    def templates(self):
+        return self.main.templates
+
+    def set_clips(self, clips: dict) -> None:
+        self.main.set_clips(clips)
+        self.other.templates = self.main.templates
+
+    def has_yours(self, sign_id) -> bool:
+        return self.main.has_yours(sign_id)
+
+    def reset(self) -> None:
+        self.main.reset()
+        self.other.reset()
+
+    def swap(self) -> None:
+        """The signing hand changed to the other hand: their histories trade places."""
+        self.main.frames, self.other.frames = self.other.frames, self.main.frames
+
+    def mark_gap(self, t=None) -> None:
+        self.main.mark_gap(t)
+        self.other.mark_gap(t)
+
+    def update(self, raw_points, features, handedness: str, t=None, frame_h=None, pixels=None,
+               other_hand=None) -> dict:
+        """One frame: the signing hand's landmarks, and the other HandObservation (or None)."""
+        t = time.perf_counter() if t is None else t
+        m = self.main.update(raw_points, features, handedness, t, frame_h, pixels,
+                             both=other_hand is not None)
+        if other_hand is not None:
+            self.other.update(other_hand.raw, other_hand.features, other_hand.handedness, t, frame_h,
+                              other_hand.pixels, both=True)
+        else:
+            self.other.mark_gap(t)                    # (a brief drop-out keeps its history)
+        return m
+
+    def scores(self, ids=None, source=None) -> dict[str, float]:
+        res = self.main.scores(ids, source)
+        if len(self.other.frames) >= 5:
+            for sid, sc in self.other.scores(ids, source).items():
+                res[sid] = max(res.get(sid, 0.0), sc)
+        return res
+
+    def detect(self, target: str, threshold=MATCH_THRESHOLD, source=None):
         if target not in self.templates:
             return None
         sc = self.scores([target], source)[target]

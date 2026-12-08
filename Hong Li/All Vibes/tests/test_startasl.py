@@ -147,6 +147,64 @@ class Hover(unittest.TestCase):
         self.assertEqual(self.last_pos()[:2], (S.OFFSCREEN, S.OFFSCREEN))
         self.assertEqual(len(self.popups), 1)
 
+    def test_an_area_keeps_the_video_inside_it(self):
+        """Learn mode: the video opens over the side panels (an area), never over the camera."""
+        area = (1000, 100, 300, 400)
+        self.cur = (950, 810)
+        t = 0.0
+        S._channels.setdefault(self.pop.token or "", {})
+        while t < 1.5:
+            self.pop.update("FATHER", self.TILE, 77, t, area=area)
+            t += 0.05
+        x, y, w, h = self.last_pos()
+        self.assertEqual((x, y), (1000, 100))                  # top of the area, full width
+        self.assertEqual(w, 300)
+        self.assertLessEqual(h, 400)
+
+    BOX = (1100, 300, 330, 280)
+
+    def run_pinned(self, sign, seconds, t0):
+        t, state = t0, None
+        while t < t0 + seconds:
+            state = self.pop.update(sign, self.BOX, 77, t, pinned=True)
+            t += 0.05
+        return state, t
+
+    def test_pinned_plays_in_its_box_without_hovering(self):
+        """Learn word signs: the video sits where the hand diagram was and stays there."""
+        self.cur = (5, 5)                                      # the mouse is nowhere near
+        state, t = self.run_pinned("FATHER", 0.5, 0.0)
+        self.assertEqual(state, "loading")
+        self.assertEqual(self.last_pos(), self.BOX)           # exactly the box
+        S._channels[self.pop.token]["ready"] = S.VIDEOS["FATHER"]
+        state, t = self.run_pinned("FATHER", 5.0, t)          # ...and still there seconds later
+        self.assertEqual(state, "playing")
+        self.assertEqual(self.last_pos(), self.BOX)
+        self.assertTrue(self.pop.shown)
+
+    def test_pinned_hides_while_another_app_is_in_front(self):
+        _, t = self.run_pinned("FATHER", 0.5, 0.0)
+        with mock.patch.object(S._user32, "GetForegroundWindow", lambda: 999):
+            state, t = self.run_pinned("FATHER", 0.2, t)
+        self.assertEqual(state, "idle")
+        self.assertEqual(self.last_pos()[:2], (S.OFFSCREEN, S.OFFSCREEN))
+        _, t = self.run_pinned("FATHER", 0.2, t)              # back in the game: shown again
+        self.assertEqual(self.last_pos(), self.BOX)
+
+    def test_spelling_again_goes_back_to_the_hover_tile(self):
+        _, t = self.run_pinned("FATHER", 0.5, 0.0)
+        self.cur = (5, 500)
+        state, t = self.run_for("FATHER", 0.2, t)
+        self.assertEqual(state, "idle")
+        self.assertIsNone(self.pop.fixed)
+        self.assertEqual(self.last_pos()[:2], (S.OFFSCREEN, S.OFFSCREEN))
+
+    def test_the_page_restarts_a_stalled_clip(self):
+        page = S.PLAYER_HTML
+        self.assertIn("now - prepFrom > 5000", page)           # a pre-roll that never started
+        self.assertIn("now - heldAt > PREP + 6000", page)      # the relay stuck at the end
+        self.assertIn("now - stuckAt > 800", page)             # paused mid-clip
+
     def test_new_word_swaps_the_clip_in_the_same_window(self):
         _, t = self.run_for("FATHER", 0.5, 0.0)
         tok = self.pop.token
@@ -196,10 +254,38 @@ class Tiles(unittest.TestCase):
                 "frame": np.zeros((r.h, r.w, 3), np.uint8)}
         g.draw(surf, game.Fonts(), snap, 2.0)
         self.assertIsNotNone(g.video_tile)
-        self.assertTrue(game.CAM_RECT.contains(g.video_tile))
+        self.assertFalse(game.CAM_RECT.colliderect(g.video_tile))      # never on the camera
+        self.assertTrue(game.TIP_RECT.contains(g.video_tile))
         g.video_ok = False
         g.draw(surf, game.Fonts(), snap, 2.0)
         self.assertIsNone(g.video_tile)
+
+    def test_learn_word_sign_video_replaces_the_hand_diagram(self):
+        import pygame
+        import game
+        pygame.init()
+        g = game.Game(argparse.Namespace(difficulty=None, mode="word", camera=0, style="both"))
+        g.video_ok = True
+        g.prompt = db.Prompt(4, "FATHER", "word", 1, ["FATHER"], "sign", None)
+        g.step = 0
+        self.assertEqual(g.target, "FATHER")
+        self.assertEqual(g.pinned_sign(), "FATHER")
+        self.assertIsNone(g.video_sign())                      # no hover tile for it
+        surf = pygame.Surface((game.sc(game.W), game.sc(game.H)))
+        r = game.srect(game.CAM_RECT)
+        snap = {"t": 1.0, "hand": None, "pred": None, "fps": 30.0, "rec": None, "dyn": {},
+                "dyn_state": {}, "sign_score": 0.0, "sign_all": {}, "guide": None,
+                "frame": np.zeros((r.h, r.w, 3), np.uint8)}
+        g.draw(surf, game.Fonts(), snap, 2.0)
+        box = g.video_box
+        self.assertIsNotNone(box)
+        self.assertIsNone(g.video_tile)
+        self.assertFalse(game.CAM_RECT.colliderect(box))       # never on the camera
+        self.assertFalse(game.TIP_RECT.colliderect(box))       # the tip stays readable
+        self.assertGreaterEqual(box.w, 200)
+        g.prompt = db.Prompt(5, "CAT", "word", 1, list("CAT"), "spell", None)
+        g.draw(surf, game.Fonts(), snap, 2.0)
+        self.assertIsNone(g.video_box)                         # spelling: the hand diagram is back
 
     def test_hud_tile(self):
         import multiplayer_ui as mui

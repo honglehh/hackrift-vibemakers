@@ -49,8 +49,8 @@ class Menu:
         try:
             import server
             self.poses = server.load_canonical_poses()
-        except Exception:  # noqa: BLE001 - the menu works without the animation
-            pass
+        except Exception as exc:  # noqa: BLE001 - the menu works without the animation
+            config.log_error("menu animation", exc)
         self.show("main")
 
     # ------------------------------------------------------------------ helpers
@@ -298,6 +298,7 @@ class Menu:
                 else:
                     session.key(k, shift)
         except Exception as exc:  # noqa: BLE001 - show it and stay in the menu
+            config.log_error("Learn mode", exc, trace=True)
             self.say(f"Learn mode error: {exc}", self.theme.bad, 8)
         finally:
             if session is not None:
@@ -322,6 +323,7 @@ class Menu:
             friend.run(name=self.name, camera_index=self.camera_index, theme=self.theme.name,
                      window=WINDOW, close_window=False)
         except Exception as exc:  # noqa: BLE001 - show it and stay in the menu
+            config.log_error("Digital Friend", exc, trace=True)
             self.say(f"Digital Friend error: {exc}", self.theme.bad, 8)
         self.open()
         self.show(self.screen)
@@ -383,6 +385,7 @@ class Menu:
                                theme=self.theme.name, mode=mode, window=WINDOW,
                                host_info=host_info, host_code=host_code, close_window=False)
         except Exception as exc:  # noqa: BLE001 - show it and stay in the menu
+            config.log_error("multiplayer", exc, trace=True)
             self.say(f"Game error: {exc}", self.theme.bad, 8)
         self.open()
         self.show(self.screen)

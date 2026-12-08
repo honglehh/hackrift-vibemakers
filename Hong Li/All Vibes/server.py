@@ -169,6 +169,59 @@ def load_canonical_poses(db_path=config.DB_PATH) -> dict:
 
 
 # ----------------------------------------------------------------------------- rules
+class LetterCheck:
+    """A plausibility check on letters sent over the network (the server only, not offline play).
+
+    A client says "I signed this letter"; the server can't see the camera, but it does get the
+    client's live classifier result (telemetry ``detected_sign``, 12 times a second). A plain
+    letter counts only if that letter was seen in the last EVIDENCE seconds, and letters can't come
+    faster than MIN_GAP apart. Steps the classifier can't confirm (J / Z, word signs) only get the
+    speed limit; a finished word sign may send the word's remaining letters at once (BURST).
+    This stops a script from scoring without signing; a deliberately rewritten client that fakes
+    its telemetry too could still get past it."""
+
+    EVIDENCE = 2.5       # seconds a seen letter stays valid
+    MIN_GAP = 0.3        # fastest believable pace between two letters (s)
+    BURST = 1.5          # after a word sign: the rest of the word may arrive within this
+
+    def __init__(self):
+        self.seen: dict = {}        # pid -> {label: last time seen}
+        self.last: dict = {}        # pid -> time of the last accepted letter
+        self.burst: dict = {}       # pid -> (word_index, until)
+
+    def saw(self, pid, label, now) -> None:
+        if isinstance(label, str) and 0 < len(label) <= MAX_LABEL:
+            self.seen.setdefault(pid, {})[label] = now
+
+    def allows(self, pid, step: str, word: dict, word_index: int, now: float, signed=None) -> bool:
+        """May player ``pid`` validate ``step`` of ``word`` now? ``signed``: the word sign the client
+        says it just finished (word signs aren't in the letter classifier's telemetry)."""
+        burst = self.burst.get(pid)
+        if burst and burst[0] == word_index and now <= burst[1]:
+            return True                                    # the rest of a word finished by its sign
+        if now - self.last.get(pid, -1e9) < self.MIN_GAP:
+            return False                                   # faster than anyone signs
+        if signed is not None and signed in (word.get("sign"), step):
+            if signed == word.get("sign"):
+                self.burst[pid] = (word_index, now + self.BURST)
+            return True
+        if len(step) > 1:
+            return False                                   # a word-sign step needs its sign
+        if step in ("J", "Z"):
+            return True                                    # moving letters: the pace limit only
+        return self.seen.get(pid, {}).get(step, -1e9) >= now - self.EVIDENCE
+
+    def accepted(self, pid, now) -> None:
+        self.last[pid] = now
+
+    def forget(self, pid) -> None:
+        for d in (self.seen, self.last, self.burst):
+            d.pop(pid, None)
+
+
+MAX_LABEL = 24          # longest detected-sign label a client may report
+
+
 class Room:
     """All match rules. Pure logic: every method takes ``now`` (seconds), so tests
     can drive time deterministically. Not thread-safe - the server calls it from
@@ -580,11 +633,12 @@ class Room:
 # ----------------------------------------------------------------------------- network
 class GameServer:
     def __init__(self, room: Room, host="0.0.0.0", port=DEFAULT_PORT, verbose=True,
-                 name=None):
+                 name=None, check_letters=True):
         self.room, self.host, self.port, self.verbose = room, host, port, verbose
         self.name = (name or f"{socket.gethostname()}'s game")[:32]
         self.server_id = uuid.uuid4().hex[:12]
         self.clients: dict = {}            # websocket -> player_id
+        self.check = LetterCheck() if check_letters else None
         self._server = None
 
     def describe(self) -> dict:
@@ -622,14 +676,16 @@ class GameServer:
                 elif kind == "telemetry":
                     p = self.room.players.get(pid)
                     if p:
-                        p.detected_sign = msg.get("detected_sign")
+                        label = msg.get("detected_sign")
+                        p.detected_sign = label if isinstance(label, str) and len(label) <= MAX_LABEL else None
+                        if self.check is not None:
+                            self.check.saw(pid, p.detected_sign, now)
                         if isinstance(msg.get("thumb"), str) and len(msg["thumb"]) < 200_000:
                             p.thumb = msg["thumb"]
                         if msg.get("name"):
                             p.name = str(msg["name"])[:16]
                 elif kind == "letter":
-                    self.room.submit_letter(pid, int(msg.get("word_index", -1)),
-                                            int(msg.get("step_index", -1)), now)
+                    self.letter(pid, msg, now)
                 elif kind == "target":
                     self.room.set_target(pid, msg.get("mode"), msg.get("target_id"), now)
                 elif kind == "start":
@@ -639,9 +695,32 @@ class GameServer:
             self.log(f"client error: {exc!r}")
         finally:
             self.clients.pop(ws, None)
+            if pid and self.check is not None:
+                self.check.forget(pid)
             if pid:
                 self.room.remove_player(pid, time.monotonic())
                 self.log(f"{pid} left")
+
+    def letter(self, pid, msg: dict, now: float) -> bool:
+        """A client validated a letter: checked (LetterCheck) before the room scores it."""
+        try:
+            w, i = int(msg.get("word_index", -1)), int(msg.get("step_index", -1))
+        except (TypeError, ValueError):
+            return False
+        p = self.room.players.get(pid)
+        if p is None or w != p.word_index or i != p.step_index:
+            return False
+        if self.check is not None:
+            word = self.room.word_for(p)
+            seq = word.get("seq") or []
+            step = str(seq[i]) if 0 <= i < len(seq) else ""
+            signed = msg.get("signed") if isinstance(msg.get("signed"), str) else None
+            if not self.check.allows(pid, step, word, w, now, signed):
+                return False
+        ok = self.room.submit_letter(pid, w, i, now)
+        if ok and self.check is not None:
+            self.check.accepted(pid, now)
+        return ok
 
     async def game_loop(self):
         last = time.monotonic()
