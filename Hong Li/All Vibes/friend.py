@@ -49,7 +49,9 @@ from asl import db, gemini, startasl
 from asl.handart import palm_length, render_hand
 from asl.signguide import UNDO, FreeSign
 from asl.voice import Voice
-from asl.wordsigns import WORD_SIGNS, display as sign_display, handshape_features, spelling
+from asl.features import normalize_landmarks
+from asl.handmodel import EXT, TOGETHER, HandPose, _abs, _thumb_target, build_landmarks
+from asl.wordsigns import ORIENT, WORD_SIGNS, _axis_rot, display as sign_display, shape as sign_shape, spelling
 from multiplayer_ui import Speller, draw_word, open_window
 
 WINDOW = "Digital Friend"
@@ -585,6 +587,9 @@ BASE = {"HELP": ("OPEN-B", "up", 9, None, True), "SCHOOL": ("OPEN-B", "up", 9, N
         "WHEN": ("1", "out", 8, 8, False)}
 # How the signing hand is shown when the stored start shape reads badly from the front.
 DISPLAY = {"STOP": ("OPEN-B", "across"), "WHEN": ("1", "across")}
+# Signs whose hand turns as it moves, as a signer really makes them: (start, end) shapes.
+TURNS = {"GO": (("1", "in"), ("1", "forward")),       # index fingers up, then arc forward to point away
+         "COME": (("1", "forward"), ("1", "in"))}    # index fingers pointing out, then beckon back up
 FLIP_Y = {"SCHOOL", "WORK", "NAME", "WHEN"}   # taps that come down onto the base (lift, then land)
 BASE_DROP = {"WHEN": 30.0}                    # a base hand held lower (its raised finger is tall)
 PATH_SCALE = {"STOP": 0.6, "THANK-YOU": 0.55, "PLEASE": 0.7, "SORRY": 0.7, "HAPPY": 0.8, "WHEN": 0.7}                    # paths drawn smaller so the hand stays clear of the face
@@ -676,8 +681,53 @@ def animation_length(turn: Turn) -> float:
     return RAISE + sum(item_length(m, w) for m, w in items) + MOVE * (len(items) - 1)
 
 
+# ---- the friend's handshapes. Built from the same hand model as the recogniser's templates, but drawn
+# the way a signer really holds them (the templates are untouched, so recognition doesn't change).
+FRIEND_SHAPES = {
+    # a flat hand: fingers together, thumb lying alongside the index (not splayed out like a 5)
+    "OPEN-B": HandPose((EXT,) * 4, TOGETHER, _abs(-0.53, -0.95, -0.04)),
+}
+TWIST_STEPS = 24                  # a hand that turns / changes shape mid-sign: poses precomputed per sign
+
+
+def _friend_shape(name: str) -> HandPose:
+    return FRIEND_SHAPES.get(name) or sign_shape(name)
+
+
+def _orient_matrix(orient: str) -> np.ndarray:
+    R = np.eye(3)
+    for axis, deg in ORIENT[orient]:
+        R = _axis_rot(axis, deg) @ R
+    return R
+
+
+def hand_pose(spec, spec_to=None, k: float = 0.0) -> np.ndarray:
+    """Features (63) of the hand in ``spec`` = (shape, orientation), or part way (``k`` 0..1) to
+    ``spec_to``. The in-between hand really turns (the rotation is interpolated) and its joints bend
+    (angles, not points, are blended), so a hand that flips over (GOOD, FINISH, BAD) keeps its size
+    instead of squashing flat halfway like a cross-fade of the two pictures would."""
+    a = _friend_shape(spec[0])
+    Ra = _orient_matrix(spec[1])
+    if spec_to is None or k <= 0.0:
+        pose, R = a, Ra
+    else:
+        b = _friend_shape(spec_to[0])
+        Rb = _orient_matrix(spec_to[1])
+        fingers = tuple(tuple(float(x) for x in np.asarray(fa, float) + (np.asarray(fb, float) - fa) * k)
+                        for fa, fb in zip(a.fingers, b.fingers))
+        abd = tuple(float(x) for x in np.asarray(a.abduction, float) + (np.asarray(b.abduction, float)
+                                                                         - a.abduction) * k)
+        ta, tb = _thumb_target(a), _thumb_target(b)
+        pose = HandPose(fingers, abd, _abs(*(ta + (tb - ta) * k)))
+        rvec, _ = cv2.Rodrigues(np.asarray(Rb @ Ra.T, np.float64))
+        R = cv2.Rodrigues(rvec * k)[0] @ Ra
+    pts = build_landmarks(HandPose(pose.fingers, pose.abduction, pose.thumb, (0.0, 0.0, 0.0))) @ np.asarray(R).T
+    pts[:, 2] *= 0.6
+    return normalize_landmarks(pts, "Right")
+
+
 def _rest_features() -> np.ndarray:
-    return handshape_features("OPEN-B", "out")
+    return hand_pose(("OPEN-B", "out"))
 
 
 def _rest_frame() -> HandFrame:
@@ -709,18 +759,24 @@ def sign_layout(ws) -> dict:
     touches it, the shapes and path as shown, and the other hand (mirror image, still base, or at rest).
     The touching landmark - not the wrist - follows the path, so a hand that turns over (GOOD, BAD) or
     closes (SLEEP) stays where the sign is made."""
-    start = handshape_features(*DISPLAY.get(ws.sign_id, ws.start))
-    end = handshape_features(*ws.end) if ws.end else start
+    a_spec = DISPLAY.get(ws.sign_id, ws.start)
+    b_spec = ws.end or a_spec
+    if ws.sign_id in TURNS:                                # the hand turns as it moves (shown, not matched)
+        a_spec, b_spec = TURNS[ws.sign_id]
+    start, end = hand_pose(a_spec), hand_pose(b_spec)
+    twist = None
+    if tuple(b_spec) != tuple(a_spec):                     # the hand turns or changes shape on the way
+        twist = np.stack([hand_pose(a_spec, b_spec, i / TWIST_STEPS) for i in range(TWIST_STEPS + 1)])
     path = np.asarray(ws.path, dtype=np.float32).copy()
     if ws.sign_id in FLIP_Y:
         path[:, 1] = -path[:, 1]
     path *= PATH_SCALE.get(ws.sign_id, 1.0)
     reach = PALM * MOTION
     two = ws.two_handed or "both" in (ws.how or "").lower()
-    out = {"start": start, "end": end, "path": path, "two": two, "base": None}
+    out = {"start": start, "end": end, "twist": twist, "path": path, "two": two, "base": None}
     if ws.sign_id in BASE:
         shape, orient, base_lm, dom_lm, carried = BASE[ws.sign_id]
-        bf = handshape_features(shape, orient)
+        bf = hand_pose((shape, orient))
         bx, by = BODY["base"]
         by += BASE_DROP.get(ws.sign_id, 0.0)
         b_anchor = np.array([bx, by]) - _landmark_vec(bf, 9, mirror=True)
@@ -754,7 +810,7 @@ def _fit_in_card(lay: dict, ws) -> None:
     xs, ys = [], []
     path = lay["path"]
     for u in np.linspace(0.0, 1.0, 13):
-        feats = _lerp(lay["start"], lay["end"], _smooth(u))
+        feats = _shape_at(lay, _smooth(u))
         pos = _spline(path, _smooth(u)) * reach
         v = _landmark_vec(feats, lay["contact"])
         pts = [np.array(lay["spot"]) + pos + (_landmark_vec(feats, i) - v) for i in range(21)]
@@ -779,6 +835,16 @@ def _fit_in_card(lay: dict, ws) -> None:
             bf, (bx, by), carried = lay["base"]
             lay["base"] = (bf, (bx + dx, by + dy), carried)
         lay["shift"] = (dx, dy)
+
+
+def _shape_at(lay: dict, k: float) -> np.ndarray:
+    """The sign's hand ``k`` (0..1) of the way from its start shape to its end shape."""
+    twist = lay.get("twist")
+    if twist is None:
+        return lay["start"]
+    x = min(max(k, 0.0), 1.0) * TWIST_STEPS
+    i = min(int(x), TWIST_STEPS - 1)
+    return _lerp(twist[i], twist[i + 1], x - i)
 
 
 _LAYOUTS: dict = {}
@@ -808,7 +874,7 @@ def _item_frame(mode: str, word: str, t: float, signs: dict) -> HandFrame:
     raw = (t - SIGN_LEAD) / travel
     u = _smooth(raw)                                          # ease in/out of the whole motion
     pos = _spline(lay["path"], u)
-    feats = _lerp(lay["start"], lay["end"], _smooth(raw))
+    feats = _shape_at(lay, _smooth(raw))
     place = ws.place if ws.place in PLACE_XY else "space"
     v = _landmark_vec(feats, lay["contact"])
     ax, ay = float(lay["spot"][0] - v[0]), float(lay["spot"][1] - v[1])
@@ -1699,7 +1765,7 @@ class FriendScreen:
         th = self.theme
         sprite, wrist = render_hand(features, ui.px(palm), mirror=mirror, letter=letter,
                                     fill=ui.parse_color(th.panel), ink=ui.parse_color(th.ink if th.light else th.text),
-                                    fill_alpha=1.0, line_alpha=1.0)
+                                    fill_alpha=1.0, line_alpha=1.0, detail=True)
         bx = anchor[0] + offset[0] * palm * MOTION
         by = anchor[1] + offset[1] * palm * MOTION
         X, Y = ui.px(x), ui.px(y)

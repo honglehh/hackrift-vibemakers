@@ -126,6 +126,47 @@ class Speech(unittest.TestCase):
         self.assertIn("prebuiltVoiceConfig", json.dumps(calls[1]))
 
 
+class VoiceModels(unittest.TestCase):
+    def setUp(self):
+        gemini._tts_resting.clear()
+
+    def tearDown(self):
+        gemini._tts_resting.clear()
+
+    def test_a_used_up_voice_model_hands_over_to_the_next(self):
+        asked = []
+
+        def opener(req, timeout=None):
+            model = req.full_url.split("models/")[1].split(":")[0]
+            asked.append(model)
+            if model == gemini.TTS_MODEL:
+                raise urllib.error.HTTPError(req.full_url, 429, "quota", None, None)
+            wav = gemini._wav(b"\0\0" * 10)
+            return Resp({"candidates": [{"content": {"parts": [
+                {"inlineData": {"mimeType": "audio/wav", "data": base64.b64encode(wav).decode()}}]}}]})
+
+        with mock.patch.dict("os.environ", {"GEMINI_TTS_MODEL": ""}):
+            self.assertEqual(gemini.speech("k", "Hi", opener=opener, now=0.0)[:4], b"RIFF")
+            self.assertEqual(asked, [gemini.TTS_MODEL, gemini.TTS_BACKUPS[0]])
+            asked.clear()
+            gemini.speech("k", "Hi again", opener=opener, now=10.0)       # the used-up one rests
+            self.assertEqual(asked, [gemini.TTS_BACKUPS[0]])
+            asked.clear()
+            gemini.speech("k", "Later", opener=opener, now=10.0 + gemini.TTS_REST[429])
+            self.assertEqual(asked[0], gemini.TTS_MODEL)                  # ... then is tried again
+
+    def test_a_bad_key_is_not_retried_on_other_models(self):
+        asked = []
+
+        def opener(req, timeout=None):
+            asked.append(req.full_url)
+            raise urllib.error.HTTPError(req.full_url, 403, "no", None, None)
+
+        with self.assertRaises(urllib.error.HTTPError):
+            gemini.speech("k", "Hi", opener=opener, now=0.0)
+        self.assertEqual(len(asked), 1)
+
+
 class BrainButton(unittest.TestCase):
     def setUp(self):
         self.session = friend.FriendSession(friend.OfflineBrain(SIGNS, random.Random(1)), SIGNS, name="Tze",

@@ -24,11 +24,14 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
+import urllib.error
 
 from . import gemini
 
 VOICES = ("Natural", "Mark", "David", "Guy", "Andrew", "James", "George")   # male voices, best first
 RATE = 1.0           # 1.0 = normal speed
+CLOUD_RETRY = 45.0   # seconds of Windows voice after a Gemini voice error, then Gemini is tried again
 PITCH = "+0%"        # pitch shifts make Windows voices sound more synthetic, so none by default
 
 _SCRIPT = r"""
@@ -122,6 +125,7 @@ class Voice:
         self._lock = threading.Lock()
         # natural voice (Gemini): used while a key is set and it keeps working
         self.cloud_key = None
+        self.cloud_retry_at = 0.0     # when to try Gemini again after cloud_error (None = never)
         self.cloud_error = None       # why the natural voice is off for now ("free limit reached" ...)
         self.cloud_speech = gemini.speech
         self._cache: dict = {}        # line -> wav bytes (Replay costs nothing)
@@ -190,11 +194,16 @@ class Voice:
     # -- natural voice
     def use_cloud(self, key: str | None) -> None:
         """Speak with Gemini's natural voice while ``key`` is set (None = Windows voice only)."""
-        self.cloud_key, self.cloud_error = key, None
+        self.cloud_key, self.cloud_error, self.cloud_retry_at = key, None, 0.0
 
     @property
     def natural(self) -> bool:
-        return bool(self.cloud_key) and self.cloud_error is None
+        """Gemini speaks. After an error (every voice model out of quota, offline...) the Windows voice
+        fills in for CLOUD_RETRY seconds, then Gemini is tried again; only a bad key stops it for good."""
+        if not self.cloud_key:
+            return False
+        return self.cloud_error is None or (self.cloud_retry_at is not None
+                                            and time.monotonic() >= self.cloud_retry_at)
 
     @property
     def engine(self) -> str:
@@ -212,11 +221,14 @@ class Voice:
             if wav is None:
                 try:
                     wav = self.cloud_speech(self.cloud_key, line)
+                    self.cloud_error = None
                     self._cache[line] = wav
                     while len(self._cache) > 40:
                         self._cache.pop(next(iter(self._cache)))
                 except Exception as exc:  # noqa: BLE001 - quota, offline ... -> Windows voice
                     self.cloud_error = gemini.error_text(exc)
+                    bad_key = isinstance(exc, urllib.error.HTTPError) and exc.code in (400, 401, 403)
+                    self.cloud_retry_at = None if bad_key else time.monotonic() + CLOUD_RETRY
                     if seq == self._seq and self.enabled:
                         self._send("SAY " + line)
                     continue

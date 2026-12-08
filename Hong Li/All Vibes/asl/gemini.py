@@ -17,6 +17,7 @@ import os
 import struct
 import sys
 import urllib.error
+import time
 import urllib.request
 from pathlib import Path
 
@@ -152,8 +153,48 @@ def _wav(pcm: bytes, rate=24000) -> bytes:
     return head + pcm
 
 
-def speech(key: str, text: str, *, voice=None, style=TTS_STYLE, model=None, opener=None) -> bytes:
-    """``text`` spoken by a natural Gemini voice, as WAV bytes (24 kHz mono)."""
+# Each voice model has its own free quota (a few lines a minute, a few dozen a day), so when the main
+# one is used up the next one speaks: the voice stays natural instead of dropping to the Windows voice.
+TTS_BACKUPS = ("gemini-3.8-flash-lite-tts", "gemini-3.1-flash-tts-preview", "gemini-2.5-flash-preview-tts")
+TTS_REST = {429: 300.0, 503: 30.0, 404: 86400.0, 500: 30.0}   # seconds a model is skipped after an error
+_tts_resting: dict = {}                     # model -> time.monotonic() until which it is skipped
+
+
+def tts_models() -> list:
+    """Voice models to try, in order: GEMINI_TTS_MODEL (or TTS_MODEL), then the backups."""
+    first = os.environ.get("GEMINI_TTS_MODEL") or TTS_MODEL
+    return [first] + [m for m in TTS_BACKUPS if m != first]
+
+
+def speech(key: str, text: str, *, voice=None, style=TTS_STYLE, model=None, opener=None, now=None) -> bytes:
+    """``text`` spoken by a natural Gemini voice, as WAV bytes (24 kHz mono).
+
+    With no ``model`` given, a model that is out of quota (429), busy, missing or too slow is skipped
+    for a while (TTS_REST) and the next voice model in ``tts_models()`` speaks instead."""
+    if model is not None:
+        return _speech(key, text, voice=voice, style=style, model=model, opener=opener)
+    now = time.monotonic() if now is None else now
+    models = [m for m in tts_models() if _tts_resting.get(m, 0.0) <= now] or tts_models()[:1]
+    last = None
+    for m in models:
+        try:
+            wav = _speech(key, text, voice=voice, style=style, model=m, opener=opener)
+            _tts_resting.pop(m, None)
+            return wav
+        except urllib.error.HTTPError as exc:
+            if exc.code in (401, 403):
+                raise                             # the key itself: another model won't help
+            last = exc
+            _tts_resting[m] = now + TTS_REST.get(exc.code, 60.0)
+        except (TimeoutError, OSError, ValueError) as exc:
+            if isinstance(exc, urllib.error.URLError) and not _timed_out(exc):
+                raise                             # offline
+            last = exc
+            _tts_resting[m] = now + 30.0
+    raise last or ValueError("no voice model answered")
+
+
+def _speech(key: str, text: str, *, voice=None, style=TTS_STYLE, model=None, opener=None) -> bytes:
     voice = voice or os.environ.get("GEMINI_VOICE") or TTS_VOICE
     part = {"text": text}
     if style:
@@ -161,7 +202,7 @@ def speech(key: str, text: str, *, voice=None, style=TTS_STYLE, model=None, open
     body = {"contents": [{"role": "user", "parts": [part]}],
             "generationConfig": {"responseModalities": ["AUDIO"],
                                  "speechConfig": {"voiceConfig": {"voice": voice}}}}
-    path = f"models/{model or os.environ.get('GEMINI_TTS_MODEL') or TTS_MODEL}:generateContent"
+    path = f"models/{model}:generateContent"
     try:
         data = _request(path, key, body, opener=opener, timeout=12)
     except urllib.error.HTTPError as exc:

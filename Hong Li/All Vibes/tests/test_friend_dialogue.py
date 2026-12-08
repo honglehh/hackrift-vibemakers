@@ -417,6 +417,39 @@ class Phrases(unittest.TestCase):
         self.assertFalse(f.two_handed)
         np.testing.assert_allclose(f.other[0], friend._rest_features(), atol=1e-6)      # the free hand rests
 
+    def test_a_turning_hand_keeps_its_size_halfway(self):
+        """FINISH / GOOD / BAD flip the hand over: the pose in between really turns (rotation and joint
+        angles are blended), so the drawn hand doesn't squash flat like a cross-fade of two pictures."""
+        from asl.handart import palm_length
+        for word in ("FINISH", "GOOD", "BAD", "BOOK"):
+            lay = friend._layout(friend.SIGN_WORDS[word])
+            self.assertIsNotNone(lay["twist"], word)
+            for k in np.linspace(0.0, 1.0, 9):
+                f = friend._shape_at(lay, float(k)).reshape(21, 3)
+                bones = np.linalg.norm(f[12] - f[9]) / np.linalg.norm(f[9] - f[0])   # finger vs palm, in 3D
+                self.assertAlmostEqual(float(bones), float(np.linalg.norm(lay["start"].reshape(21, 3)[12]
+                                       - lay["start"].reshape(21, 3)[9]) / np.linalg.norm(
+                                       lay["start"].reshape(21, 3)[9] - lay["start"].reshape(21, 3)[0])), 1, word)
+        np.testing.assert_allclose(friend._shape_at(lay, 0.0), lay["start"], atol=1e-5)
+        np.testing.assert_allclose(friend._shape_at(lay, 1.0), lay["end"], atol=1e-5)
+
+    def test_the_flat_hand_holds_its_thumb_alongside(self):
+        f = friend.hand_pose(("OPEN-B", "out")).reshape(21, 3)
+        gap = np.linalg.norm(f[4, :2] - f[5, :2]) / np.linalg.norm(f[9, :2] - f[0, :2])
+        self.assertLess(gap, 0.45)                                  # thumb tip by the index knuckle, not splayed
+
+    def test_detailed_hands_show_nails_from_the_back_and_lines_on_the_palm(self):
+        from asl import handart
+        seen = {"nail": 0, "lines": 0}
+        with mock.patch.object(handart, "_nail", lambda *a: seen.__setitem__("nail", seen["nail"] + 1)),                 mock.patch.object(handart, "_palm_lines", lambda *a: seen.__setitem__("lines", seen["lines"] + 1)):
+            handart.render_hand(friend.hand_pose(("OPEN-B", "in")), 90, detail=True)
+            self.assertEqual(seen, {"nail": 4, "lines": 0})          # back of the hand toward you
+            handart.render_hand(friend.hand_pose(("OPEN-B", "out")), 90, detail=True)
+            self.assertEqual(seen["lines"], 1)                        # palm toward you
+            seen.update(nail=0, lines=0)
+            handart.render_hand(friend.hand_pose(("OPEN-B", "in")), 90)   # Learn's overlay: plain
+            self.assertEqual(seen, {"nail": 0, "lines": 0})
+
     def test_signs_with_a_base_hand_hold_it_still_where_the_other_hand_lands(self):
         for sid, (shape, orient, base_lm, dom_lm, carried) in friend.BASE.items():
             word = sid.replace("-", " ")
@@ -424,7 +457,7 @@ class Phrases(unittest.TestCase):
             turn = friend.Turn("", "sign", word)
             a = friend.animate(turn, friend.RAISE + friend.SIGN_LEAD + 0.2, SIGNS)
             b = friend.animate(turn, friend.RAISE + friend.SIGN_LEAD + 0.9, SIGNS)
-            np.testing.assert_allclose(a.other[0], handshape_features(shape, orient), atol=1e-6)
+            np.testing.assert_allclose(a.other[0], friend.hand_pose((shape, orient)), atol=1e-6)
             self.assertEqual(a.other[2], b.other[2], sid)                    # the base itself stays put
             if not carried:
                 self.assertEqual(a.other[1], (0.0, 0.0), sid)

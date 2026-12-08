@@ -65,6 +65,21 @@ class Speaking(unittest.TestCase):
         v.stop()
         self.assertEqual(proc.lines(), ["SAY Hello there", "STOP"])
 
+    def test_natural_voice_comes_back_after_a_quota_error(self):
+        import urllib.error
+        from asl import voice as voice_mod
+        v, proc = fake_voice()
+        v.use_cloud("k")
+        self.assertTrue(v.natural)
+        v.cloud_error, v.cloud_retry_at = "Gemini error 429", 100.0       # every voice model used up
+        with mock.patch.object(voice_mod.time, "monotonic", return_value=50.0):
+            self.assertFalse(v.natural)                                   # Windows voice for now
+        with mock.patch.object(voice_mod.time, "monotonic", return_value=101.0):
+            self.assertTrue(v.natural)                                    # ... then Gemini again
+        v.cloud_retry_at = None                                           # a bad key: stays off
+        with mock.patch.object(voice_mod.time, "monotonic", return_value=1e9):
+            self.assertFalse(v.natural)
+
     def test_without_a_process_nothing_happens(self):
         v = Voice(start=False)
         self.assertFalse(v.say("hi"))
