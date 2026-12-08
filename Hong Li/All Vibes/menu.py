@@ -3,7 +3,7 @@
     python main.py            (or python menu.py)
 
 Screens
-  MAIN         Learn | Play Multiplayer | Chat with your AI twin | Settings | Quit, your name
+  MAIN         Learn | Play Multiplayer | Chat with your Digital Friend | Settings | Quit, your name
   MULTIPLAYER  Host a game | Join a game | Just me + bots (offline)
   HOST         room name, match type, bots -> starts a server on this PC, shows its ROOM CODE
                (offline: match type, bots + difficulty -> a match against bots, no network)
@@ -119,9 +119,9 @@ class Menu:
                          tooltip="Practise letters, words and word signs with hints")
             self._button("multi", "Play Multiplayer", (x, 390, w, 70), ("screen", "multi"),
                          color=th.accent2, scale=0.8, tooltip="Host or join a game on your Wi-Fi")
-            self._button("twin", "Chat with your AI twin", (x, 480, w, 70), ("twin",),
+            self._button("friend", "Chat with your Digital Friend", (x, 480, w, 70), ("friend",),
                          color=th.good, scale=0.8,
-                         tooltip="One-on-one: your twin signs words to you, you sign them back")
+                         tooltip="One-on-one: your friend signs words to you, you sign them back")
             self.ui.add(ui.UITextInput("name", config.PLAYER_NAME, (x, 588, w, 46),
                                        placeholder="your name", max_len=16, label="YOUR NAME",
                                        on_submit=lambda b: self._save_name()))
@@ -261,9 +261,9 @@ class Menu:
             self.show("host")
         elif kind == "host":
             self.play_offline() if self.offline else self.host_game()
-        elif kind == "twin":
+        elif kind == "friend":
             self._save_name()
-            self.launch_twin()
+            self.launch_friend()
         elif kind == "join":
             self.join(action[1], action[2])
         elif kind == "join_code":
@@ -314,15 +314,15 @@ class Menu:
                              word_style=config.WORD_STYLE)
         self.play(client, mode="solo")
 
-    def launch_twin(self):
-        """Chat with your AI twin (twin.py), inside the menu window, then come back."""
-        self.draw_busy("Waking up your AI twin...")
+    def launch_friend(self):
+        """Chat with your Digital Friend (friend.py), inside the menu window, then come back."""
+        self.draw_busy("Waking up your Digital Friend...")
         try:
-            import twin
-            twin.run(name=self.name, camera_index=self.camera_index, theme=self.theme.name,
+            import friend
+            friend.run(name=self.name, camera_index=self.camera_index, theme=self.theme.name,
                      window=WINDOW, close_window=False)
         except Exception as exc:  # noqa: BLE001 - show it and stay in the menu
-            self.say(f"AI twin error: {exc}", self.theme.bad, 8)
+            self.say(f"Digital Friend error: {exc}", self.theme.bad, 8)
         self.open()
         self.show(self.screen)
 

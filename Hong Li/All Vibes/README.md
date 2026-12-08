@@ -20,16 +20,11 @@ python -m venv .venv
   - **Host a game** runs the server on your computer. Name the room, pick the match type, and choose how many bots fill empty seats and how good they are. You get a **room code**.
   - **Join a game:** type the host's room code (for example `R2M0-256A`).
   - **Just me + bots (offline):** the same setup screen as Host, but nothing goes on the network. Pick the match type, 1–9 bots and their difficulty, then **Start match**.
-- **Chat with your AI twin** is a short, friendly chat in sign language. A line-art twin (curly hair, glasses) signs a short phrase to you with two floating hands, for example HOW YOU ("How are you?"), and you sign ONE simple word back on your camera (GOOD). The screen always tells you which word to answer with. You can also type to it.
+- **Chat with your Digital Friend** is a short, friendly chat in sign language. A line-art friend (curly hair, glasses) signs a short phrase to you with two floating hands, for example HOW YOU ("How are you?"), and you sign ONE simple word back on your camera (GOOD). The screen always tells you which word to answer with. You can also type to it.
   - Answers are a whole word sign or fingerspelled letter by letter, depending on Settings > **Words**.
   - Works out of the box with built-in scripted chat (hello, how are you, hungry, happy, school, friends...).
-  - **For real conversations, plug in an AI** (each player needs their own key):
-    - **Gemini:** get a key at https://aistudio.google.com/apikey, then either set the `GEMINI_API_KEY` environment variable or put the key on one line in a file called `.twin_gemini_key` next to `main.py`. The model is `gemini-flash-latest`; use `TWIN_GEMINI_MODEL` to pick another.
-    - **Claude:** `ANTHROPIC_API_KEY`, or the key in `.twin_api_key`.
-    - If both exist Gemini wins. Force one with `TWIN_PROVIDER=gemini`, `claude` or `offline`.
-    - Both key files are git-ignored. If the AI is unreachable the twin falls back to the scripted chat, so it never breaks.
-    - Another AI? Subclass `twin.LLMBrain` and write `ask()` (about 15 lines, see `GeminiBrain`).
-  - **Your own look:** drop a transparent PNG called `twin_avatar.png` next to `main.py` and it replaces the drawn character (it just bobs gently). A prompt for Gemini / any image AI: *"Simple flat line-art character, front view, head and shoulders, curly dark hair, round glasses, light stubble, grey t-shirt, thick navy outline, white fill, plain transparent background, hands NOT visible, PNG."*
+  - Optional: for free-form AI chat, Claude can be plugged in (`ANTHROPIC_API_KEY`, or the key on one line in a git-ignored `.friend_api_key` file next to `main.py`). Without a key it just uses the scripted chat.
+  - **Your own look:** drop a transparent PNG called `friend_avatar.png` next to `main.py` and it replaces the drawn character (it just bobs gently). A prompt for an image AI: *"Simple flat line-art character, front view, head and shoulders, curly dark hair, round glasses, light stubble, grey t-shirt, thick navy outline, white fill, plain transparent background, hands NOT visible, PNG."*
 - **Settings** has these options:
   - **Edit Layout** for the in-game screen;
   - **Words**: how words are played (see below);
@@ -305,8 +300,8 @@ You can also run everything from the command line:
 # offline practice against local bots, no server needed
 .\.venv\Scripts\python main.py --mode solo --bots 3 --difficulty hard
 .\.venv\Scripts\python main.py --mode solo --match sprint --minutes 2
-# chat with your AI twin
-.\.venv\Scripts\python main.py --mode twin --name Ana
+# chat with your Digital Friend
+.\.venv\Scripts\python main.py --mode friend --name Ana
 ```
 
 - The server listens on `ws://0.0.0.0:8765` and prints its room code. Press **Start Match** (or **S**) in any client to begin. A 3 s countdown follows.
@@ -403,10 +398,10 @@ The suite needs no camera. It covers:
 ## Project layout
 
 ```
-main.py            launcher: Sign Off menu (default) | --mode solo | twin | battle | classic
-menu.py            main menu: Learn, Multiplayer (Host/Join/offline bots), AI twin, Settings
-twin.py            AI twin chat mode: scripted / Gemini / Claude brain, two signing hands
-twin_avatar.py     the twin's moving line-art face and body
+main.py            launcher: Sign Off menu (default) | --mode solo | friend | battle | classic
+menu.py            main menu: Learn, Multiplayer (Host/Join/offline bots), Digital Friend, Settings
+friend.py          Digital Friend chat mode: scripted (or optional Claude) brain, two signing hands
+friend_avatar.py   the friend's moving line-art face and body
 server.py          WebSocket Battle Royale server (rules in the Room class, bots)
 network_client.py  threaded WebSocket client (overwrite buffers, JPEG thumbnails)
 multiplayer_ui.py  Battle HUD, spelling logic, offline LocalClient

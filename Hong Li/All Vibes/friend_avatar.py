@@ -1,12 +1,12 @@
-"""The twin's face and body: simple moving line art, drawn with OpenCV (no image files needed).
+"""The friend's face and body: simple moving line art, drawn with OpenCV (no image files needed).
 
 The character is a curly-haired person with glasses and a little stubble. It breathes, blinks,
 tilts its head, talks while it signs, looks up while it "thinks", and sticks its tongue out when
 you get a word right. ``mood_look`` turns the conversation state into one frame of that, and
 ``draw_avatar`` draws it.
 
-Want your own art? Drop a transparent PNG called ``twin_avatar.png`` next to ``main.py`` and it is
-used instead (it just bobs gently - see README for a ready-made Gemini prompt for it).
+Want your own art? Drop a transparent PNG called ``friend_avatar.png`` next to ``main.py`` and it is
+used instead (it just bobs gently - see README).
 """
 from __future__ import annotations
 
@@ -19,7 +19,7 @@ import numpy as np
 import config
 import ui_toolkit as ui
 
-CUSTOM_FILE = config.ROOT / "twin_avatar.png"
+CUSTOM_FILE = config.ROOT / "friend_avatar.png"
 FIGURE_SCALE = 1.16            # the character is drawn at 1.0 then enlarged to fill the card
 MOODS = ("idle", "talk", "think", "listen", "happy")
 
@@ -240,7 +240,7 @@ _custom_cache: dict = {}
 
 
 def load_custom():
-    """The optional ``twin_avatar.png`` (RGBA) or None."""
+    """The optional ``friend_avatar.png`` (RGBA) or None."""
     try:
         key = (str(CUSTOM_FILE), CUSTOM_FILE.stat().st_mtime)
     except OSError:
@@ -264,7 +264,7 @@ def _rounded_mask(w, h, r):
 
 
 def draw_avatar(canvas: np.ndarray, rect, look: Look, *, ink, fill, accent, radius=22, custom=None) -> None:
-    """Draw the twin inside ``rect`` (logical px, x y w h) of ``canvas`` (BGR, HiDPI-aware via ui.px).
+    """Draw the friend inside ``rect`` (logical px, x y w h) of ``canvas`` (BGR, HiDPI-aware via ui.px).
     ``ink`` / ``fill`` / ``accent`` are colours in any ui_toolkit format. Nothing is drawn outside the
     card's rounded corners."""
     x, y, w, h = rect

@@ -10,6 +10,5 @@ models/blaze_face_short_range.tflite
 data/calibration.csv
 user_settings.json
 
-# AI twin: your Anthropic / Gemini API keys (never commit these)
-.twin_api_key
-.twin_gemini_key
+# Digital Friend: your Anthropic API key (never commit this)
+.friend_api_key

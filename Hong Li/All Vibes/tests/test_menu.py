@@ -140,12 +140,12 @@ class MenuScreens(unittest.TestCase):
 
     def test_main_screen_buttons_in_order(self):
         ids = [w.id for w in self.m.ui.widgets]
-        for wid in ("learn", "multi", "twin", "settings", "quit", "name"):
+        for wid in ("learn", "multi", "friend", "settings", "quit", "name"):
             self.assertIn(wid, ids)
         self.assertNotIn("solo", ids)                            # Solo is part of Multiplayer now
         y = {w.id: w.rect[1] for w in self.m.ui.widgets}
         self.assertLess(y["learn"], y["multi"])
-        self.assertLess(y["multi"], y["twin"])
+        self.assertLess(y["multi"], y["friend"])
 
     def test_navigation_and_steppers(self):
         self.m.run_action(("screen", "multi"))
@@ -308,10 +308,10 @@ class MenuScreens(unittest.TestCase):
             hg.assert_called_once()
             po.assert_not_called()
 
-    def test_ai_twin_button_launches_the_twin(self):
-        import twin
-        with mock.patch.object(twin, "run") as run:
-            self.m.run_action(("twin",))
+    def test_ai_friend_button_launches_the_friend(self):
+        import friend
+        with mock.patch.object(friend, "run") as run:
+            self.m.run_action(("friend",))
             run.assert_called_once()
             self.assertEqual(run.call_args.kwargs["window"], menu.WINDOW)
             self.assertFalse(run.call_args.kwargs["close_window"])

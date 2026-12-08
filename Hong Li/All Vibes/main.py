@@ -1,10 +1,10 @@
 """Sign Off launcher.
 
-    python main.py                                        the main menu (Learn / Multiplayer / AI twin)
+    python main.py                                        the main menu (Learn / Multiplayer / Digital Friend)
     python main.py --mode solo [--bots 3]                 offline: local room, optional bots
     python main.py --mode solo --match sprint --minutes 2 offline sprint (most words in 2 min)
     python main.py --mode battle --name Ana [--server ROOMCODE or ws://host:8765]
-    python main.py --mode twin                            chat with your AI twin (twin.py)
+    python main.py --mode friend                          chat with your Digital Friend (friend.py)
     python main.py --mode classic                         the original pygame trainer (game.py)
 
 Start a server for battle mode first:  python server.py --bots 5
@@ -21,7 +21,7 @@ import ui_toolkit as ui
 
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--mode", choices=["menu", "solo", "battle", "twin", "classic"], default="menu")
+    ap.add_argument("--mode", choices=["menu", "solo", "battle", "friend", "classic"], default="menu")
     ap.add_argument("--name", default=None, help="defaults to the name saved in the menu")
     ap.add_argument("--server", default="ws://localhost:8765", help="room code or ws://host:port")
     ap.add_argument("--bots", type=int, default=3, choices=range(0, 10), metavar="0-9",
@@ -46,9 +46,9 @@ def main(argv=None):
         return
 
     name = args.name or config.PLAYER_NAME
-    if args.mode == "twin":
-        import twin
-        twin.run(name=name, camera_index=args.camera, theme=args.theme)
+    if args.mode == "friend":
+        import friend
+        friend.run(name=name, camera_index=args.camera, theme=args.theme)
         return
     if args.mode == "classic":
         import game
