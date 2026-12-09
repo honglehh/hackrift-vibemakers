@@ -465,16 +465,31 @@ class Phrases(unittest.TestCase):
                 self.assertEqual(a.other[1], a.offset, sid)                  # HELP: both rise together
             self.assertTrue(a.two_handed, sid)
 
+    def test_you_comes_toward_you_and_me_points_at_the_chest(self):
+        """A front view can't show depth, so YOU's hand grows as it pushes toward the viewer (and ME's
+        shrinks a little into the chest); other signs keep their size."""
+        def near(word, frac):
+            turn = friend.Turn("", "sign", word)
+            return friend.animate(turn, frac * friend.animation_length(turn), SIGNS, loop=False).near
+        self.assertAlmostEqual(near("YOU", 0.3), 1.0, delta=0.05)
+        self.assertGreater(near("YOU", 0.8), 1.2)
+        self.assertLess(near("ME", 0.8), 1.0)
+        self.assertEqual(near("PLEASE", 0.8), 1.0)
+        me = friend.hand_pose(friend.DISPLAY["ME"]).reshape(21, 3)
+        point = me[8, :2] - me[5, :2]
+        self.assertGreater(abs(point[0]), abs(point[1]))          # the index points across, at the chest
+
     def test_the_hand_touches_the_body_where_the_sign_is_made(self):
         """The contact landmark (thumb for MOTHER/FATHER, fingertips for THANK YOU...) sits on the spot."""
         for sid, spot in (("MOTHER", "chin"), ("FATHER", "forehead"), ("EAT", "mouth"), ("THANK-YOU", "chin"),
-                          ("HELLO", "temple"), ("DEAF", "ear")):
+                          ("HELLO", "salute"), ("DEAF", "ear"), ("YOU", "point")):
             word = sid.replace("-", " ")
             f = friend.animate(friend.Turn("", "sign", word), friend.RAISE + 0.1, SIGNS)   # before it moves
             tip = np.array(f.anchor) + friend._landmark_vec(f.features, friend.CONTACT[sid])
             tip += np.array(f.offset) * friend.PALM * friend.MOTION
             np.testing.assert_allclose(tip, friend.BODY[spot], atol=1.0, err_msg=sid)
         self.assertLess(friend.BODY["forehead"][1], friend.BODY["eyes"][1])
+        self.assertGreater(friend.BODY["salute"][0], friend.BODY["temple"][0])   # beside the head, not over the face
         self.assertLess(friend.BODY["mouth"][1], friend.BODY["chin"][1])
         self.assertLess(friend.BODY["chin"][1], friend.BODY["chest"][1])
 

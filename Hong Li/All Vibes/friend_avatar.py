@@ -270,9 +270,10 @@ def body_points(scale: float = FIGURE_SCALE, top: float = 0.0) -> dict:
     hy = top + 132                      # head centre
     sh = hy + 94                        # shoulder line
     pts = {
-        "forehead": (6, hy - 42), "temple": (44, hy - 30), "eyes": (0, hy - 4), "eye": (30, hy - 2), "ear": (60, hy + 8),
+        "forehead": (6, hy - 42), "temple": (44, hy - 30), "salute": (60, hy - 14), "eyes": (0, hy - 4), "eye": (30, hy - 2), "ear": (60, hy + 8),
         "cheek": (36, hy + 24), "mouth": (0, hy + 48), "mouth_side": (18, hy + 46), "chin": (0, hy + 68),
         "spell": (118, hy + 50),        # beside the chin, in front of the shoulder: fingerspelling
+        "point": (58, sh - 6),          # a finger aimed at you (YOU), chest high
         "chest": (8, sh + 40), "cross": (-44, sh + 40), "space": (70, sh + 46), "base": (-6, sh + 118),
         "pair": (34, sh + 96),          # two hands that meet in front of the chest
         "front": (74, sh + 110),        # two hands held apart in front of the body (WANT, PLAY, WHAT)

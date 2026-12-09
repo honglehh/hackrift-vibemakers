@@ -275,10 +275,16 @@ class Menu:
         import game
         self.draw_busy("Opening Learn mode...")
         game.S = ui.render_scale()                 # same pixel density as the menu
-        cv2.setMouseCallback(WINDOW, lambda *a: None)   # Learn mode is keyboard-only
+        cv2.setMouseCallback(WINDOW, lambda *a: None)
         session = None
         try:
             session = game.LearnSession(self.camera_index, dev=dev)
+
+            def on_mouse(event, x, y, flags, param):  # canvas pixels -> Learn's layout pixels
+                kind = {cv2.EVENT_LBUTTONDOWN: "down", cv2.EVENT_MOUSEMOVE: "move"}.get(event)
+                if kind:
+                    session.mouse(kind, x / game.S, y / game.S)
+            cv2.setMouseCallback(WINDOW, on_mouse)
             session.locate = lambda: (startasl.find_window(WINDOW), cv2.getWindowImageRect(WINDOW))
             while session.running:
                 frame = game.surface_to_bgr(session.frame(time.perf_counter()))

@@ -44,14 +44,14 @@ PLACE_XY = {"forehead": BODY["forehead"], "face": BODY["spell"], "chin": BODY["c
             "chest": BODY["chest"], "space": BODY["space"],
             "rest": (BODY["shoulder"][0] + 6.0, BODY["shoulder"][1] + UPPER_ARM + FOREARM_LEN - 8.0)}
 # Finer spots for signs whose description names a body part (overrides the coarse place).
-SPOT = {"HELLO": "temple", "KNOW": "temple", "UNDERSTAND": "temple", "FATHER": "forehead", "WHY": "forehead",
+SPOT = {"HELLO": "salute", "YOU": "point", "KNOW": "temple", "UNDERSTAND": "temple", "FATHER": "forehead", "WHY": "forehead",
         "EAT": "mouth", "WHO": "mouth", "HOME": "mouth_side", "DRINK": "chin", "DEAF": "ear",
         "SLEEP": "eyes", "SAD": "eye", "LOVE": "cross", "MORE": "pair", "FRIEND": "pair", "BOOK": "pair",
         "HOW": "pair", "FAMILY": "pair", "WANT": "front", "PLAY": "front", "WHAT": "front"}
 # Which landmark touches the spot (MediaPipe numbering: 4 thumb tip, 8 index tip, 12 middle tip,
 # 9 palm centre). Signs not listed hold the palm centre at the spot.
 CONTACT = {"MOTHER": 4, "FATHER": 4, "FINE": 4, "THANK-YOU": 12, "GOOD": 12, "BAD": 12, "KNOW": 12,
-           "WHY": 12, "EAT": 8, "HOME": 8, "HELLO": 8, "WATER": 8, "WHO": 8, "DEAF": 8, "ME": 8, "DRINK": 4,
+           "WHY": 12, "EAT": 8, "HOME": 8, "HELLO": 5, "YOU": 8, "WATER": 8, "WHO": 8, "DEAF": 8, "ME": 8, "DRINK": 4,
            "UNDERSTAND": 5, "MORE": 12, "FRIEND": 8, "BOOK": 20, "HOW": 6}
 # Two-handed signs where the other hand is a still base, not a mirror image:
 # sign_id -> (base shape, base orientation, base landmark touched, signing-hand landmark that touches
@@ -61,7 +61,16 @@ BASE = {"HELP": ("OPEN-B", "up", 9, None, True), "SCHOOL": ("OPEN-B", "up", 9, N
         "WORK": ("S", "down", 0, None, False), "NAME": ("H", "across", 7, None, False),
         "WHEN": ("1", "out", 8, 8, False)}
 # How the signing hand is shown when the stored start shape reads badly from the front.
-DISPLAY = {"STOP": ("OPEN-B", "across"), "WHEN": ("1", "across")}
+DISPLAY = {"STOP": ("OPEN-B", "across"), "WHEN": ("1", "across"),
+           "YOU": ("1", "at-you"), "ME": ("1", "at-me")}
+# Orientations only the friend uses (the recogniser's ORIENT is left alone).
+FRIEND_ORIENT = {
+    "at-you": [("x", 55), ("z", -22)],               # index tipped toward you (and pushed forward: PUSH)
+    "at-me": [("y", 180), ("z", -60), ("x", 25)],    # index pointing across at its own chest
+}
+# Signs whose hand moves toward you (+) or into the body (-): the hand is drawn this much bigger /
+# smaller at the end, as a nearer / further hand looks - the depth a front view can't otherwise show.
+PUSH = {"YOU": 0.28, "ME": -0.1, "GO": 0.12}
 # Signs whose hand turns as it moves, as a signer really makes them: (start, end) shapes.
 TURNS = {"GO": (("1", "in"), ("1", "forward")),       # index fingers up, then arc forward to point away
          "COME": (("1", "forward"), ("1", "in"))}    # index fingers pointing out, then beckon back up
@@ -91,6 +100,7 @@ class HandFrame:
     other: tuple | None = None    # the free hand: (features, offset, anchor) - always set by animate()
     moving: bool = False          # the hand is travelling along its sign path right now
     trail: tuple = ()             # recent palm positions (newest first) for the motion trail
+    near: float = 1.0             # drawn size of the signing hand: > 1 when it comes toward you (PUSH)
 
 
 # ---- timing (seconds). Slow and distinct on purpose; change TEMPO to speed everything up/down.
@@ -169,7 +179,7 @@ def _friend_shape(name: str) -> HandPose:
 
 def _orient_matrix(orient: str) -> np.ndarray:
     R = np.eye(3)
-    for axis, deg in ORIENT[orient]:
+    for axis, deg in FRIEND_ORIENT.get(orient) or ORIENT[orient]:
         R = _axis_rot(axis, deg) @ R
     return R
 
@@ -390,7 +400,9 @@ def _item_frame(mode: str, word: str, t: float, signs: dict) -> HandFrame:
         other = (feats, (-off[0], off[1]), (-ax, ay))
     else:
         other = _free_rest()
-    return HandFrame(feats, off, "", 0, 0.0, 0, place, (ax, ay), lay["two"], other, moving=0.0 < raw < 1.0)
+    near = 1.0 + PUSH.get(ws.sign_id, 0.0) * _smooth(min(1.0, max(0.0, raw) * 1.6))
+    return HandFrame(feats, off, "", 0, 0.0, 0, place, (ax, ay), lay["two"], other, moving=0.0 < raw < 1.0,
+                     near=near)
 
 
 def _blend(a: HandFrame, b: HandFrame, k: float, item: int) -> HandFrame:
@@ -403,7 +415,7 @@ def _blend(a: HandFrame, b: HandFrame, k: float, item: int) -> HandFrame:
                      (_lerp(a.offset[0], b.offset[0], k), _lerp(a.offset[1], b.offset[1], k)), "", 0, 0.0, item,
                      b.place if k > 0.5 else a.place,
                      (_lerp(a.anchor[0], b.anchor[0], k), _lerp(a.anchor[1], b.anchor[1], k)),
-                     a.two_handed or b.two_handed, other)
+                     a.two_handed or b.two_handed, other, near=_lerp(a.near, b.near, k))
 
 
 def _state(items: list, t: float, signs: dict) -> HandFrame:

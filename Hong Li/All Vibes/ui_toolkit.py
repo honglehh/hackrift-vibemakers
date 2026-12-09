@@ -58,6 +58,31 @@ def render_scale() -> float:
     return _SCALE
 
 
+def arrow_cursor(window_name: str) -> bool:
+    """Show the normal arrow over an OpenCV window instead of HighGUI's crosshair (Windows only).
+    The cursor belongs to the window class, so this covers every HighGUI window in the process."""
+    import sys
+    if sys.platform != "win32":
+        return False
+    try:
+        import ctypes
+        user32 = ctypes.windll.user32
+        user32.FindWindowW.restype = ctypes.c_void_p
+        user32.FindWindowExW.restype = ctypes.c_void_p
+        user32.LoadCursorW.restype = ctypes.c_void_p
+        user32.SetClassLongPtrW.argtypes = (ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p)
+        main = user32.FindWindowW(None, window_name)
+        if not main:
+            return False
+        arrow = user32.LoadCursorW(None, ctypes.c_void_p(32512))           # IDC_ARROW
+        for hwnd in (main, user32.FindWindowExW(ctypes.c_void_p(main), None, "HighGUI class", None)):
+            if hwnd:
+                user32.SetClassLongPtrW(hwnd, -12, arrow)                   # GCLP_HCURSOR
+        return True
+    except Exception:                                                      # noqa: BLE001 - cosmetic
+        return False
+
+
 def px(v: float) -> int:
     """Logical length -> canvas pixels."""
     return int(round(v * _SCALE))
@@ -1473,6 +1498,7 @@ class UIManager:
         def cb(event, x, y, flags, param):
             self.handle_mouse(event, int(x / _SCALE), int(y / _SCALE), flags, param)
         cv2.setMouseCallback(window_name, cb)
+        arrow_cursor(window_name)
 
     def handle_key(self, key: int) -> bool:
         """Send a key (cv2.waitKeyEx code) to the focused text input. True = consumed."""

@@ -64,13 +64,17 @@ WORD_STYLE = "spell"
 FRIEND_VOICE = True           # the Digital Friend reads its chat lines aloud (Voice button)
 FRIEND_BRAIN = "auto"         # the Digital Friend's brain: "scripted", "gemini" or "auto" (Brain button)
 FRIEND_FREE = True            # with Gemini: sign anything freely and the AI guesses (Signing button)
+WORD_TRAINED = True           # word signs: use the trained templates + thresholds (asl/word_templates.npz)
+LEARN_WORDS: list = []        # Learn: the words you picked to practise (P); empty = every word
 
 
 def _load_user_settings():
     import json
-    global REVERSE_STROKES, PLAYER_NAME, WORD_STYLE, FRIEND_VOICE, FRIEND_BRAIN, FRIEND_FREE
+    global REVERSE_STROKES, PLAYER_NAME, WORD_STYLE, FRIEND_VOICE, FRIEND_BRAIN, FRIEND_FREE, LEARN_WORDS
     try:
         data = json.loads(SETTINGS_PATH.read_text())
+        words = data.get("learn_words", [])
+        LEARN_WORDS = [str(w) for w in words][:200] if isinstance(words, list) else []
         style = data.get("word_style", WORD_STYLE)
         WORD_STYLE = style if style in WORD_STYLES else WORD_STYLE
         REVERSE_STROKES = bool(data.get("reverse_strokes", REVERSE_STROKES))
@@ -89,7 +93,8 @@ def save_user_settings():
                                          "word_style": WORD_STYLE,
                                          "player_name": PLAYER_NAME,
                                          "friend_voice": FRIEND_VOICE, "friend_brain": FRIEND_BRAIN,
-                                         "friend_free": FRIEND_FREE}, indent=2))
+                                         "friend_free": FRIEND_FREE,
+                                         "learn_words": list(LEARN_WORDS)}, indent=2))
 
 # ---- Recognition: strict rejection ------------------------------------------
 CONFIDENCE_THRESHOLD = 0.7   # top-1 probability must be >= this ...

@@ -134,7 +134,7 @@ class Recogniser(_NoMirror):
             frames.append(W.WordSignRecognizer.measure(raw, f, "Right", t))
         clip = [{**fr, "f": list(fr["f"])} for fr in frames]
         rec = W.WordSignRecognizer({"SORRY": [clip]})
-        self.assertEqual([t.source for t in rec.templates["SORRY"]], ["built-in", "yours"])
+        self.assertEqual([t.source for t in rec.templates["SORRY"] if t.source != "trained"], ["built-in", "yours"])
         for t, raw, f in perform(W.BY_ID["SORRY"], rng):
             rec.update(raw, f, "Right", t=t)
         yours = rec.templates["SORRY"][1]
@@ -316,7 +316,9 @@ class LearnMode(unittest.TestCase):
         w.words.has_yours.return_value = False
         w.words.detect.return_value = W.WordSignResult("GOOD", 0.8)
         self.assertEqual(w._match_whole("GOOD").letter, "GOOD")
-        w.words.detect.assert_called_once_with("GOOD", self.game.VisionWorker.WHOLE_MATCH)
+        need = self.game.VisionWorker.whole_need("GOOD")
+        self.assertGreaterEqual(need, self.game.VisionWorker.WHOLE_MATCH)
+        w.words.detect.assert_called_once_with("GOOD", need)
         w.words.reset_mock()
         w.words.has_yours.return_value = True                  # your recordings are tried first
         w.words.detect.side_effect = [W.WordSignResult("GOOD", 0.9), None]
@@ -381,7 +383,7 @@ def guided_frames(sign, rng, place=None, path=None, fps=30):
     n = int(W.builtin_template(sign).duration * fps)
     pth = W._resample_path(sign.path if path is None else path, n)
     pth = (pth - pth[0]) * 0.21 * FH
-    contact = G.CONTACT.get(sign.sign_id, 9)
+    contact = G.contact_point(sign.sign_id)
     out = [_Hand(W.pose_points(*sign.start), contact, aim + rng.normal(0, 2, 2))
            for _ in range(int(0.5 * fps))]
     for i in range(n):
@@ -437,6 +439,15 @@ class Guided(unittest.TestCase):
         self.assertGreaterEqual(st.progress, G.ARM_SHARE)
         # without a face the place isn't checked, but the sign still works
         self.assertEqual(G.SignGuide("FATHER").update(frames[0], None, 0, False).place_ok, None)
+
+    def test_salute_at_the_side_of_the_head_counts(self):
+        g = G.SignGuide("HELLO")
+        for u, v in ((1.0, -0.2), (-1.2, 0.1), (0.6, -1.3)):          # temple, beside the eye, above
+            self.assertTrue(g._place_ok(FACE.at(u, v), FACE), (u, v))
+        for u, v in ((0.0, 1.5), (2.2, -0.5)):                         # at the chin, far off to the side
+            self.assertFalse(g._place_ok(FACE.at(u, v), FACE), (u, v))
+        ring = g.update(guided_frames(W.BY_ID["HELLO"], np.random.default_rng(1))[0], FACE, 0, False)
+        self.assertGreaterEqual(ring.aim_radius, 0.9 * FACE.height)   # the ring covers the head
 
     def test_loose_shape_check(self):
         self.assertTrue(G.shape_ok(W.handshape_features("5", "side"), W.handshape_features("5", "out")))

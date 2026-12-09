@@ -1308,12 +1308,13 @@ class FriendScreen:
     HAND_INK = (90, 42, 30)                                    # navy, BGR
     PINK = "#E8688A"
 
-    def _hand(self, canvas, features, rect, anchor, offset, palm, *, letter="", mirror=False):
+    def _hand(self, canvas, features, rect, anchor, offset, palm, *, letter="", mirror=False, near=1.0):
         """One hand and its arm: ``anchor`` = wrist rest position (logical px), ``offset`` in hand-lengths.
-        The arm runs from the friend's shoulder; hands below the card are simply cut off (arms down)."""
+        The arm runs from the friend's shoulder; hands below the card are simply cut off (arms down).
+        ``near``: the hand is drawn that much bigger (coming toward you) - it moves, the path doesn't."""
         x, y, w, h = rect
         th = self.theme
-        sprite, wrist = render_hand(features, ui.px(palm), mirror=mirror, letter=letter,
+        sprite, wrist = render_hand(features, ui.px(palm * near), mirror=mirror, letter=letter,
                                     fill=ui.parse_color(th.panel), ink=ui.parse_color(th.ink if th.light else th.text),
                                     fill_alpha=1.0, line_alpha=1.0, detail=True)
         bx = anchor[0] + offset[0] * palm * MOTION
@@ -1435,7 +1436,7 @@ class FriendScreen:
         self._hand(canvas, frame.other[0], rect, (cx + fx, y + fy + bob), frame.other[1], PALM, mirror=True)
         ax, ay = frame.anchor
         self._hand(canvas, frame.features, rect, (cx + ax, y + ay + bob), frame.offset, PALM,
-                   letter=frame.letter)
+                   letter=frame.letter, near=frame.near)
         if frame.trail:
             self._draw_trail(canvas, rect, frame, bob)
         self._draw_banner(canvas, rect, frame, now)

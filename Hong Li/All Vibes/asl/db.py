@@ -73,9 +73,19 @@ def load_signs(conn) -> dict[str, Sign]:
 
 
 def random_prompt(conn, difficulty: int | None = None, prompt_type: str | None = None,
-                  exclude_id: int | None = None, style: str = "spell") -> Prompt:
+                  exclude_id: int | None = None, style: str = "spell", only=None) -> Prompt:
     """A random prompt. ``style`` says how words are played: "spell" (any word,
-    fingerspelled), "sign" or "both" (only words that have an ASL sign)."""
+    fingerspelled), "sign" or "both" (only words that have an ASL sign).
+    ``only``: the words you picked to practise (prompt texts); None or empty = any."""
+    only = sorted(set(only or ()))
+    if only:
+        rows = playable_words(conn, style, only)
+        if not rows:
+            return random_prompt(conn, difficulty, prompt_type, exclude_id, style)
+        if exclude_id is not None and len(rows) > 1:
+            rows = [r for r in rows if r["prompt_id"] != exclude_id]
+        import random
+        return _prompt_from_row(conn, random.choice(rows), style)
     where, params = [], []
     if style in ("sign", "both") and prompt_type == "word":
         where.append("sign_id IS NOT NULL")
@@ -97,13 +107,33 @@ def random_prompt(conn, difficulty: int | None = None, prompt_type: str | None =
         return random_prompt(conn, style=style)  # filters too narrow: fall back to anything
     if row is None:
         raise RuntimeError("No prompts in database. Run: python init_db.py")
+    if row["prompt_type"] == "word" and style in ("sign", "both") and not row["sign_id"] \
+            and prompt_type is None:
+        # mixed mode: a word without a sign can't be signed - pick one that can
+        return random_prompt(conn, difficulty, "word", exclude_id, style)
+    return _prompt_from_row(conn, row, style)
+
+
+def all_words(conn) -> list:
+    """Every word prompt, easiest first: rows with prompt_id, prompt_text, difficulty, sign_id."""
+    return conn.execute("SELECT prompt_id, prompt_text, prompt_type, difficulty, sign_id FROM prompts "
+                        "WHERE prompt_type = 'word' ORDER BY difficulty, prompt_text").fetchall()
+
+
+def playable_words(conn, style: str, only=None) -> list:
+    """Word rows you can play in ``style`` ("sign" / "both" need the word's own sign),
+    limited to the texts in ``only`` when given."""
+    keep = set(only) if only else None
+    return [r for r in all_words(conn)
+            if (keep is None or r["prompt_text"] in keep)
+            and (style == "spell" or r["sign_id"])]
+
+
+def _prompt_from_row(conn, row, style: str) -> Prompt:
     seq = [r["sign_id"] for r in conn.execute(
         "SELECT sign_id FROM prompt_sequence WHERE prompt_id = ? ORDER BY step_index",
         (row["prompt_id"],))]
     if row["prompt_type"] == "word":
-        if style in ("sign", "both") and not row["sign_id"] and prompt_type is None:
-            # mixed mode: a word without a sign can't be signed - pick one that can
-            return random_prompt(conn, difficulty, "word", exclude_id, style)
         alt = alt_sign(row["sign_id"], style)
         seq = word_sequence(seq, row["sign_id"], style)
     else:

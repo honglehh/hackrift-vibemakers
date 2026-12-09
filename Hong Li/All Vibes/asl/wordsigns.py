@@ -91,11 +91,22 @@ def _axis_rot(axis: str, deg: float) -> np.ndarray:
     return np.array([[c, -s, 0], [s, c, 0], [0, 0, 1]])
 
 
-def pose_points(shape_name: str, orient: str = "out") -> np.ndarray:
-    pose = shape(shape_name)
-    pts = build_landmarks(HandPose(pose.fingers, pose.abduction, pose.thumb, (0, 0, 0)))
+def orient_matrix(orient: str) -> np.ndarray:
+    """The rotation ORIENT[orient] applies (to row vectors: pts @ M.T)."""
+    m = np.eye(3)
     for axis, deg in ORIENT[orient]:
-        pts = pts @ _axis_rot(axis, deg).T
+        m = _axis_rot(axis, deg) @ m
+    return m
+
+
+def canonical_points(shape_name: str) -> np.ndarray:
+    """A handshape fingers-up, palm to the camera, before any orientation."""
+    pose = shape(shape_name)
+    return build_landmarks(HandPose(pose.fingers, pose.abduction, pose.thumb, (0, 0, 0)))
+
+
+def pose_points(shape_name: str, orient: str = "out") -> np.ndarray:
+    pts = canonical_points(shape_name) @ orient_matrix(orient).T
     pts[:, 2] *= 0.6
     return pts
 
@@ -359,7 +370,8 @@ def clip_template(frames: list, mirror_x=False) -> Template | None:
         keep[:] = True
     t, pos = t[keep], pos[keep]
     feats = np.array([fr[i]["f"] for i in np.nonzero(keep)[0]], float)
-    cy = float(np.mean([fr[i].get("cy", 0.5) for i in np.nonzero(keep)[0]]))
+    kept = np.nonzero(keep)[0]
+    cy = float(np.mean([fr[i].get("cy", 0.5) for i in kept[:max(2, len(kept) // 3)]]))   # its start
     desc, path = _time_resample(t, np.array([descriptor(f) for f in feats]), pos)
     return Template(desc, path, max(0.4, float(t[-1] - t[0])), cy, "yours")
 
@@ -371,29 +383,91 @@ def _time_resample(t, desc, pos, n=K):
     return d, p
 
 
+WARP_BAND = 3                # DTW: how many of the K steps the handshape timing may slide
+
+
+def _warped_many(a, b, band=WARP_BAND) -> np.ndarray:
+    """Mean distance between pairs of (K, d) handshape sequences, a[i] vs b[i], after lining each
+    pair up in time (DTW in a band): a hand that turns or closes a little earlier or later than the
+    template still matches, but the shapes must come in the same order. a, b: (P, K, d)."""
+    n, m = a.shape[1], b.shape[1]
+    cost = np.linalg.norm(a[:, :, None, :] - b[:, None, :, :], axis=3)       # (P, n, m)
+    acc = np.full((a.shape[0], n + 1, m + 1), np.inf)
+    acc[:, 0, 0] = 0.0
+    for i in range(1, n + 1):
+        for j in range(max(1, i - band), min(m, i + band) + 1):
+            c = cost[:, i - 1, j - 1]
+            acc[:, i, j] = np.minimum(np.minimum(acc[:, i - 1, j - 1] + 2 * c, acc[:, i - 1, j] + c),
+                                      acc[:, i, j - 1] + c)
+    return acc[:, n, m] / (n + m)
+
+
+def warped_distance(a, b, band=WARP_BAND) -> float:
+    return float(_warped_many(np.asarray(a)[None], np.asarray(b)[None], band)[0])
+
+
+def compare_many(desc, path, cy, t_desc, t_path, t_place, t_tol) -> np.ndarray:
+    """Scores 0..1 of P windows against P templates (row i against row i).
+    desc / t_desc (P, K, d), path / t_path (P, K, 2), cy / t_place / t_tol (P,) - t_place NaN: no place."""
+    shape_d = _warped_many(desc, t_desc) / SHAPE_SCALE
+    c = path - path.mean(1, keepdims=True)
+    ext_c = (c.max(1) - c.min(1)).max(1)
+    q = t_path - t_path.mean(1, keepdims=True)
+    ext_t = (q.max(1) - q.min(1)).max(1)
+    held = ext_t < 0.25                                   # a held sign: should stay put
+    wm = np.where(held, 0.5, np.where(ext_t >= 0.6, 0.5, 0.3))   # taps are small and noisy
+    shape_of_move = np.mean(np.linalg.norm(c / np.maximum(ext_c, 1e-6)[:, None, None]
+                                           - q / np.maximum(ext_t, 1e-6)[:, None, None], axis=2), axis=1) / 0.45
+    motion_d = np.where(ext_c < np.maximum(0.2, 0.3 * ext_t), 1.0,          # it should move, but didn't
+                        shape_of_move + 0.5 * (ext_c > 3.5 * ext_t))
+    motion_d = np.where(held, np.maximum(0.0, ext_c - 0.35) / 0.6, motion_d)
+    has = ~np.isnan(t_place) & ~np.isnan(cy)
+    place_d = np.where(has, np.maximum(0.0, np.abs(np.nan_to_num(cy) - np.nan_to_num(t_place)) - t_tol) / 0.2, 0.0)
+    score = 1.0 - 0.6 * shape_d - wm * np.minimum(motion_d, 1.5) - 0.3 * np.minimum(place_d, 1.5)
+    return np.clip(score, 0.0, 1.0)
+
+
+def _place_tol(tm) -> float:
+    return 0.12 if tm.source == "yours" else 0.2
+
+
 def compare(desc, path, cy, tmpl: Template) -> float:
     """Score 0..1 of a resampled window against a template."""
-    shape_d = float(np.mean(np.linalg.norm(desc - tmpl.desc, axis=1))) / SHAPE_SCALE
-    c = path - path.mean(0)
-    ext_c = float((c.max(0) - c.min(0)).max())
-    ext_t = tmpl.extent
-    if ext_t < 0.25:                                  # a held sign: should stay put
-        motion_d, wm = max(0.0, ext_c - 0.35) / 0.6, 0.5
-    else:
-        wm = 0.5 if ext_t >= 0.6 else 0.3             # taps are small and noisy
-        if ext_c < max(0.2, 0.3 * ext_t):
-            motion_d = 1.0                             # it should move, but didn't
-        else:
-            q = tmpl.path - tmpl.path.mean(0)
-            motion_d = float(np.mean(np.linalg.norm(c / ext_c - q / ext_t, axis=1))) / 0.45
-            if ext_c > 3.5 * ext_t:
-                motion_d += 0.5
-    place_d = 0.0
-    if tmpl.place_y is not None and cy is not None:
-        tol = 0.12 if tmpl.source == "yours" else 0.2
-        place_d = max(0.0, abs(cy - tmpl.place_y) - tol) / 0.2
-    score = 1.0 - 0.6 * shape_d - wm * min(motion_d, 1.5) - 0.3 * min(place_d, 1.5)
-    return float(np.clip(score, 0.0, 1.0))
+    return float(compare_many(np.asarray(desc)[None], np.asarray(path)[None],
+                              np.array([np.nan if cy is None else cy]), tmpl.desc[None], tmpl.path[None],
+                              np.array([np.nan if tmpl.place_y is None else tmpl.place_y]),
+                              np.array([_place_tol(tmpl)]))[0])
+
+
+# ---- trained templates (train_word_signs.py) -----------------------------------------
+from pathlib import Path  # noqa: E402
+
+TRAINED_PATH = Path(__file__).with_name("word_templates.npz")
+_TRAINED: dict | None = None
+
+
+def trained() -> dict:
+    """{"templates": sign_id -> [Template], "thresholds": sign_id -> score needed}, from
+    word_templates.npz: extra templates made from many simulated signers (asl/signsim.py), and a
+    threshold per sign set so other signs rarely reach it. Empty if the file is missing."""
+    global _TRAINED
+    if _TRAINED is None:
+        _TRAINED = {"templates": {}, "thresholds": {}}
+        try:
+            z = np.load(TRAINED_PATH, allow_pickle=False)
+            for sid, d, pth, dur, py in zip(z["ids"], z["desc"], z["path"], z["dur"], z["place"]):
+                _TRAINED["templates"].setdefault(str(sid), []).append(
+                    Template(d, pth, float(dur), None if np.isnan(py) else float(py), "trained"))
+            _TRAINED["thresholds"] = {str(k): float(v) for k, v in zip(z["th_ids"], z["th"])}
+        except (OSError, KeyError, ValueError) as exc:
+            if TRAINED_PATH.exists():
+                config.log_error("word sign templates", exc)
+    return _TRAINED
+
+
+def threshold_for(sign_id: str) -> float:
+    """Score a sign needs: its trained threshold, else MATCH_THRESHOLD."""
+    return trained()["thresholds"].get(sign_id, MATCH_THRESHOLD) if config.WORD_TRAINED else MATCH_THRESHOLD
 
 
 # ---- live recogniser ---------------------------------------------------------------
@@ -429,6 +503,10 @@ class WordSignRecognizer:
         """(Re)build templates: built-in + one per recording of yours."""
         self.clips = clips or {}
         self.templates = {s.sign_id: [builtin_template(s)] for s in WORD_SIGNS}
+        if config.WORD_TRAINED:
+            for sid, extra in trained()["templates"].items():
+                if sid in self.templates:
+                    self.templates[sid] = self.templates[sid] + list(extra)
         for sid, recs in self.clips.items():
             if sid not in self.templates:
                 continue
@@ -445,7 +523,9 @@ class WordSignRecognizer:
         """One frame as stored in a recording: wrist position in the signer's view,
         hand size, and how high the hand is in the picture (0 top, 1 bottom)."""
         from .dynamic import DynamicRecognizer
-        pts = np.asarray(raw_points, dtype=float)[:, :2]
+        # pixels when we have them (same units across and down); raw is aspect-corrected too
+        pts = (np.asarray(pixels, dtype=float)[:, :2] if pixels is not None
+               else np.asarray(raw_points, dtype=float)[:, :2])
         scale = float(np.max(np.linalg.norm(pts - pts[0], axis=1))) or 1.0
         x, y = float(pts[0, 0]), float(pts[0, 1])
         if DynamicRecognizer._signer_mirror(handedness):
@@ -453,7 +533,7 @@ class WordSignRecognizer:
         if pixels is not None and frame_h:
             cy = float(np.mean(np.asarray(pixels)[:, 1])) / frame_h
         else:
-            cy = float(np.mean(pts[:, 1]))          # raw y is already 0..1 of the height
+            cy = float(np.mean(np.asarray(raw_points, dtype=float)[:, 1]))   # raw y: 0..1 of the height
         return {"t": float(t), "f": np.asarray(features, dtype=float), "x": x, "y": y,
                 "s": scale, "cy": cy}
 
@@ -494,7 +574,8 @@ class WordSignRecognizer:
             if len(t) - i < 5:
                 continue
             d, p = _time_resample(t[i:], desc[i:], pos[i:])
-            out.append((dur, d, p, float(np.mean(cys[i:])), float(np.mean(both[i:]))))
+            head = cys[i:i + max(2, (len(t) - i) // 3)]           # where the sign starts
+            out.append((dur, d, p, float(np.mean(head)), float(np.mean(both[i:]))))
         return out
 
     def has_yours(self, sign_id) -> bool:
@@ -503,27 +584,41 @@ class WordSignRecognizer:
     def scores(self, ids=None, source=None) -> dict[str, float]:
         """Best match per sign; ``source="yours"`` uses only your recordings."""
         wins = self._windows()
-        res = {}
-        for sid in (ids if ids is not None else self.templates):
-            best = 0.0
-            sign = BY_ID.get(sid)
-            two = sign is not None and sign.two_handed
+        ids = list(ids if ids is not None else self.templates)
+        res = dict.fromkeys(ids, 0.0)
+        rows, owner, tms = [], [], []
+        for si, sid in enumerate(ids):
             for tm in self.templates.get(sid, ()):
                 if source is not None and tm.source != source:
                     continue
-                for dur, d, p, cy, both in wins:
+                for wi, (dur, *_rest) in enumerate(wins):
                     if 0.55 * tm.duration <= dur <= 1.8 * tm.duration + 0.2:
-                        sc = compare(d, p, cy, tm)
-                        if two and sc > 0.3:
-                            sc = min(1.0, sc + BOTH_BONUS * min(1.0, both / 0.6))
-                        best = max(best, sc)
-            res[sid] = best
+                        rows.append(wi)
+                        owner.append(si)
+                        tms.append(tm)
+        if not rows:
+            return res
+        sc = compare_many(np.stack([wins[w][1] for w in rows]), np.stack([wins[w][2] for w in rows]),
+                          np.array([wins[w][3] for w in rows], float),
+                          np.stack([tm.desc for tm in tms]), np.stack([tm.path for tm in tms]),
+                          np.array([np.nan if tm.place_y is None else tm.place_y for tm in tms]),
+                          np.array([_place_tol(tm) for tm in tms]))
+        for k, (w, si) in enumerate(zip(rows, owner)):
+            sid = ids[si]
+            v = float(sc[k])
+            sign = BY_ID.get(sid)
+            if sign is not None and sign.two_handed and v > 0.3:
+                v = min(1.0, v + BOTH_BONUS * min(1.0, wins[w][4] / 0.6))
+            if v > res[sid]:
+                res[sid] = v
         return res
 
-    def detect(self, target: str, threshold=MATCH_THRESHOLD, source=None):
-        """A WordSignResult when ``target`` was just signed (then the history clears)."""
+    def detect(self, target: str, threshold=None, source=None):
+        """A WordSignResult when ``target`` was just signed (then the history clears).
+        threshold None: the sign's own (threshold_for)."""
         if target not in self.templates:
             return None
+        threshold = threshold_for(target) if threshold is None else threshold
         sc = self.scores([target], source)[target]
         self.last_score = (target, sc)
         if sc >= threshold:
@@ -592,9 +687,10 @@ class PairedWordSigns:
                 res[sid] = max(res.get(sid, 0.0), sc)
         return res
 
-    def detect(self, target: str, threshold=MATCH_THRESHOLD, source=None):
+    def detect(self, target: str, threshold=None, source=None):
         if target not in self.templates:
             return None
+        threshold = threshold_for(target) if threshold is None else threshold
         sc = self.scores([target], source)[target]
         self.last_score = (target, sc)
         if sc >= threshold:

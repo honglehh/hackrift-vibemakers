@@ -326,7 +326,7 @@ class VisionWorker(threading.Thread):
             sign_score = 0.0
         if guide_state is not None:      # ring: the guided progress (or the whole-movement match)
             from asl.wordsigns import MATCH_THRESHOLD
-            need = MATCH_THRESHOLD if self.words.has_yours(tgt) else self.WHOLE_MATCH
+            need = MATCH_THRESHOLD if self.words.has_yours(tgt) else self.whole_need(tgt)
             sign_score = max(guide_state["progress"], min(1.0, sign_score / need) if sign_score > 0.45 else 0.0)
         sign_all = self.words.scores() if self.sign_all and hands else {}
         view = cv2.resize(rgb, srect(CAM_RECT).size, interpolation=cv2.INTER_AREA)
@@ -345,18 +345,25 @@ class VisionWorker(threading.Thread):
                              "sign_score": sign_score, "sign_all": sign_all, "guide": guide_state,
                              "free": free_state}
 
-    WHOLE_MATCH = 0.7          # built-in sign templates: score that counts the sign (see _match_whole)
+    WHOLE_MATCH = 0.62         # at least this whole-movement score counts a sign (see _match_whole)
+
+    @classmethod
+    def whole_need(cls, sign_id) -> float:
+        """Score the whole movement needs: the sign's trained threshold (asl/word_templates.npz), and
+        never below WHOLE_MATCH - the training never saw everyday movements like scratching your head."""
+        from asl.wordsigns import threshold_for
+        return max(cls.WHOLE_MATCH, threshold_for(sign_id))
 
     def _match_whole(self, sign_id):
         """The whole movement matched against the sign: your recordings if you made any, else the
-        built-in template (strictly: WHOLE_MATCH). A second way to finish a sign besides the guided
+        built-in and trained templates (strictly: whole_need). A second way to finish a sign besides the guided
         tracker, which wants shape, then place, then movement in order - forgiving when, say, the
         start was a little off or the face wasn't found."""
         if self.words.has_yours(sign_id):
             ev = self.words.detect(sign_id, source="yours")
             if ev:
                 return ev
-        return self.words.detect(sign_id, self.WHOLE_MATCH)
+        return self.words.detect(sign_id, self.whole_need(sign_id))
 
     def _free_step(self, rgb, hand, now, t0, pred=None):
         """Free signing: every word sign at once (asl.signguide.FreeListener) + the erase sign."""
@@ -467,6 +474,8 @@ class SFont:
 class Fonts:
     def __init__(self):
         name = "segoeui,helveticaneue,arial"
+        self.xs = SFont(name, 15)
+        self.xsb = SFont(name, 15, weight="semibold")
         self.s = SFont(name, 18)
         self.sb = SFont(name, 18, weight="semibold")
         self.m = SFont(name, 24)
@@ -518,6 +527,33 @@ def ring(surf, center, radius, frac, color, width=12, bg=TRACK):
         gd.line(surf, color, p, q, width)
     for p in pts:  # round joints so the thick polyline has no gaps
         gd.circle(surf, color, p, width / 2)
+
+
+def keycap(surf, font, key, pos, bg=CARD, fg=TEXT):
+    """A keyboard key drawn as a small raised cap; returns its rect (pos = top-left)."""
+    w, h = font.size(key)
+    box = pygame.Rect(pos[0], pos[1], max(int(w) + 12, int(h) + 4), int(h) + 4)
+    gd.rect(surf, INK, box.move(0, 2), border_radius=6)
+    gd.rect(surf, bg, box, border_radius=6)
+    gd.rect(surf, INK, box, 2, border_radius=6)
+    text(surf, font, key, box.center, fg, "center")
+    return box
+
+
+def tip_steps(tip: str, most=3) -> list:
+    """A sign's description split into short steps ("C hand, then squeeze..." -> two steps)."""
+    import re
+    parts = [p.strip(" .;,") for p in re.split(r"(?<=[.;!])\s+|,?\s+(?:and\s+)?then\s+", tip or "")]
+    parts = [p[0].upper() + p[1:] for p in parts if p]
+    if len(parts) > most:
+        parts = parts[:most - 1] + ["; ".join(parts[most - 1:])]
+    return parts
+
+
+PLACE_WORDS = {"forehead": "at your forehead", "face": "in front of your face",
+               "chin": "at your chin / mouth", "chest": "on your chest"}
+LEVEL_COLORS = {1: GOOD, 2: ACCENT, 3: PINK}
+LEVEL_NAMES = {1: "easy", 2: "medium", 3: "hard"}
 
 
 def wrap_lines(font, s, width):
@@ -595,6 +631,128 @@ def sign_refs(signs) -> dict:
     return {k: s.canonical_landmarks for k, s in signs.items() if s.motion_type == "sign"}
 
 
+# --------------------------------------------------------------------------- word picker
+class WordPicker:
+    """Choose which words Learn asks for (P). Drawn over the camera; click a word or use the
+    arrows + SPACE. Nothing picked = every word. Words with no sign are greyed out while words
+    are signed (T), since they can only be fingerspelled."""
+    COLS = 7
+
+    def __init__(self, rows, picked, style):
+        self.items = [(r["prompt_text"], int(r["difficulty"]), bool(r["sign_id"])) for r in rows]
+        names = {w for w, _, _ in self.items}
+        self.style = style
+        self.sel = {w for w in picked if w in names}
+        self.cur = 0
+        self.hit: list = []                      # (rect, action), filled while drawing
+
+    def usable(self, i) -> bool:
+        return self.style == "spell" or self.items[i][2]
+
+    def toggle(self, i):
+        if 0 <= i < len(self.items) and self.usable(i):
+            self.sel ^= {self.items[i][0]}
+
+    def level(self, d):
+        """Pick every word of a level, or unpick them if they're all picked already."""
+        words = {w for i, (w, lv, _) in enumerate(self.items) if lv == d and self.usable(i)}
+        self.sel = self.sel - words if words <= self.sel else self.sel | words
+
+    def every(self):
+        self.sel = {w for i, (w, _, _) in enumerate(self.items) if self.usable(i)}
+
+    def key(self, k):
+        """A key press; returns "close" when the picker should close."""
+        n = len(self.items)
+        moves = {pygame.K_LEFT: -1, pygame.K_RIGHT: 1, pygame.K_UP: -self.COLS, pygame.K_DOWN: self.COLS}
+        if k in moves:
+            self.cur = min(max(0, self.cur + moves[k]), n - 1)
+        elif k == pygame.K_SPACE:
+            self.toggle(self.cur)
+        elif k == pygame.K_a:
+            self.every()
+        elif k == pygame.K_n:
+            self.sel = set()
+        elif k in (pygame.K_1, pygame.K_2, pygame.K_3):
+            self.level(int(chr(k)))
+        elif k in (pygame.K_p, pygame.K_RETURN, pygame.K_ESCAPE):
+            return "close"
+        return None
+
+    def _at(self, x, y):
+        return next((act for r, act in self.hit if r.collidepoint(x, y)), None)
+
+    def hover(self, x, y):
+        act = self._at(x, y)
+        if isinstance(act, int):
+            self.cur = act
+
+    def click(self, x, y):
+        act = self._at(x, y)
+        if isinstance(act, int):
+            self.cur = act
+            self.toggle(act)
+        elif act == "all":
+            self.every()
+        elif act == "none":
+            self.sel = set()
+        elif isinstance(act, tuple):
+            self.level(act[1])
+        elif act == "done":
+            return "close"
+        return None
+
+    def draw(self, surf, fonts):
+        area = CAM_RECT
+        self.hit = []
+        card(surf, area.inflate(8, 8), CARD, 12, depth=6, outline=3)
+        x0, y0 = area.x + 18, area.y + 14
+        text(surf, fonts.l, "Pick your words", (x0, y0 - 2), ACCENT)
+        n = len(self.sel)
+        sub = (f"{n} picked - Learn only asks these" if n else
+               "Nothing picked - Learn asks every word")
+        text(surf, fonts.s, sub, (x0 + 2, y0 + 40), TEXT if n else MUTED)
+        # buttons, right-aligned on the title row
+        btns = [("easy", ("level", 1), LEVEL_COLORS[1]), ("medium", ("level", 2), LEVEL_COLORS[2]),
+                ("hard", ("level", 3), LEVEL_COLORS[3]), ("all", "all", INK), ("none", "none", INK),
+                ("Done", "done", PINK)]
+        x = area.right - 18
+        for label, act, color in reversed(btns):
+            w, h = fonts.sb.size(label)
+            box = pygame.Rect(0, 0, int(w) + 24, 32)
+            box.topright = (x, y0 + 2)
+            gd.rect(surf, INK, box.move(0, 3), border_radius=16)
+            gd.rect(surf, color, box, border_radius=16)
+            text(surf, fonts.sb, label, box.center, ON_INK, "center")
+            self.hit.append((box, act))
+            x = box.x - (16 if act == "all" else 8)
+        # the words
+        gap, ch = 7, 28
+        cw = (area.width - 36 - gap * (self.COLS - 1)) / self.COLS
+        top = area.y + 80
+        for i, (word, lv, _) in enumerate(self.items):
+            r = pygame.Rect(int(area.x + 18 + (i % self.COLS) * (cw + gap)),
+                            int(top + (i // self.COLS) * (ch + gap)), int(cw), ch)
+            ok, on = self.usable(i), word in self.sel
+            fill = LEVEL_COLORS[lv] if on else (CARD_HI if ok else TRACK)
+            fg = ON_INK if on else (TEXT if ok else MUTED)
+            gd.rect(surf, fill, r, border_radius=9)
+            gd.rect(surf, WARN if i == self.cur else INK, r, 3 if i == self.cur else 1, border_radius=9)
+            if on:                                                  # tick
+                cx, cy = r.x + 13, r.centery
+                gd.line(surf, ON_INK, (cx - 5, cy), (cx - 1, cy + 4), 3)
+                gd.line(surf, ON_INK, (cx - 1, cy + 4), (cx + 6, cy - 5), 3)
+            else:
+                gd.circle(surf, LEVEL_COLORS[lv] if ok else MUTED, (r.x + 13, r.centery), 4)
+            font = fonts.xsb if fonts.xsb.size(word)[0] <= r.width - 30 else fonts.xs
+            text(surf, font, word, (r.x + 24 + (r.width - 24) // 2, r.centery), fg, "center")
+            self.hit.append((r, i))
+        tip = "Click words, or arrows + SPACE.  A all, N none, 1-3 a level.  ENTER or P when done."
+        if self.style != "spell":
+            tip += "  Grey = no sign yet (T to spell)."
+        text(surf, fonts.xs, tip, (area.x + 18, area.bottom - 10), MUTED, "bottomleft")
+
+
 # --------------------------------------------------------------------------- game
 class Game:
     def __init__(self, args):
@@ -633,7 +791,34 @@ class Game:
         self.training = False
         self.train_result = None   # (ok, summary) set by the training thread
         self.worker = None         # VisionWorker, attached in main()
+        self.picked = set(config.LEARN_WORDS)   # words you chose to practise (P); empty = all
+        self.picker = None         # WordPicker while it's open
+        self.click_zones: list = []   # (rect, pygame key) for the clickable panel footer
         self.next_prompt()
+
+    # ---- word picker
+    def open_picker(self):
+        self.picker = WordPicker(db.all_words(self.conn), self.picked, self.style)
+
+    def close_picker(self, now=None):
+        if self.picker is None:
+            return
+        new, self.picker = set(self.picker.sel), None
+        if new != self.picked:
+            self.picked = new
+            config.LEARN_WORDS = sorted(new)
+            config.save_user_settings()
+            now = time.perf_counter() if now is None else now
+            self.flash = ((f"Practising {len(new)} word{'s' * (len(new) != 1)}" if new else
+                           "Practising every word"), ACCENT, now + 1.4)
+            if new and self.mode == "alphabet":
+                self.mode = "word"
+            self.prompt = None
+            self.next_prompt()
+
+    def picked_playable(self) -> int:
+        """How many of your picked words can be played in the current style."""
+        return len(db.playable_words(self.conn, self.style, self.picked)) if self.picked else 0
 
     # ---- developer mode -----------------------------------------------------
     def toggle_dev(self):
@@ -804,7 +989,8 @@ class Game:
             self.word_done_at, self.last_t = None, None
             return
         exclude = self.prompt.prompt_id if self.prompt else None
-        self.prompt = db.random_prompt(self.conn, self.difficulty, self.mode, exclude, self.style)
+        only = self.picked if self.mode != "alphabet" else None
+        self.prompt = db.random_prompt(self.conn, self.difficulty, self.mode, exclude, self.style, only)
         self.step = 0
         self.hold = 0.0
         self.cooldown_until = 0.0
@@ -941,6 +1127,8 @@ class Game:
         self.draw_panel(surf, fonts, snap, now)
         if self.dev:
             self.draw_dev_overlay(surf, fonts, snap)
+        if self.picker is not None:
+            self.picker.draw(surf, fonts)
         if self.flash and now < self.flash[2]:
             msg, color, _ = self.flash
             tw, th = fonts.l.size(msg)
@@ -1370,17 +1558,7 @@ class Game:
         card(surf, tip_r, (255, 226, 170) if struggling else CARD)
         tsign = self.signs.get(target) if target else None
         if tsign is not None and tsign.motion_type == "sign":
-            text(surf, fonts.mb, f"How to sign {tsign.label}", (tip_r.x + 16, tip_r.y + 12), PINK)
-            where = {"forehead": "at your forehead", "face": "in front of your face",
-                     "chin": "at your chin / mouth", "chest": "on your chest"}.get(tsign.place or "")
-            extra = "  ".join(x for x in (where and f"Where: {where}.",
-                                          tsign.two_handed and "Uses both hands.") if x)
-            lines = wrap_lines(fonts.s, tsign.coaching_tip, pw - 32)
-            for i, line in enumerate(lines[:4]):
-                text(surf, fonts.s, line, (tip_r.x + 16, tip_r.y + 46 + i * 22), TEXT)
-            if extra:
-                text(surf, fonts.s, extra, (tip_r.x + 16, tip_r.y + 52 + min(4, len(lines)) * 22),
-                     ACCENT)
+            self.draw_how_to(surf, fonts, tip_r, tsign, tile_room)
         elif target and self.coach_hint:
             x0 = tip_r.x + 16
             gd.circle(surf, PINK, (x0 + 7, tip_r.y + 27), 7)
@@ -1409,11 +1587,66 @@ class Game:
             text(surf, fonts.s, "Press H to always show tips", (tip_r.x + 16, tip_r.y + 94), MUTED)
 
         self.draw_video_tile(surf, fonts, (tip_r.right - 12, tip_r.bottom - 10))
+        self.draw_footer(surf, fonts, px, pw)
+
+    def draw_how_to(self, surf, fonts, r, sign, tile_room=0):
+        """Word sign: its name, where it's made, and the description as numbered steps."""
+        x0 = r.x + 16
+        cap = text(surf, fonts.xsb, "HOW TO SIGN", (x0, r.y + 12), MUTED)
+        text(surf, fonts.mb, sign.label, (x0, cap.bottom - 2), PINK)
+        chips = [PLACE_WORDS.get(sign.place or "", "in front of you")]
+        if sign.two_handed:
+            chips.append("both hands")
+        x = r.right - 14
+        for c in reversed(chips):                     # small chips, top right
+            w, h = fonts.xsb.size(c)
+            box = pygame.Rect(0, 0, int(w) + 18, int(h) + 6)
+            box.topright = (x, r.y + 14)
+            gd.rect(surf, SKY if c != "both hands" else WARN, box, border_radius=box.height // 2)
+            text(surf, fonts.xsb, c, box.center, INK, "center")
+            x = box.x - 6
+        y, bottom = r.y + 66, r.bottom - 10 - tile_room
+        steps = tip_steps(sign.coaching_tip)
+        for i, step in enumerate(steps):
+            lines = wrap_lines(fonts.s, step, r.width - 32 - 30)
+            room = max(1, int((bottom - y) // 22))
+            if y + 22 > bottom:
+                break
+            gd.circle(surf, PINK, (x0 + 11, y + 11), 11)
+            text(surf, fonts.xsb, str(i + 1), (x0 + 11, y + 11), ON_INK, "center")
+            for j, line in enumerate(lines[:room]):
+                text(surf, fonts.s, line, (x0 + 30, y + j * 22), TEXT)
+            y += 22 * min(len(lines), room) + 6
+
+    def draw_footer(self, surf, fonts, px, pw):
+        """Settings you can change (click them or press their key) and the other keys."""
+        self.click_zones = []
         diff = {None: "any", 1: "easy", 2: "medium", 3: "hard"}[self.difficulty]
-        mode = self.mode or "mixed"
-        text(surf, fonts.s, f"level: {diff}  |  mode: {mode}  |  words: {self.style}", (px, 638), TEXT)
-        text(surf, fonts.s, "SPACE skip  1-3/0 level  M/L/W mode  T spell/sign", (px, 662), MUTED)
-        text(surf, fonts.s, "H hints  O outline  D debug  ESC", (px, 686), MUTED)
+        mode = {None: "mixed", "alphabet": "letters", "word": "words"}.get(self.mode, self.mode)
+        n = self.picked_playable()
+        picked = f"{n} picked" if self.picked and self.mode != "alphabet" else "all"
+        nxt = ((self.difficulty or 0) + 1) % 4           # a click steps any > easy > medium > hard
+        rows = [[("1-3 0", "level", diff, pygame.K_0 if nxt == 0 else pygame.K_1 + nxt - 1),
+                 ("M L W", "mode", mode, {None: pygame.K_l, "alphabet": pygame.K_w,
+                                         "word": pygame.K_m}[self.mode])],
+                [("T", "words", self.style, pygame.K_t), ("P", "pick words", picked, pygame.K_p)]]
+        y = 638
+        for row in rows:
+            x = px
+            for key, label, value, k in row:
+                cap = keycap(surf, fonts.xsb, key, (x, y))
+                t1 = text(surf, fonts.xs, label, (cap.right + 7, cap.centery), MUTED, "midleft")
+                t2 = text(surf, fonts.xsb, value, (t1.right + 6, cap.centery),
+                          PINK if key == "P" and value != "all" else TEXT, "midleft")
+                self.click_zones.append((pygame.Rect(x, y - 2, t2.right - x + 4, cap.height + 6), k))
+                x = max(x + pw // 2, t2.right + 16)
+            y += 28
+        x = px
+        for key, label in (("SPACE", "skip"), ("H", "hints"), ("O", "outline"), ("D", "debug"),
+                           ("ESC", "back")):
+            cap = keycap(surf, fonts.xs, key, (x, y))
+            t = text(surf, fonts.xs, label, (cap.right + 4, cap.centery), MUTED, "midleft")
+            x = t.right + 7
 
 
 # --------------------------------------------------------------------------- main
@@ -1516,7 +1749,8 @@ class LearnSession:
             events.append(worker.events.get_nowait())
         snap = worker.latest()
         g.dev_poll()
-        g.update(snap, events, now)
+        if g.picker is None:                 # picking words pauses the round
+            g.update(snap, events, now)
         tgt = g.target
         worker.trail_letter = tgt if tgt in ("J", "Z") else None
         alt = g.prompt.alt_sign if g.prompt is not None and not g.dev else None
@@ -1566,10 +1800,16 @@ class LearnSession:
             return
         if g.dev and worker.ready.is_set() and handle_dev_key(g, k, shift, now):
             return
+        if g.picker is not None:
+            if g.picker.key(k) == "close":
+                g.close_picker(now)
+            return
         if k == pygame.K_ESCAPE:
             self.running = False
         elif not worker.ready.is_set():
             return
+        elif k == pygame.K_p and not g.dev:
+            g.open_picker()
         elif k == pygame.K_SPACE:
             g.skip()
         elif k in (pygame.K_0, pygame.K_1, pygame.K_2, pygame.K_3):
@@ -1600,6 +1840,22 @@ class LearnSession:
             config.save_user_settings()
             worker.dynamic.reset()
             g.flash = ("J/Z drawing direction flipped (saved)", WARN, now + 1.2)
+
+    def mouse(self, kind: str, x: float, y: float, now=None) -> None:
+        """Mouse in layout pixels. kind: "down" (left click) or "move"."""
+        g = self.game
+        if not self.worker.ready.is_set() or g.dev:
+            return
+        if g.picker is not None:
+            if kind == "move":
+                g.picker.hover(x, y)
+            elif g.picker.click(x, y) == "close":
+                g.close_picker(now)
+            return
+        if kind == "down":
+            k = next((k for r, k in g.click_zones if r.collidepoint(x, y)), None)
+            if k is not None:
+                self.key(k, False, now)
 
     def close(self) -> None:
         self.running = False
@@ -1689,6 +1945,12 @@ def main():
                                else pygame.display.set_mode((sc(W), sc(H)), pygame.RESIZABLE))
                 else:
                     session.key(event.key, bool(event.mod & pygame.KMOD_SHIFT), now)
+            elif event.type in (pygame.MOUSEBUTTONDOWN, pygame.MOUSEMOTION) and shown["view"]:
+                if event.type == pygame.MOUSEBUTTONDOWN and event.button != 1:
+                    continue
+                ox, oy, vw, vh = shown["view"]
+                session.mouse("down" if event.type == pygame.MOUSEBUTTONDOWN else "move",
+                              (event.pos[0] - ox) * W / vw, (event.pos[1] - oy) * H / vh, now)
         screen = session.frame(now)
         dw, dh = display.get_size()
         if (dw, dh) == screen.get_size():

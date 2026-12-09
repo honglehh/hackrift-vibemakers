@@ -27,17 +27,21 @@ from .wordsigns import BY_ID, WordSign, handshape_features
 ARM_SECONDS = 0.25          # hold shape + place this long to start
 ARM_SHARE = 0.3             # ring share of the first stage
 LOST_SECONDS = 0.6          # hand gone this long -> start over
+SHAPE_GRACE = 0.25          # a shape that slips for a moment (tracker noise) still counts this long
 STALL_SECONDS = 3.0         # no progress this long -> start over
 HOLD_SECONDS = 0.7          # still signs: hold this long after arming
 SHAPE_TOL = 0.2             # mean finger-straightness difference allowed
 SHAPE_TOL_MAX = 0.42        # ... and for the worst finger
 
 # Where on the body, in face units from the nose (x sideways, y down; 1 = face height).
+# v: allowed range down from the nose; u: how far to either side; aim / r: the dashed ring drawn on
+# the camera (centre, radius). Forehead and face reach past the side of the head, so a salute at
+# your temple (HELLO, FATHER) counts without covering your face.
 PLACES = {
-    "forehead": {"v": (-1.4, -0.15), "u": 1.1, "aim": (0.0, -0.7), "name": "forehead"},
-    "face": {"v": (-1.1, 0.9), "u": 1.4, "aim": (0.35, 0.0), "name": "face"},
-    "chin": {"v": (-0.2, 1.0), "u": 0.9, "aim": (0.0, 0.5), "name": "chin / mouth"},
-    "chest": {"v": (0.75, 3.6), "u": 2.2, "aim": (0.0, 1.7), "name": "chest"},
+    "forehead": {"v": (-1.6, 0.3), "u": 1.6, "aim": (0.0, -0.6), "r": 0.95, "name": "forehead"},
+    "face": {"v": (-1.2, 1.0), "u": 1.7, "aim": (0.0, 0.1), "r": 1.0, "name": "face"},
+    "chin": {"v": (-0.2, 1.1), "u": 1.0, "aim": (0.0, 0.5), "r": 0.6, "name": "chin / mouth"},
+    "chest": {"v": (0.75, 3.6), "u": 2.2, "aim": (0.0, 1.7), "r": 0.8, "name": "chest"},
 }
 
 # The part of the hand that touches the place.
@@ -47,6 +51,17 @@ CONTACT = {
     "HELLO": 8, "WATER": 8, "WHO": 8, "DEAF": 8, "ME": 8, "DRINK": 4, "UNDERSTAND": 5,
 }
 CHAINS = ((1, 2, 3, 4), (5, 6, 7, 8), (9, 10, 11, 12), (13, 14, 15, 16), (17, 18, 19, 20))
+# Handshapes led by the index finger (pointing, hooking): follow its tip, not the knuckles.
+INDEX_SHAPES = {"1", "X", "D", "G", "L", "H"}
+
+
+def contact_point(sign_id: str) -> int:
+    """The landmark a sign's place and movement are measured at: the touching part (CONTACT), the
+    index fingertip for pointing signs (YOU, WHERE, GO...), else the middle knuckle."""
+    if sign_id in CONTACT:
+        return CONTACT[sign_id]
+    sign = BY_ID.get(sign_id)
+    return 8 if sign is not None and sign.start[0] in INDEX_SHAPES else 9
 
 
 def finger_profile(features) -> np.ndarray:
@@ -92,6 +107,30 @@ def shape_distance(live, ref) -> tuple[float, float]:
 def shape_ok(live, ref, tol=SHAPE_TOL, tol_max=SHAPE_TOL_MAX) -> bool:
     mean, worst = shape_distance(live, ref)
     return mean <= tol and worst <= tol_max
+
+
+PALM_TOL, POINT_TOL = 70.0, 65.0     # degrees a hand may be turned from the sign's own direction
+
+
+def facing(features) -> tuple:
+    """(palm normal, finger direction) unit vectors, with x made positive: left / right depends on
+    which hand signs and on camera mirroring, so only toward / away and up / down are compared."""
+    p = np.asarray(features, dtype=float).reshape(21, 3)
+    n = np.cross(p[5] - p[0], p[17] - p[0])
+    u = p[9] - p[0]
+    out = []
+    for v in (n, u):
+        v = v / (np.linalg.norm(v) or 1.0)
+        out.append(np.array([abs(v[0]), v[1], v[2]]))
+    return tuple(out)
+
+
+def orient_ok(live, ref, palm_tol=PALM_TOL, point_tol=POINT_TOL) -> bool:
+    """The palm faces, and the fingers point, roughly the way the sign's hand does (in vs out,
+    up vs across) - the finger-shape check alone can't tell THANK YOU from HELLO."""
+    (n1, u1), (n2, u2) = facing(live), facing(ref)
+    ang = lambda a, b: float(np.degrees(np.arccos(np.clip(a @ b, -1.0, 1.0))))
+    return ang(n1, n2) <= palm_tol and ang(u1, u2) <= point_tol
 
 
 # ---- motion plan ----------------------------------------------------------------
@@ -170,7 +209,7 @@ class SignGuide:
         self.ref_end = (np.asarray(ref_end) if ref_end is not None else
                         handshape_features(*end) if end else None)
         self.motion = plan_motion(self.sign)
-        self.contact = CONTACT.get(sign_id, 9)
+        self.contact = contact_point(sign_id)
         self.place = PLACES.get(self.sign.place)
         self.reset()
 
@@ -184,6 +223,9 @@ class SignGuide:
         self._end_seen = False
         self._scale = 1.0
         self._hold_from = None
+        self._ok_at = None             # last time the start shape matched
+        self._moves = 0                # frames since the sign was armed
+        self._early: list = []         # (t, contact px) while arming: movement already under way
 
     # -- checks
     def _place_ok(self, pix, face):
@@ -202,7 +244,7 @@ class SignGuide:
         if self.place is not None and face is not None:
             ax, ay = self.place["aim"]
             st.aim = face.at(ax if not mirror else -ax, ay)
-            st.aim_radius = 0.45 * face.height if self.sign.place != "chest" else 0.8 * face.height
+            st.aim_radius = self.place["r"] * face.height
         else:
             st.aim = None
         if st.stage == "done":
@@ -215,7 +257,9 @@ class SignGuide:
             return self.state
         self._seen = t
         pix = np.asarray(hand.pixels)[self.contact]
-        st.shape_ok = bool(shape_ok(hand.features, self.ref_start))
+        if shape_ok(hand.features, self.ref_start) and orient_ok(hand.features, self.ref_start):
+            self._ok_at = t
+        st.shape_ok = self._ok_at is not None and t - self._ok_at <= SHAPE_GRACE
         st.place_ok = self._place_ok(pix, face)
         if st.stage == "shape":
             return self._arming(hand, st, t, mirror, pix)
@@ -225,6 +269,7 @@ class SignGuide:
         good = st.shape_ok and st.place_ok is not False
         if not good:
             self._arm_since = None
+            self._early = []
             st.progress = 0.0
             if not st.shape_ok:
                 st.hint = "make the starting hand shape (see the picture)"
@@ -232,15 +277,19 @@ class SignGuide:
                 st.hint = f"now put it at your {self.place['name']}"
             return st
         self._arm_since = self._arm_since if self._arm_since is not None else t
+        self._early.append((t, np.asarray(pix, dtype=float)))
         held = t - self._arm_since
         st.progress = ARM_SHARE * min(1.0, held / ARM_SECONDS)
         st.hint = "good - hold it..."
         if held >= ARM_SECONDS:
             st.stage = "move"
-            raw = np.asarray(hand.raw, dtype=float)[:, :2]
-            self._scale = float(np.max(np.linalg.norm(raw - raw[0], axis=1))) or 1.0
-            self._path = [self._point(hand, t, mirror)]
-            st.trail = [tuple(map(float, pix))]
+            px = np.asarray(hand.pixels, dtype=float)    # pixels: x and y in the same units
+            self._scale = float(np.max(np.linalg.norm(px - px[0], axis=1))) or 1.0
+            # the movement may already have begun while the shape was being checked: keep it
+            self._path = [(te, (-x if mirror else x) / self._scale, y / self._scale)
+                          for te, (x, y) in self._early]
+            st.trail = [tuple(map(float, q)) for _, q in self._early]
+            self._early = []
             self._best, self._best_at = 0.0, t
             self._hold_from = t
             st.hint = self.motion.hint + (" and change the hand shape" if self.ref_end is not None
@@ -250,17 +299,28 @@ class SignGuide:
         return st
 
     def _point(self, hand, t, mirror):
-        raw = np.asarray(hand.raw, dtype=float)
-        x, y = raw[self.contact, 0], raw[self.contact, 1]
+        # pixels: the same units across and down
+        x, y = np.asarray(hand.pixels, dtype=float)[self.contact]
         return (t, (-x if mirror else x) / self._scale, y / self._scale)
 
+    def _is_end(self, features) -> bool:
+        """The hand has changed into the end shape: it fits the end (shape and facing) and is closer
+        to the end shape than to the start one, so the start shape can't pass for the end."""
+        if not (shape_ok(features, self.ref_end, 0.24, 0.5) and orient_ok(features, self.ref_end)):
+            return False
+        d_end, d_start = shape_distance(features, self.ref_end)[0], shape_distance(features, self.ref_start)[0]
+        if abs(d_end - d_start) > 0.02:                    # the finger shapes differ: closer to the end
+            return d_end < d_start
+        (n1, u1), (n2, u2), (n3, u3) = facing(features), facing(self.ref_end), facing(self.ref_start)
+        return float(n1 @ n2 + u1 @ u2) > float(n1 @ n3 + u1 @ u3)   # same shape, turned: facing decides
+
     def _moving(self, hand, st, t, mirror, pix):
+        self._moves += 1
         self._path.append(self._point(hand, t, mirror))
         st.trail.append(tuple(map(float, pix)))
         st.trail = st.trail[-90:]
-        if self.ref_end is not None and shape_ok(hand.features, self.ref_end, 0.24, 0.5):
-            if len(self._path) > 3:
-                self._end_seen = True
+        if self.ref_end is not None and self._moves > 3 and self._is_end(hand.features):
+            self._end_seen = True
         frac = self._motion_progress(st, t)
         if self.ref_end is not None and not self._end_seen:
             frac = min(frac, 0.8)           # the hand shape still has to change
@@ -308,7 +368,7 @@ class SignGuide:
         if len(big) > 1:
             ang = np.arctan2(big[:, 1], big[:, 0])
             d = (np.diff(ang) + np.pi) % (2 * np.pi) - np.pi
-            turned = abs(float(np.degrees(d.sum())))
+            turned = float(np.degrees(np.abs(np.cumsum(d)).max()))   # furthest the arc got (jitter-proof)
         frac_t = turned / m.turn if m.turn > 1 else 1.0
         return float(min(travel / m.need, frac_t, 1.0))
 

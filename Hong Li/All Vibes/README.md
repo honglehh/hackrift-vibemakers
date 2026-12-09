@@ -48,7 +48,7 @@ Errors the game recovers from are still printed once to the terminal, e.g. `[Lea
   - **Signs you can copy.** The hands are drawn in the same style as the face, on arms from the friend's shoulders, and touch the right spot on its body with the right part of the hand. MOTHER puts the thumb on the chin, FATHER the thumb on the forehead, EAT the fingertips on the lips, THANK YOU the fingertips on the chin, HELLO the index at the temple and DEAF the ear. In signs like SCHOOL, HELP, STOP, WORK, NAME, AGAIN and WHEN, the other hand is a still base (palm up, a fist or an index finger) and the signing hand lands on it. Symmetric signs (MORE, WANT, PLAY...) use two mirrored hands. A hand that isn't needed rests out of sight by the friend's side (no arm is drawn for it), and signs made in front of the body are kept wholly inside the picture. It signs like a mirror, so copy it with the same side as on screen. The spots, contact points and base hands are tables at the top of the hands section of `friend.py` (`SPOT`, `CONTACT`, `BASE`).
   - **Lifelike hands, so you can learn from them.** The friend's hands show which way they face: palm lines when you see the palm, fingernails when you see the back of the hand (or the tips of folded fingers), and knuckles along the top of a fist seen from behind. Fingers and folds farther away are a shade darker. The thumb grows out of the palm, and a flat hand holds its thumb alongside the index as signers do. A hand that turns during a sign (FINISH, GOOD, BAD, BOOK, GO, COME) rotates at the wrist and bends its fingers smoothly, instead of squashing flat halfway. These display shapes live in `friend.py` (`FRIEND_SHAPES`, `TURNS`) and the drawing in `asl/handart.py` (`detail=True`). The recognizer's templates are unchanged.
   - **Dictionary.** The **Dictionary** button next to **Send** opens all 50 word signs. Click a word and the friend signs it. Hover the **Start ASL video** tile to play its clip from Start ASL (ME and I LOVE YOU have no clip). **Esc** or **Back to chat** closes it.
-  - The friend is framed from the top of his head to the waist, so the whole signing space is in the picture. His body is just a torso in a tee; both arms are drawn as real arms from the shoulder joints: an upper arm (with the tee's short sleeve) and a forearm, each of fixed length, posed in 3D (`arm_pose` in `friend_signing.py`). The upper arm hangs relaxed and turns just enough to keep the wrist straight. A raised hand (HELLO, FATHER) lifts the elbow out to the side. The forearm then reaches the hand, coming toward you as far as its length needs, so a hand held out palm-up in front (GOOD, WHAT) has a forearm pointing at you, rising from an elbow at his side instead of swinging out sideways. At rest both arms hang by his sides. When a hand changes direction or shape, it turns smoothly instead of squashing flat halfway.
+  - The friend is framed from the top of his head to the waist, so the whole signing space is in the picture. His body is just a torso in a tee; both arms are drawn as real arms from the shoulder joints: an upper arm (with the tee's short sleeve) and a forearm, each of fixed length, posed in 3D (`arm_pose` in `friend_signing.py`). The upper arm hangs relaxed and turns just enough to keep the wrist straight. A raised hand (HELLO, FATHER) lifts the elbow out to the side. The forearm then reaches the hand, coming toward you as far as its length needs, so a hand held out palm-up in front (GOOD, WHAT) has a forearm pointing at you, rising from an elbow at his side instead of swinging out sideways. At rest both arms hang by his sides. When a hand changes direction or shape, it turns smoothly instead of squashing flat halfway. HELLO is a salute beside his head (his face stays visible). A front view can't show depth, so a hand that comes toward you is drawn bigger as it does: YOU points and pushes toward you, ME points across at his own chest.
   - Works out of the box with the built-in script (`friend_script.py`: hello, how are you, hungry, school, family, friends...). Add your own topics there: each one is a few lines.
   - Claude also still works: with an Anthropic key (`ANTHROPIC_API_KEY`, or a git-ignored `.friend_api_key` file) and the Brain setting left at its default, the friend uses Claude.
   - **Your own look:** drop a transparent PNG called `friend_avatar.png` next to `main.py` and it replaces the drawn character (it just bobs gently). A prompt for an image AI: *"Simple flat line-art character, front view, head and shoulders, curly dark hair, round glasses, light stubble, grey t-shirt, thick navy outline, white fill, plain transparent background, hands NOT visible, PNG."*
@@ -167,11 +167,39 @@ Signing a word is guided in two steps, like drawing J and Z (`asl/signguide.py`)
    it. At 100 % the sign counts.
 
 The handshape check is deliberately loose. It compares how curled each finger
-is and where the thumb is, not the exact angle of your hand, because the place
-and the movement carry most of a sign. So FATHER (thumb at the forehead) and
-MOTHER (thumb at the chin) are told apart by where your hand is. If no face is
-found, the place isn't checked and the panel says so. If the hand disappears
-for over 0.6 s, or the movement stalls for 3 s, it starts again from step 1.
+is and where the thumb is, plus roughly which way the palm faces and the fingers
+point (within about 70°: enough to tell palm-in THANK YOU from palm-out HELLO,
+with no need to hold your wrist exactly). The place and the movement carry most
+of a sign, so FATHER (thumb at the forehead) and MOTHER (thumb at the chin) are
+told apart by where your hand is. If no face is found, the place isn't checked
+and the panel says so. If the hand disappears for over 0.6 s, or the movement
+stalls for 3 s, it starts again from step 1.
+
+- **What's followed.** Each sign is measured at the part of the hand that makes
+  it: the thumb tip for MOTHER / FATHER / FINE, the fingertips for THANK YOU,
+  the **index fingertip for pointing signs** (YOU, ME, WHERE, WHEN, GO, COME,
+  WHO...), and the middle knuckle for the rest. The pink trail is drawn there.
+- **Forgiving timing.** A shape that slips for a moment (tracker noise) still
+  counts for 0.25 s, and movement you start while the guide is still checking
+  your shape isn't lost. A sign that changes shape (MILK, NO, GOOD) only finishes
+  once your hand is closer to the end shape than to the start one.
+
+**Trained on simulated signers.** `python train_word_signs.py` (about a minute)
+makes six varied performances of every sign with `asl/signsim.py`: wrist turned
+up to 25°, the tracker's depth flattened, a personal finger-shape bias, jitter,
+different speeds, sizes and timing. It keeps them as extra templates, like your
+own recordings, then plays a fresh set of every sign against every sign and
+gives each one the score it needs (`asl/word_templates.npz`): high enough that
+other signs rarely reach it, so look-alikes (THANK YOU / GOOD, MILK / a held
+fist) need a clearer match. The whole-movement match also lines the handshapes
+up in time (DTW), so a hand that turns a little earlier or later than the
+template still matches. On unseen simulated signers this cut wrong-sign matches
+from about 1.2 to 0.3 per attempt at the same catch rate, and the guided
+tracker finishes the right sign 99-100 % of the time while finishing a wrong
+target 3.5 % of the time (it was 8.8 %). Set `WORD_TRAINED = False` in
+`config.py` to use only the built-in templates. These numbers come from
+simulated hands, not real cameras, so recording your own version (below) is
+still the most reliable fix for a sign that won't go in for you.
 
 **Two hands.** Both hands are tracked. The step-by-step guide follows your
 signing hand, and the whole-movement match tries **both** hands and keeps the
@@ -246,11 +274,14 @@ The 24 static letters plus `NONE` go to the classifier; J and Z go to the trajec
 | 1 / 2 / 3 / 0 | easy / medium / hard / any difficulty |
 | M / L / W | mixed / letters only / words only |
 | T | words as: spell A-Z / ASL sign / spell or sign (saved) |
+| P | pick which words to practise: click words (or arrows + SPACE), A all, N none, 1-3 a whole level, ENTER when done. Nothing picked = every word. Saved; words with no sign are greyed out while words are signed |
 | H | always show the coaching tip |
 | O | show / hide the hand outline on the camera |
 | D | debug: top-3 probabilities, J/Z match scores and the best word-sign matches |
 | V | flip the J/Z drawing direction, if you find you have to draw them backwards (saved; default `REVERSE_STROKES` in `config.py`) |
 | F11 / ESC | fullscreen / quit |
+
+The level, mode, words and pick settings under the how-to card can also be clicked. For word signs, the dashed ring on the camera shows where to start: forehead and face signs accept your hand anywhere around your head, including beside it (a salute at your temple for HELLO).
 
 Doubled letters (the OO in BOOK): after each letter there is a short "get ready" pause, then hold the sign again.
 Draw J and Z from your own point of view, as if writing in the air in front of you. This works whether or not `FLIP_CAMERA` mirrors the picture, and left-handers draw them mirrored. For J, draw the pinky down and then hook it toward your body. For Z, go right, then diagonally down-left, then right.
@@ -447,6 +478,7 @@ The suite needs no camera. It covers:
 - the menu screens, room codes, settings, text input and HiDPI scaling;
 - free signing: fingerspelled words not read as word signs, most of the 50 signs read right with every sign listened for at once, thumbs down erasing (and never mistaken for a sign), the transcript, letters, undo and hands-down send;
 - the Digital Friend: the Gemini brain, key check, natural voice and Connect Gemini panel (all with fake HTTP), hands touching the right body spots, base hands for SCHOOL / HELP / STOP..., hands resting out of view, the dictionary, and the voice (what is read aloud, the on/off button, lines saved to disk and reused) with a fake speech process;
+- word-sign stress tests (`tests/test_sign_stress.py`): every sign made by varied simulated signers (turned wrists, flattened depth, odd speeds and sizes) must be finished by the guide and caught by the trained recogniser, and rarely mistaken for another; pointing signs follow the index fingertip; palm direction tells HELLO from KNOW and THANK YOU from GOOD;
 - word signs: all 50 completed by the guided tracker from synthetic signing, place checks (FATHER only at the forehead), wrong movements rejected, the camera worker end to end with fake hand and face trackers, your recordings, the database upgrade, and spell / sign / both in Learn and in matches, the whole-movement match and the panel switching to the sign;
 - the Start ASL pop-up: every word sign's clip id, the local player page and its state, the warm off-screen window, hover / park / new-word / idle-close logic, the pinned Learn video (with Edge and the cursor faked), and the tiles in Learn and the HUD.
 
@@ -470,6 +502,7 @@ fonts/             Boogaloo (game font, SIL Open Font License)
 config.py          settings
 init_db.py         create + seed asl_game.db (upgrades an older letters-only database)
 train_model.py     train classifier (synthetic + calibration + CSVs)
+train_word_signs.py  train the word-sign templates + thresholds from simulated signers (asl/word_templates.npz)
 calibrate.py       guided recording of all letters (dev tool)
 game.py            Learn mode: the single-player trainer (Pygame); also main.py --mode classic
 asl/
@@ -482,6 +515,8 @@ asl/
   dynamic.py       J / Z trajectory recogniser
   wordsigns.py     the 50 word signs + matching against your recordings
   signguide.py     guided word-sign tracking: shape + place, then the movement
+  signsim.py       simulated signers (turned wrists, rough depth, odd timing) for training + stress tests
+  word_templates.npz  trained word-sign templates + per-sign thresholds (train_word_signs.py)
   face.py          face position (BlazeFace) for where a sign is made
   startasl.py      Start ASL video clips + the hover pop-up that plays them
   tracker.py       MediaPipe wrapper, camera, skeleton drawing
