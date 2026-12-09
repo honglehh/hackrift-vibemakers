@@ -1,0 +1,5 @@
+# The website's server (app.py): serves the site, runs multiplayer rooms, retrains the letter model.
+# Everything else (camera, hand tracking, recognition) runs in the player's browser.
+websockets>=13,<18
+numpy>=1.26,<3
+scikit-learn>=1.4,<2

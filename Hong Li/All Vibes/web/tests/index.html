@@ -1,0 +1,103 @@
+<!DOCTYPE html>
+<html lang="en">
+<head><meta charset="utf-8"><title>Sign Off - port tests</title>
+<style>body{font:14px system-ui;margin:20px;background:#111;color:#ddd}.ok{color:#6d6}.bad{color:#f66}pre{white-space:pre-wrap}</style>
+</head>
+<body>
+<h1>JS port vs Python reference</h1>
+<pre id="out">running...</pre>
+<script type="module">
+import { cfg, prefs, loadConfig } from "../js/core/settings.js";
+import { normalizeLandmarks } from "../js/core/features.js";
+import { SignClassifier } from "../js/core/classifier.js";
+import { DynamicRecognizer } from "../js/core/dynamic.js";
+import { setWordSignData, descriptor, WordSignRecognizer } from "../js/core/wordsigns.js";
+import { SignGuide, FreeListener } from "../js/core/signguide.js";
+import { advice } from "../js/core/coach.js";
+
+const out = document.getElementById("out");
+const lines = [];
+let fails = 0;
+const check = (name, ok, detail = "") => {
+  if (!ok) fails++;
+  lines.push(`<span class="${ok ? "ok" : "bad"}">${ok ? "PASS" : "FAIL"}</span> ${name} ${detail}`);
+};
+const maxDiff = (a, b) => Math.max(...Array.from(a, (v, i) => Math.abs(v - b[i])));
+
+try {
+  await loadConfig("../data/");
+  const [model, ws, g] = await Promise.all(["../data/classifier.json", "../data/wordsigns.json", "golden.json"]
+    .map((u) => fetch(u).then((r) => r.json())));
+  setWordSignData(ws);
+  prefs.word_trained = true;
+
+  // classifier
+  const clf = new SignClassifier(model);
+  let worst = 0;
+  for (const c of g.classifier) { clf.reset(); worst = Math.max(worst, maxDiff(clf.probabilities(c.f), c.probs)); }
+  check("classifier probabilities", worst < 1e-4, `max diff ${worst.toExponential(2)}`);
+
+  // coach
+  let coachOk = 0;
+  for (const c of g.coach) if (JSON.stringify(advice(c.live, c.ref, c.target)) === JSON.stringify(c.advice)) coachOk++;
+  check("coach advice", coachOk === g.coach.length, `${coachOk}/${g.coach.length}`);
+
+  // J / Z
+  cfg.FLIP_CAMERA = false;
+  for (const d of g.dynamic) {
+    cfg.REVERSE_STROKES = d.reverse;
+    const rec = new DynamicRecognizer();
+    let w = 0;
+    d.frames.forEach((raw, k) => {
+      rec.update(raw, normalizeLandmarks(raw, "Right"), "Right", 50 + k / 30);
+      w = Math.max(w, Math.abs(rec.scores()[d.letter] - d.scores[k]));
+    });
+    check(`dynamic ${d.letter}`, w < 2e-3, `max score diff ${w.toFixed(4)} (best ${Math.max(...d.scores)})`);
+  }
+
+  // word signs: features, descriptor, guide, recogniser scores, free signing
+  const face = { nose: g.face.nose, height: g.face.height };
+  for (const s of g.signs) {
+    const hands = s.frames.map((f) => ({ raw: f.raw, pixels: f.px, handedness: "Right", score: 1,
+      features: normalizeLandmarks(f.raw, "Right") }));
+    const fd = maxDiff(hands[0].features, s.features0);
+    const dd = maxDiff(descriptor(hands[0].features), s.desc0);
+    const guide = new SignGuide(s.id);
+    const rec = new WordSignRecognizer({});
+    let stageBad = 0, progW = 0, scoreW = 0, si = 0;
+    hands.forEach((h, k) => {
+      const t = 100 + k / g.fps;
+      rec.update(h.raw, h.features, "Right", t, 720, h.pixels);
+      const st = guide.update(h, face, t, false);
+      if (st.stage !== s.guide[k][0]) stageBad++;
+      progW = Math.max(progW, Math.abs(st.progress - s.guide[k][1]));
+      if (si < s.scores.length && s.scores[si][0] === k) {
+        const sc = rec.scores(Object.keys(s.scores[si][1]));
+        for (const [id, v] of Object.entries(s.scores[si][1])) scoreW = Math.max(scoreW, Math.abs(sc[id] - v));
+        si++;
+      }
+    });
+    // free signing
+    const rec2 = new WordSignRecognizer({});
+    const lst = new FreeListener(ws.signs.map((x) => x.id), {}, (ids) => rec2.scores(ids));
+    const got = [];
+    [...hands, ...Array(60).fill(null)].forEach((h, k) => {
+      const t = 100 + k / g.fps;
+      if (h) rec2.update(h.raw, h.features, "Right", t, 720, h.pixels); else rec2.markGap(t);
+      got.push(...lst.update(h, face, t, false).map((e) => e.letter));
+    });
+    const ok = fd < 1e-4 && dd < 1e-3 && stageBad === 0 && progW < 2e-3 && scoreW < 2e-3
+      && JSON.stringify(got) === JSON.stringify(s.free);
+    check(`word ${s.id}`, ok, `feat ${fd.toExponential(1)} desc ${dd.toExponential(1)} stages off ${stageBad} `
+      + `progress ${progW.toFixed(4)} scores ${scoreW.toFixed(4)} free ${JSON.stringify(got)} vs ${JSON.stringify(s.free)}`);
+  }
+} catch (e) {
+  fails++;
+  lines.push(`<span class="bad">ERROR</span> ${e.stack || e}`);
+}
+lines.unshift(fails ? `<b class="bad">${fails} failing</b>` : `<b class="ok">all passed</b>`);
+out.innerHTML = lines.join("\n");
+document.title = fails ? `FAIL ${fails}` : "PASS";
+</script>
+</body>
+</html>

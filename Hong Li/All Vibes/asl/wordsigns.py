@@ -231,7 +231,9 @@ WORD_SIGNS: list[WordSign] = [
         how="Other hand flat, palm up; chop down onto it with the little-finger edge of your flat hand."),
     _ws("GO", ("1", "forward"), [(0, 0), (0.5, 0.2), (0.9, 0.5)], two=True,
         how="Both index fingers point up, then arc forward and out together, pointing away."),
-    _ws("COME", ("1", "back"), [(0.4, 0.4), (0.2, 0.1), (0, 0)], two=True,
+    # palms up, as signers make it (the Start ASL clip): a palm-out definition rejected real signers
+    # at the start shape. No end shape, so curling the fingers back is optional for the recogniser.
+    _ws("COME", ("1", "up"), [(0, 0), (-0.15, -0.25), (-0.3, -0.4)], two=True,
         how="Both index fingers point forward, palms up; curl them back toward you."),
     _ws("BATHROOM", ("T", "out"), SHAKE, diff=2,
         how="T hand (thumb tucked between index and middle), palm out; shake it side to side."),

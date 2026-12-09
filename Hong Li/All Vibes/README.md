@@ -5,6 +5,60 @@ A real-time game for practising ASL with your webcam: the alphabet (A–Z) and
 classifier that rejects sloppy signs, a motion detector for J and Z, a
 template matcher for word signs, SQLite for every prompt, and a Pygame HUD.
 
+## Sign Off is a website now
+
+Everything runs in the browser: Learn, the Digital Friend, multiplayer (rooms with codes, bots,
+survival and sprint), Settings, the layout editor and recording your own signs. Hand tracking (MediaPipe for
+the web) and all recognition run on the player's own computer; the camera picture never leaves it, except the
+small thumbnail opponents see in multiplayer. One small Python server, `app.py`, serves the site, runs the
+multiplayer rooms and retrains the letter model when you record your own letters.
+
+### Run it on your computer
+
+```powershell
+python -m venv .venv
+.\.venv\Scripts\python -m pip install -r requirements-web.txt
+.\.venv\Scripts\python app.py
+```
+
+Then open <http://localhost:8000> in Chrome, Edge or Firefox and allow the camera. The first start downloads
+the two MediaPipe model files (about 8 MB) into `models/`. Friends on the same network can join at
+`http://<your-ip>:8000`, but browsers only allow the camera on `https://` addresses or on `localhost`, so for
+playing with friends, deploy it (below).
+
+### Put it online (HTTPS)
+
+The server is one process with no database to set up, so any host that runs Python works.
+
+- **Render:** New > Blueprint, pick this repository; `render.yaml` sets it up (root folder `Hong Li/All Vibes`,
+  `pip install -r requirements-web.txt`, `python app.py`, health check `/healthz`). Or create a Web Service by
+  hand with those settings.
+- **Railway / Heroku-style hosts:** the `Procfile` (`web: python app.py`) is all they need; set the root
+  directory to this folder.
+- **Fly.io:** `fly launch` from this folder, with the start command `python app.py`.
+
+The server reads `PORT` (and `HOST`) from the environment. Keep it to one instance: the multiplayer rooms live in
+the server's memory.
+
+### Where things are saved
+
+Everything a player chooses stays in their own browser: settings, theme, word style and the screen layout
+(localStorage); letters and word-sign clips they record (IndexedDB); a model retrained from their letters
+(localStorage); and their Gemini key (localStorage, sent only to Google; Settings removes it).
+
+### For developers
+
+- `web/` is the website (plain JavaScript modules, no build step). `web/PORTING.md` maps every desktop module to
+  its web version and explains how to test without a camera.
+- The game data the site loads (`web/data/*.json`) is exported from the Python code and database:
+  `python tools/export_web_data.py --golden`. Run it after changing signs, prompts, the classifier or the
+  friend's script, then open `/tests/index.html` and `/tests/friend.html` on the running server: both must say
+  PASS (they compare the JavaScript with the Python reference outputs).
+- The Python modules below (asl/, friend/, game/, ui/) are the original desktop app. They still produce that
+  data, train the models and hold the room rules the server uses (`network/server.py`).
+
+## The original desktop app
+
 ## Quick start (Windows / PowerShell)
 
 ```powershell
@@ -57,7 +111,7 @@ Errors the game recovers from are still printed once to the terminal, e.g. `[Lea
   - **Words**: how words are played (see below);
   - **Record my own signs** opens Learn in developer mode;
   - **Credits**: who made the game and whose work it uses. Every word-sign video comes from **Start ASL** (startasl.com's free ASL dictionary and their YouTube channel), and the Credits screen links to their site.
-  - The J / Z drawing direction has no button any more: press **V** in Learn, or set `REVERSE_STROKES` in `config.py`.
+  - The J / Z drawing direction is fixed (players cannot flip it); developers can change `REVERSE_STROKES` in `web/js/core/settings.js`.
 - The **Words** button on the Host screen (and **T** in Learn) picks how words are played:
   - **Spell A-Z**: fingerspell each word letter by letter;
   - **ASL signs**: make the word's own ASL sign;
@@ -277,7 +331,6 @@ The 24 static letters plus `NONE` go to the classifier; J and Z go to the trajec
 | T | words as: spell A-Z / ASL sign / spell or sign (saved) |
 | P | pick which words to practise: click words (or arrows + SPACE), A all, N none, 1-3 a whole level, ENTER when done. Nothing picked = every word. Saved; words with no sign are greyed out while words are signed |
 | O | show / hide the hand outline on the camera |
-| V | flip the J/Z drawing direction, if you find you have to draw them backwards (saved; default `REVERSE_STROKES` in `config.py`) |
 | F11 / ESC | fullscreen / quit |
 
 The level, mode, words and pick settings under the how-to card are chips you can click. The tip card always shows how to make the current letter or sign as numbered steps; when the Coach spots something to fix ("Curl your ring finger") it appears as a pink line above the steps, and the card turns warm if you've been on one letter a while. Under the camera, **Detected** shows the letter it reads, a plain verdict ("Looks like B", "Not sure yet") and one **match** bar with a mark for how much is needed. The raw numbers (top-3, margin, word-sign scores) are shown only in developer mode (F12). For word signs, the dashed ring on the camera shows where to start: forehead and face signs accept your hand anywhere around your head, including beside it (a salute at your temple for HELLO).

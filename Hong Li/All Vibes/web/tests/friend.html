@@ -1,0 +1,32 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><title>Friend port tests</title>
+<style>body{font:14px system-ui;margin:20px;background:#111;color:#ddd}.ok{color:#6d6}.bad{color:#f66}pre{white-space:pre-wrap}</style></head>
+<body><h1>Friend animation: JS vs Python</h1><pre id="out">running...</pre>
+<script type="module">
+import { loadData } from "../js/core/data.js";
+import { setFriendData, animate, armPose, handDirection, FR } from "../js/friend/signing.js";
+const out = document.getElementById("out"); const lines = []; let fails = 0;
+const check = (n, ok, d = "") => { if (!ok) fails++; lines.push(`<span class="${ok ? "ok" : "bad"}">${ok ? "PASS" : "FAIL"}</span> ${n} ${d}`); };
+const md = (a, b) => Math.max(0, ...a.flat(3).map((v, i) => Math.abs(v - b.flat(3)[i])));
+try {
+  await loadData();
+  const [fd, g] = await Promise.all(["../data/friend.json", "friend_golden.json"].map((u) => fetch(u).then((r) => r.json())));
+  setFriendData(fd);
+  for (const turn of g.turns) {
+    let wf = 0, wo = 0, wa = 0, wt = 0, meta = 0, wArm = 0;
+    for (const e of turn.frames) {
+      const f = animate(turn.phrase, e.t);
+      wf = Math.max(wf, md(f.features, e.f)); wo = Math.max(wo, md(f.offset, e.off)); wa = Math.max(wa, md(f.anchor, e.anchor));
+      wo = Math.max(wo, md(f.other[0], e.other[0]), md(f.other[1], e.other[1]), md(f.other[2], e.other[2]));
+      if (f.trail.length !== e.trail.length) meta++; else if (f.trail.length) wt = Math.max(wt, md(f.trail, e.trail));
+      if (f.letter !== e.letter || f.step !== e.step || f.item !== e.item || f.place !== e.place || f.two !== e.two || f.moving !== e.moving) meta++;
+      const arm = armPose([FR.consts.CARD_W / 2 + f.anchor[0], f.anchor[1]], 1, handDirection(f.features));
+      wArm = Math.max(wArm, md(arm, e.arm));
+    }
+    check(`turn ${turn.name}`, wf < 2e-3 && wo < 2e-2 && wa < 2e-2 && wt < 5e-2 && meta === 0 && wArm < 5e-2,
+      `features ${wf.toFixed(5)} offsets/other ${wo.toFixed(4)} anchor ${wa.toFixed(4)} trail ${wt.toFixed(4)} meta-off ${meta} arm ${wArm.toFixed(4)}`);
+  }
+} catch (e) { fails++; lines.push(`<span class="bad">ERROR</span> ${e.stack || e}`); }
+lines.unshift(fails ? `<b class="bad">${fails} failing</b>` : `<b class="ok">all passed</b>`);
+out.innerHTML = lines.join("\n"); document.title = fails ? `FAIL ${fails}` : "PASS";
+</script></body></html>

@@ -1,0 +1,14 @@
+# Render blueprint for the Sign Off website. The project lives in a subfolder of the repository,
+# hence rootDir. One instance: the multiplayer rooms are kept in the server's memory.
+services:
+  - type: web
+    name: sign-off
+    runtime: python
+    rootDir: Hong Li/All Vibes
+    plan: free
+    buildCommand: pip install -r requirements-web.txt
+    startCommand: python app.py
+    healthCheckPath: /healthz
+    envVars:
+      - key: PYTHON_VERSION
+        value: "3.12.8"
