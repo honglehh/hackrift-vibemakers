@@ -65,6 +65,9 @@ DISPLAY = {"STOP": ("OPEN-B", "across"), "WHEN": ("1", "across"),
            "YOU": ("1", "at-you"), "ME": ("1", "at-me")}
 # Orientations only the friend uses (the recogniser's ORIENT is left alone).
 FRIEND_ORIENT = {
+    # palm up with the fingers angled forward and in, as a relaxed hand really is - not straight across,
+    # which would need the forearm held out sideways at hand height
+    "up": [("z", -35), ("x", -60)],
     "at-you": [("x", 55), ("z", -22)],               # index tipped toward you (and pushed forward: PUSH)
     "at-me": [("y", 180), ("z", -60), ("x", 25)],    # index pointing across at its own chest
 }
