@@ -17,7 +17,7 @@ import cv2
 import numpy as np
 
 import config
-import ui_toolkit as ui
+from ui import toolkit as ui
 
 CUSTOM_FILE = config.ROOT / "friend_avatar.png"
 FIGURE_SCALE = 1.16            # the character is drawn at 1.0 then enlarged to fill the card

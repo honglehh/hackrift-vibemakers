@@ -50,7 +50,7 @@ class Overlay(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         import pygame
-        import game
+        from game import learn as game
         cls.pg, cls.game = pygame, game
         pygame.init()
         cls.g = game.Game(argparse.Namespace(difficulty=None, mode="mixed", camera=0))

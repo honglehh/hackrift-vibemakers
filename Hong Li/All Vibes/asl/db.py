@@ -106,7 +106,7 @@ def random_prompt(conn, difficulty: int | None = None, prompt_type: str | None =
     if row is None and (difficulty or prompt_type or exclude_id is not None):
         return random_prompt(conn, style=style)  # filters too narrow: fall back to anything
     if row is None:
-        raise RuntimeError("No prompts in database. Run: python init_db.py")
+        raise RuntimeError("No prompts in database. Run: python asl/init_db.py")
     if row["prompt_type"] == "word" and style in ("sign", "both") and not row["sign_id"] \
             and prompt_type is None:
         # mixed mode: a word without a sign can't be signed - pick one that can

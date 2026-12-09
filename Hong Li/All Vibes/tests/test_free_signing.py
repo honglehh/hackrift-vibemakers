@@ -13,7 +13,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import numpy as np  # noqa: E402
 
 import config  # noqa: E402
-import friend as fr  # noqa: E402
+from friend import chat as fr  # noqa: E402
 import test_wordsigns as T  # noqa: E402
 from asl import signguide as G, wordsigns as W  # noqa: E402
 

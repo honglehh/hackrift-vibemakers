@@ -2,9 +2,11 @@
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
-DB_PATH = ROOT / "asl_game.db"
+DATA_DIR = ROOT / "data"                 # database, layout, settings, recordings
+ASSETS_DIR = ROOT / "assets"             # fonts
+DB_PATH = DATA_DIR / "asl_game.db"
 MODELS_DIR = ROOT / "models"
-DATA_DIR = ROOT / "data"
+LAYOUT_PATH = DATA_DIR / "layout_config.json"
 CLASSIFIER_PATH = MODELS_DIR / "asl_classifier.joblib"
 CALIBRATION_CSV = DATA_DIR / "calibration.csv"
 EXTERNAL_CSV_DIR = DATA_DIR / "external"
@@ -55,7 +57,7 @@ DEV_TOOLS_AVAILABLE = True
 DEV_SAMPLES_PER_LETTER = 60   # frames captured per R press (~2 s)
 DEV_SAMPLES_NONE = 240        # frames captured for the NONE class
 
-SETTINGS_PATH = ROOT / "user_settings.json"
+SETTINGS_PATH = DATA_DIR / "user_settings.json"
 PLAYER_NAME = "Player"        # remembered from the menu's name box
 # How words are played: "spell" = fingerspell A-Z, "sign" = make the word's own
 # ASL sign, "both" = spell it, then sign it. Chosen in the menu / T in Learn.

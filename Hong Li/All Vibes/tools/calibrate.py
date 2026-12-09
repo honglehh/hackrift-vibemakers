@@ -3,17 +3,19 @@
 Walks through each static letter: read the tip, press SPACE, hold the sign
 while it records (~2 s, move it slightly for variety). The last step records
 NONE: wiggle your hand through random, non-letter shapes and transitions.
-Samples are stored in asl_game.db; then run `python train_model.py`.
+Samples are stored in asl_game.db; then run `python tools/train_model.py`.
 (The in-game developer mode, F12 in game.py, does the same thing per letter.)
 
 Usage:
-    python calibrate.py                     # all 24 static letters + NONE
-    python calibrate.py --letters MNSTE     # just the ones you struggle with
-    python calibrate.py --samples 80 --train   # more samples, retrain at the end
+    python tools/calibrate.py                     # all 24 static letters + NONE
+    python tools/calibrate.py --letters MNSTE     # just the ones you struggle with
+    python tools/calibrate.py --samples 80 --train   # more samples, retrain at the end
 
 Keys: SPACE record | S skip | B back | ESC save & quit
 """
 from __future__ import annotations
+import sys as _sys, pathlib as _pl
+_sys.path.insert(0, str(_pl.Path(__file__).resolve().parents[1]))  # lets `python path/to/file.py` find the project packages
 
 import argparse
 import subprocess
@@ -125,9 +127,9 @@ def main():
     cv2.destroyAllWindows()
     print(f"Saved {saved} samples to {config.DB_PATH} (table calibration_samples)")
     if args.train and saved:
-        subprocess.run([sys.executable, str(config.ROOT / "train_model.py")], check=False)
+        subprocess.run([sys.executable, "-m", "tools.train_model"], cwd=str(config.ROOT), check=False)
     elif saved:
-        print("Now run: python train_model.py")
+        print("Now run: python tools/train_model.py")
 
 
 if __name__ == "__main__":

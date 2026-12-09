@@ -60,7 +60,7 @@ class ReferenceHand(unittest.TestCase):
     def test_every_letter_fits_centred_in_its_card(self):
         import numpy as np
         import pygame
-        import game
+        from game import learn as game
         pygame.init()
         box = pygame.Rect(100, 50, 180, 190)
         for L in "ABCDEFGHIJKLMNOPQRSTUVWXYZ":
@@ -80,7 +80,7 @@ class ReferenceHand(unittest.TestCase):
         import time
         import numpy as np
         import pygame
-        import game
+        from game import learn as game
         g = game.Game(argparse.Namespace(difficulty=None, mode="mixed", camera=0))
         g.prompt.sequence, g.step = ["B"], 0
 

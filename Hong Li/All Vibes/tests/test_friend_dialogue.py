@@ -16,14 +16,15 @@ from types import SimpleNamespace
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import config  # noqa: E402
-import friend  # noqa: E402
+from friend import chat as friend  # noqa: E402
 config.FRIEND_BRAIN = "auto"
 config.FRIEND_FREE = False                   # pick-an-answer signing unless a test says so                 # tests never follow your saved Brain choice
 from asl.wordsigns import handshape_features  # noqa: E402
-import friend_avatar as av  # noqa: E402
-import friend_script as sc  # noqa: E402
-import ui_toolkit as ui  # noqa: E402
-from asl import db, gemini  # noqa: E402
+from friend import avatar as av  # noqa: E402
+from friend import script as sc  # noqa: E402
+from ui import toolkit as ui  # noqa: E402
+from asl import db
+from friend import gemini  # noqa: E402
 
 _conn = db.connect()
 SIGNS = db.load_signs(_conn)

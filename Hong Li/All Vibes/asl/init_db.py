@@ -1,8 +1,8 @@
 """Create and seed asl_game.db.
 
 Usage:
-    python init_db.py           # create if missing (keeps existing data)
-    python init_db.py --reset   # recreate signs/prompts (your recordings are kept)
+    python asl/init_db.py           # create if missing (keeps existing data)
+    python asl/init_db.py --reset   # recreate signs/prompts (your recordings are kept)
 
 Signs are the 26 letters plus 50 everyday word signs (asl/wordsigns.py). A
 word prompt is stored with its fingerspelling; prompts.sign_id links it to its
@@ -11,6 +11,8 @@ An older database (letters only) is upgraded in place, keeping your recordings
 and any reference hands you set in developer mode.
 """
 from __future__ import annotations
+import sys as _sys, pathlib as _pl
+_sys.path.insert(0, str(_pl.Path(__file__).resolve().parents[1]))  # lets `python path/to/file.py` find the project packages
 
 import argparse
 import json

@@ -1,6 +1,6 @@
 """ASL Fingerspelling Trainer - main game.
 
-    python game.py [--camera 0] [--difficulty 1|2|3] [--mode mixed|alphabet|word]
+    python game/learn.py [--camera 0] [--difficulty 1|2|3] [--mode mixed|alphabet|word]
 
 Keys: SPACE skip prompt | 1/2/3 difficulty, 0 any | M mixed, L letters, W words
       T words as: spell A-Z / make the ASL sign / both
@@ -14,6 +14,8 @@ Developer mode (F12 or --dev; removed when config.DEV_TOOLS_AVAILABLE = False):
       ENTER retrain in the background, then hot-load the new model
 """
 from __future__ import annotations
+import sys as _sys, pathlib as _pl
+_sys.path.insert(0, str(_pl.Path(__file__).resolve().parents[1]))  # lets `python path/to/file.py` find the project packages
 
 import argparse
 import dataclasses
@@ -104,7 +106,7 @@ def init_render_scale() -> float:
     pygame.init / creating the window."""
     global S
     try:
-        import ui_toolkit
+        from ui import toolkit as ui_toolkit
         S = ui_toolkit.enable_hidpi((W, H))
     except Exception as exc:  # noqa: BLE001 - fall back to 1:1
         config.log_error("display scale", exc)
@@ -137,7 +139,7 @@ _BG_CACHE: dict = {}
 def set_theme(name=None) -> str:
     """Use ui_toolkit theme ``name`` (default: the one saved in Settings) for everything Learn draws."""
     global THEME
-    import ui_toolkit as ui
+    from ui import toolkit as ui
     th = ui.get_theme(name or config.THEME)
     if not th.light:                     # Learn is drawn in the light "sticker" style only
         th = ui.get_theme("FESTIVAL")
@@ -158,7 +160,7 @@ def fill_bg(surf):
     img = _BG_CACHE.get(size)
     if img is None:
         try:
-            import ui_toolkit
+            from ui import toolkit as ui_toolkit
             bgr = ui_toolkit.festival_background(size[0], size[1], THEME, bunting=False, confetti=0.7)
             rgb = np.ascontiguousarray(bgr[:, :, ::-1])
             img = pygame.image.frombuffer(rgb.tobytes(), size[:2], "RGB").copy()
@@ -477,7 +479,7 @@ class SFont:
     def __init__(self, name, size, bold=False, weight=None):
         path, k = None, 1.0
         try:
-            import ui_toolkit
+            from ui import toolkit as ui_toolkit
             path = ui_toolkit.font_path(weight or ("bold" if bold else "regular"))
             k = ui_toolkit.font_scale(weight or ("bold" if bold else "regular"))
         except Exception as exc:  # noqa: BLE001 - the font's size tweak is optional
@@ -988,7 +990,7 @@ class Game:
         self.dev_status = ("Retraining in the background (~20 s); keep playing...", ACCENT)
 
         def work():
-            proc = subprocess.run([sys.executable, str(config.ROOT / "train_model.py")],
+            proc = subprocess.run([sys.executable, "-m", "tools.train_model"], cwd=str(config.ROOT),
                                   capture_output=True, text=True)
             lines = [ln.strip() for ln in proc.stdout.splitlines()]
             keep = [ln for ln in lines if "held-out accuracy" in ln or "accepted correctly" in ln]
@@ -1706,7 +1708,7 @@ def handle_dev_key(game: Game, k: int, shift: bool, now) -> bool:
 
 
 def ensure_assets():
-    import init_db
+    from asl import init_db
     if not config.DB_PATH.exists():
         init_db.create()
     else:
@@ -1717,7 +1719,7 @@ def ensure_assets():
             init_db.create(quiet=True)
     if not config.CLASSIFIER_PATH.exists():
         print("No trained model yet - training the synthetic bootstrap model (~15 s)...")
-        subprocess.run([sys.executable, str(config.ROOT / "train_model.py")], check=True)
+        subprocess.run([sys.executable, "-m", "tools.train_model"], cwd=str(config.ROOT), check=True)
 
 
 class LearnSession:

@@ -1,4 +1,4 @@
-"""Train the word-sign recogniser on simulated signers: python train_word_signs.py
+"""Train the word-sign recogniser on simulated signers: python tools/train_word_signs.py
 
 The built-in templates are one tidy, textbook take on each sign. Real people turn their wrist,
 start a little off, change the hand shape earlier or later, move bigger or smaller, and the
@@ -14,6 +14,8 @@ tracker's depth is rough. This script:
 
 Takes a minute or two. Re-run it after changing a sign in asl/wordsigns.py."""
 from __future__ import annotations
+import sys as _sys, pathlib as _pl
+_sys.path.insert(0, str(_pl.Path(__file__).resolve().parents[1]))  # lets `python path/to/file.py` find the project packages
 
 import argparse
 import time

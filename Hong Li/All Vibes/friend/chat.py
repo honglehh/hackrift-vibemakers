@@ -42,15 +42,16 @@ import cv2
 import numpy as np
 
 import config
-import friend_avatar as av
-import friend_script as sc
-import ui_toolkit as ui
-from asl import db, gemini, startasl
+from friend import avatar as av
+from friend import script as sc
+from ui import toolkit as ui
+from asl import db, startasl
+from friend import gemini
 from asl.handart import palm_length, render_hand
 from asl.signguide import UNDO, FreeSign
-from asl.voice import Voice
+from friend.voice import Voice
 from asl.wordsigns import display as sign_display, spelling
-from multiplayer_ui import Speller, draw_word, open_window
+from game.multiplayer import Speller, draw_word, open_window
 
 WINDOW = "Digital Friend"
 W, H = 1280, 720
@@ -74,7 +75,7 @@ FREE_SPELLING = 1.5                           # free signing: this soon after a 
 FREE_WORD_GAP = 2.5                           # free signing: a pause this long between letters starts a new word
 
 # ----------------------------------------------------------------------------- vocabulary
-from friend_signing import SIGN_WORDS  # noqa: E402 - "THANK YOU" -> WordSign (one shared table)
+from friend.signing import SIGN_WORDS  # noqa: E402 - "THANK YOU" -> WordSign (one shared table)
 DICT_WORDS = sorted(SIGN_WORDS)                           # the dictionary, A to Z
 FALLBACK_SPELL = ["CAT", "DOG", "SUN", "HAT", "CUP", "BIG", "BAD", "SAD", "YES", "NO", "ME", "YOU",
                   "GO", "EAT", "BOY", "HOW", "WHO", "WHY", "BOOK", "FISH", "GOOD", "HOME", "LOVE",
@@ -561,7 +562,7 @@ def make_brain(name="Player", signs=None, kind=None):
 
 # ----------------------------------------------------------------------------- the friend's hands
 # (in friend_signing.py; re-exported here so friend.animate, friend.PALM ... keep working)
-from friend_signing import (  # noqa: E402,F401
+from friend.signing import (  # noqa: E402,F401
     PALM, MOTION, FIGURE, BODY, PLACE_XY, SPOT, CONTACT, BASE, DISPLAY, TURNS, FLIP_Y, BASE_DROP, PATH_SCALE,
     ARM_W, ARM_ELBOW_W, UPPER_ARM_W, WRIST_MIN, WRIST_MAX, UPPER_ARM, FOREARM_LEN, HANG, HAND_PULL, ELBOW_IN,
     HandFrame, TEMPO, LETTER_SECONDS, LETTER_MORPH, SIGN_LEAD, SIGN_TAIL, RAISE,
@@ -1675,7 +1676,7 @@ def run(*, name=None, camera_index=config.CAMERA_INDEX, theme=ui.DEFAULT_THEME, 
         close_window=True, brain=None) -> bool:
     """Chat with the friend until ESC. ``window`` may be the menu's. False = window was closed."""
     from asl.classifier import SignClassifier
-    from game import VisionWorker, sign_refs
+    from game.learn import VisionWorker, sign_refs
 
     conn = db.connect()
     signs = db.load_signs(conn)
@@ -1731,6 +1732,6 @@ def run(*, name=None, camera_index=config.CAMERA_INDEX, theme=ui.DEFAULT_THEME, 
 
 
 if __name__ == "__main__":
-    from game import ensure_assets
+    from game.learn import ensure_assets
     ensure_assets()
     run()

@@ -12,8 +12,8 @@ import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import config  # noqa: E402
-import server  # noqa: E402
-from network_client import THUMB_SIZE, NetworkClient, decode_thumb, encode_thumb  # noqa: E402
+from network import server  # noqa: E402
+from network.client import THUMB_SIZE, NetworkClient, decode_thumb, encode_thumb  # noqa: E402
 
 WORDS = [{"text": "AB", "seq": ["A", "B"]}, {"text": "CAT", "seq": ["C", "A", "T"]}]
 

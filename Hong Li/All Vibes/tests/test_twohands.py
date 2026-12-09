@@ -151,7 +151,7 @@ class CameraWorker(unittest.TestCase):
     """The real VisionWorker frame step with a fake tracker that reports two hands."""
 
     def run_frames(self, hands_per_frame):
-        import game
+        from game import learn as game
         from asl.classifier import SignClassifier
 
         class Tracker:

@@ -236,7 +236,7 @@ class Hover(unittest.TestCase):
 class Tiles(unittest.TestCase):
     def test_learn_tile_follows_the_word(self):
         import pygame
-        import game
+        from game import learn as game
         pygame.init()
         g = game.Game(argparse.Namespace(difficulty=None, mode="word", camera=0, style="both"))
         g.video_ok = True
@@ -262,7 +262,7 @@ class Tiles(unittest.TestCase):
 
     def test_learn_word_sign_video_replaces_the_hand_diagram(self):
         import pygame
-        import game
+        from game import learn as game
         pygame.init()
         g = game.Game(argparse.Namespace(difficulty=None, mode="word", camera=0, style="both"))
         g.video_ok = True
@@ -288,8 +288,8 @@ class Tiles(unittest.TestCase):
         self.assertIsNone(g.video_box)                         # spelling: the hand diagram is back
 
     def test_hud_tile(self):
-        import multiplayer_ui as mui
-        import ui_toolkit as ui
+        from game import multiplayer as mui
+        from ui import toolkit as ui
         conn = db.connect()
         signs = db.load_signs(conn)
         conn.close()

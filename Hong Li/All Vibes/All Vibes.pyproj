@@ -4,7 +4,7 @@
     <SchemaVersion>2.0</SchemaVersion>
     <ProjectGuid>c9f3d806-7b94-4064-855d-a2b4ba2ea2a0</ProjectGuid>
     <ProjectHome>.</ProjectHome>
-    <StartupFile>game.py</StartupFile>
+    <StartupFile>main.py</StartupFile>
     <SearchPath>
     </SearchPath>
     <WorkingDirectory>.</WorkingDirectory>
@@ -21,23 +21,50 @@
     <EnableUnmanagedDebugging>false</EnableUnmanagedDebugging>
   </PropertyGroup>
   <ItemGroup>
-    <Compile Include="All_Vibes.py" />
-    <Compile Include="config.py" />
-    <Compile Include="game.py" />
-    <Compile Include="init_db.py" />
-    <Compile Include="train_model.py" />
-    <Compile Include="calibrate.py" />
-    <Compile Include="asl\__init__.py" />
+    <Compile Include="main.py" />
     <Compile Include="asl\classifier.py" />
+    <Compile Include="asl\coach.py" />
     <Compile Include="asl\datasets.py" />
     <Compile Include="asl\db.py" />
     <Compile Include="asl\dynamic.py" />
+    <Compile Include="asl\face.py" />
     <Compile Include="asl\features.py" />
+    <Compile Include="asl\handart.py" />
     <Compile Include="asl\handmodel.py" />
+    <Compile Include="asl\init_db.py" />
+    <Compile Include="asl\signguide.py" />
+    <Compile Include="asl\signsim.py" />
+    <Compile Include="asl\startasl.py" />
     <Compile Include="asl\tracker.py" />
+    <Compile Include="asl\twohands.py" />
+    <Compile Include="asl\wordsigns.py" />
+    <Compile Include="config.py" />
+    <Compile Include="friend\avatar.py" />
+    <Compile Include="friend\chat.py" />
+    <Compile Include="friend\gemini.py" />
+    <Compile Include="friend\script.py" />
+    <Compile Include="friend\signing.py" />
+    <Compile Include="friend\voice.py" />
+    <Compile Include="game\learn.py" />
+    <Compile Include="game\menu.py" />
+    <Compile Include="game\multiplayer.py" />
+    <Compile Include="network\client.py" />
+    <Compile Include="network\server.py" />
+    <Compile Include="tools\calibrate.py" />
+    <Compile Include="tools\train_model.py" />
+    <Compile Include="tools\train_word_signs.py" />
+    <Compile Include="ui\layout.py" />
+    <Compile Include="ui\toolkit.py" />
   </ItemGroup>
   <ItemGroup>
     <Folder Include="asl\" />
+    <Folder Include="assets\" />
+    <Folder Include="data\" />
+    <Folder Include="friend\" />
+    <Folder Include="game\" />
+    <Folder Include="network\" />
+    <Folder Include="tools\" />
+    <Folder Include="ui\" />
     <Content Include="requirements.txt" />
     <Content Include="README.md" />
   </ItemGroup>

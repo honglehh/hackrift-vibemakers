@@ -19,7 +19,7 @@ from dataclasses import dataclass
 import cv2
 import numpy as np
 
-import friend_avatar as av
+from friend import avatar as av
 from asl.features import normalize_landmarks
 from asl.handart import palm_length
 from asl.handmodel import EXT, TOGETHER, HandPose, _abs, _thumb_target, build_landmarks

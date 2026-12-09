@@ -12,9 +12,9 @@ from unittest import mock
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 import config  # noqa: E402
-import friend  # noqa: E402
+from friend import chat as friend  # noqa: E402
 from asl import db  # noqa: E402
-from asl.voice import Voice, speakable  # noqa: E402
+from friend.voice import Voice, speakable  # noqa: E402
 
 _conn = db.connect()
 SIGNS = db.load_signs(_conn)
@@ -106,7 +106,7 @@ class DiskCache(unittest.TestCase):
 
     def test_old_lines_are_pruned_and_junk_is_ignored(self):
         import os
-        from asl import voice as voice_mod
+        from friend import voice as voice_mod
         calls = []
         v, _ = self.voice(calls)
         with mock.patch.object(voice_mod, "CACHE_FILES", 3):
@@ -135,7 +135,7 @@ class Speaking(unittest.TestCase):
 
     def test_natural_voice_comes_back_after_a_quota_error(self):
         import urllib.error
-        from asl import voice as voice_mod
+        from friend import voice as voice_mod
         v, proc = fake_voice()
         v.use_cloud("k")
         self.assertTrue(v.natural)

@@ -15,8 +15,9 @@ from unittest import mock
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 import config  # noqa: E402
-import friend  # noqa: E402
-from asl import db, gemini  # noqa: E402
+from friend import chat as friend  # noqa: E402
+from asl import db
+from friend import gemini  # noqa: E402
 
 config.FRIEND_BRAIN = "auto"
 _conn = db.connect()

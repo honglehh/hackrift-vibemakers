@@ -11,8 +11,8 @@ import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import config  # noqa: E402
-import multiplayer_ui as mui  # noqa: E402
-import server  # noqa: E402
+from game import multiplayer as mui  # noqa: E402
+from network import server  # noqa: E402
 from asl import db  # noqa: E402
 
 Pred = namedtuple("Pred", "label")

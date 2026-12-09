@@ -22,7 +22,7 @@ import cv2
 import numpy as np
 
 import config
-import ui_toolkit as ui
+from ui import toolkit as ui
 from asl import startasl
 
 WINDOW = "Sign Off"
@@ -44,7 +44,7 @@ CREDITS = (
 class Menu:
     def __init__(self, camera_index=config.CAMERA_INDEX, layout_path=None, theme=None):
         self.camera_index = camera_index
-        self.layout_path = layout_path or str(config.ROOT / "layout_config.json")
+        self.layout_path = layout_path or str(config.LAYOUT_PATH)
         self.theme = ui.use_theme(theme or config.THEME)
         self.ui = ui.UIManager(self.theme)
         self.screen = "main"
@@ -58,7 +58,7 @@ class Menu:
         self._bg = None
         self.poses = {}
         try:
-            import server
+            from network import server
             self.poses = server.load_canonical_poses()
         except Exception as exc:  # noqa: BLE001 - the menu works without the animation
             config.log_error("menu animation", exc)
@@ -307,7 +307,7 @@ class Menu:
     def launch_learn(self, dev=False):
         """Run Learn mode (game.LearnSession) inside the menu window, then come back.
         dev=True opens it in developer mode (record your own letters and word signs)."""
-        import game
+        from game import learn as game
         self.draw_busy("Opening Learn mode...")
         game.S = ui.render_scale()                 # same pixel density as the menu
         cv2.setMouseCallback(WINDOW, lambda *a: None)
@@ -349,7 +349,7 @@ class Menu:
 
     def play_offline(self):
         """Host screen, offline: a match against bots in this process (no server, no network)."""
-        from multiplayer_ui import LocalClient
+        from game.multiplayer import LocalClient
         ms = self.match_settings()
         client = LocalClient(self.name, bots=max(1, self.bots["solo"]), bot_speed=self.bot_speed,
                              match_mode=ms["mode"], duration=ms["duration"],
@@ -360,7 +360,7 @@ class Menu:
         """Chat with your Digital Friend (friend.py), inside the menu window, then come back."""
         self.draw_busy("Waking up your Digital Friend...")
         try:
-            import friend
+            from friend import chat as friend
             friend.run(name=self.name, camera_index=self.camera_index, theme=self.theme.name,
                      window=WINDOW, close_window=False)
         except Exception as exc:  # noqa: BLE001 - show it and stay in the menu
@@ -370,8 +370,8 @@ class Menu:
         self.show(self.screen)
 
     def host_game(self):
-        import server
-        from network_client import NetworkClient
+        from network import server
+        from network.client import NetworkClient
         room_name = (self.ui.get("room").text.strip() if self.ui.get("room") else "") or \
             f"{self.name}'s room"
         self.draw_busy("Starting server...")
@@ -395,7 +395,7 @@ class Menu:
 
     def join_code(self, text):
         """Room code (or, as a fallback, an IP address) -> check the room exists -> join."""
-        from network_client import join_url, probe_server
+        from network.client import join_url, probe_server
         text = text.strip()
         url = join_url(text)
         if url is None:
@@ -414,12 +414,12 @@ class Menu:
         self.join(url, info.get("name") or text.upper())
 
     def join(self, url, label):
-        from network_client import NetworkClient
+        from network.client import NetworkClient
         self.play(NetworkClient(url, name=self.name), mode="battle")
         self.say(f"Left {label}.", self.theme.muted)
 
     def play(self, client, mode, host_info=None, host_code=None):
-        import multiplayer_ui
+        from game import multiplayer as multiplayer_ui
         self.draw_busy("Starting camera + hand tracker...")
         try:
             multiplayer_ui.run(client, camera_index=self.camera_index, layout_path=self.layout_path,
@@ -443,7 +443,7 @@ class Menu:
     def edit_layout(self):
         """Settings > Edit Layout: the in-game screen with 9 sample opponents and the
         layout editor open. Save / Reset / Exit are on the editor's toolbar."""
-        import multiplayer_ui
+        from game import multiplayer as multiplayer_ui
         from asl import db
         conn = db.connect()
         try:
@@ -474,7 +474,7 @@ class Menu:
 
     # ------------------------------------------------------------------ window + loop
     def open(self):
-        from multiplayer_ui import open_window
+        from game.multiplayer import open_window
         open_window(WINDOW, W, H)
         self.ui.attach(WINDOW)
         self.canvas = ui.new_canvas(W, H)
@@ -568,7 +568,7 @@ class Menu:
             for i in range(len(DIFFICULTY)):
                 self.ui.get(f"diff{i}").on = i == self.difficulty
             if not self.offline:
-                import server
+                from network import server
                 ui.draw_text(c, f"Your room code will be  {server.room_code()}  - friends type it to join",
                              (W / 2, 690), scale=0.5, anchor="center", color=th.muted, shadow=False)
             else:
@@ -654,7 +654,7 @@ class Menu:
         a, b = SPELL[i - 1], SPELL[i]
         pa, pb = self.poses.get(a), self.poses.get(b)
         if pa and pb:
-            from multiplayer_ui import draw_bot_skeleton
+            from game.multiplayer import draw_bot_skeleton
             pts = [[(1 - k) * p[0] + k * q[0], (1 - k) * p[1] + k * q[1]] for p, q in zip(pa, pb)]
             if th.light:
                 draw_bot_skeleton(c, (x + 40, y + 40, w - 80, h - 190), pts, "#FFFFFF",
@@ -662,7 +662,7 @@ class Menu:
             else:
                 draw_bot_skeleton(c, (x + 40, y + 40, w - 80, h - 190), pts, th.accent)
         # the word with the current letter highlighted
-        from multiplayer_ui import draw_word
+        from game.multiplayer import draw_word
         if th.light:
             ui.draw_sticker(c, (x + 40, y + h - 120, w - 80, 80), th.panel, th, border_radius=20,
                             depth=4)
@@ -689,7 +689,7 @@ def _upper_code(box):
 
 
 def main():
-    from game import ensure_assets
+    from game.learn import ensure_assets
     ensure_assets()
     Menu().run()
 

@@ -21,7 +21,7 @@ import cv2
 import numpy as np
 
 import config
-import ui_toolkit as ui
+from ui import toolkit as ui
 from asl import db
 from asl import startasl
 from asl.coach import Coach
@@ -40,7 +40,7 @@ class LocalClient:
 
     def __init__(self, name="You", bots=0, bot_speed=0.7, match_mode="survival", duration=120.0,
                  word_style="spell"):
-        import server
+        from network import server
         self._server = server
         self.room_obj = server.Room(bots=bots, bot_speed=bot_speed,
                                     poses=server.load_canonical_poses(),
@@ -263,7 +263,7 @@ def tile_order(players: list, me_id) -> list:
 
 # ----------------------------------------------------------------------------- the HUD
 class BattleHUD:
-    def __init__(self, client, signs, *, layout_path="layout_config.json", theme=ui.DEFAULT_THEME,
+    def __init__(self, client, signs, *, layout_path=str(config.LAYOUT_PATH), theme=ui.DEFAULT_THEME,
                  mode="battle"):
         self.client, self.signs, self.mode = client, signs, mode
         self.layout = ui.Layout.load(layout_path)
@@ -1202,20 +1202,20 @@ class BattleHUD:
 
 
 # ----------------------------------------------------------------------------- main loop
-def run(client, *, camera_index=config.CAMERA_INDEX, layout_path="layout_config.json",
+def run(client, *, camera_index=config.CAMERA_INDEX, layout_path=str(config.LAYOUT_PATH),
         theme=ui.DEFAULT_THEME, mode="battle", window=WINDOW, host_info=None, host_code=None,
         close_window=True):
     """Play until ESC. ``window`` may be an existing window (the menu's); ``host_info``
     is shown in the header when this machine hosts the server."""
     from asl.classifier import SignClassifier
-    from game import VisionWorker
+    from game.learn import VisionWorker
 
     conn = db.connect()
     signs = db.load_signs(conn)
     conn.close()
     classifier = SignClassifier()
     worker = VisionWorker(camera_index, classifier, {k: s.min_confidence for k, s in signs.items()})
-    from game import sign_refs
+    from game.learn import sign_refs
     worker.sign_refs = sign_refs(signs)
     worker.start()
     client.start()

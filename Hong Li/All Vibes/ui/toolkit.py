@@ -5,7 +5,7 @@ layered straight on top of a live webcam frame. Only ``numpy`` and ``cv2`` are
 required; nothing in here knows about ASL, so the module can be reused in any
 OpenCV project.
 
-    python ui_toolkit.py          # interactive sandbox / standalone layout editor (ui_layout.py)
+    python ui/toolkit.py          # interactive sandbox / standalone layout editor (ui_layout.py)
 
 Sections (search for the headers):
 
@@ -29,6 +29,8 @@ The low-level helpers ``shape_mask``, ``composite``, ``apply_*`` and
 ``paint_mask`` work in raw canvas pixels.
 """
 from __future__ import annotations
+import sys as _sys, pathlib as _pl
+_sys.path.insert(0, str(_pl.Path(__file__).resolve().parents[1]))  # lets `python path/to/file.py` find the project packages
 
 import copy
 import math
@@ -877,7 +879,7 @@ _FONT_FILES = {
                 "ariblk.ttf", "segoeuib.ttf", "arialbd.ttf", "DejaVuSans-Bold.ttf",
                 "LiberationSans-Bold.ttf"),
 }
-_FONT_DIRS = (Path(__file__).resolve().parent / "fonts", Path("C:/Windows/Fonts"), Path.home() / "AppData/Local/Microsoft/Windows/Fonts",
+_FONT_DIRS = (Path(__file__).resolve().parents[1] / "assets" / "fonts", Path("C:/Windows/Fonts"), Path.home() / "AppData/Local/Microsoft/Windows/Fonts",
               Path("/System/Library/Fonts"), Path("/System/Library/Fonts/Supplemental"),
               Path("/Library/Fonts"), Path("/usr/share/fonts/truetype/dejavu"),
               Path("/usr/share/fonts/TTF"), Path("/usr/share/fonts/truetype/liberation"))
@@ -1716,12 +1718,12 @@ def __getattr__(name):
     """``ui.Layout`` etc.: loaded from ui_layout on first use (a lazy import avoids a cycle, since
     ui_layout builds on this module)."""
     if name in _LAYOUT_NAMES:
-        import ui_layout
+        from ui import layout as ui_layout
         return getattr(ui_layout, name)
     raise AttributeError(f"module 'ui_toolkit' has no attribute {name!r}")
 
 
 if __name__ == "__main__":
-    import ui_layout
+    from ui import layout as ui_layout
     print(ui_layout.COOKBOOK)
     ui_layout.run_sandbox()

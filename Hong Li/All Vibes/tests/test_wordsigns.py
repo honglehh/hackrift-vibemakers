@@ -163,7 +163,7 @@ class Database(unittest.TestCase):
 
     def test_old_database_is_upgraded(self):
         """A letters-only database gains the word signs and keeps your recordings."""
-        import init_db
+        from asl import init_db
         tmp = Path(tempfile.mkdtemp()) / "old.db"
         conn = sqlite3.connect(tmp)
         conn.executescript("""
@@ -204,7 +204,7 @@ class Database(unittest.TestCase):
 
 class Matches(unittest.TestCase):
     def test_server_words_follow_the_style(self):
-        import server
+        from network import server
         for style in ("spell", "sign", "both"):
             words = server.load_match_words(style=style, limit=10)
             self.assertTrue(words)
@@ -225,7 +225,7 @@ class Matches(unittest.TestCase):
         self.assertIn("ASL signs", room.settings_label())
 
     def test_speller_takes_a_sign_event(self):
-        import multiplayer_ui as mui
+        from game import multiplayer as mui
         conn = db.connect()
         signs = db.load_signs(conn)
         conn.close()
@@ -240,7 +240,7 @@ class Matches(unittest.TestCase):
         self.assertTrue(sp.signed)
 
     def test_hud_sign_shortcut_sends_the_rest_of_the_word(self):
-        import multiplayer_ui as mui
+        from game import multiplayer as mui
         conn = db.connect()
         signs = db.load_signs(conn)
         conn.close()
@@ -270,7 +270,7 @@ class Matches(unittest.TestCase):
 class LearnMode(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        import game
+        from game import learn as game
         cls.game = game
 
     def make(self, style="sign"):
@@ -456,7 +456,7 @@ class Guided(unittest.TestCase):
 
     def test_camera_worker_end_to_end(self):
         """The real VisionWorker frame step, with fake hand and face trackers."""
-        import game
+        from game import learn as game
         from asl.classifier import SignClassifier
         frames = guided_frames(W.BY_ID["FATHER"], np.random.default_rng(5))
 

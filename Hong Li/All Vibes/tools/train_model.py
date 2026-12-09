@@ -9,11 +9,13 @@ Data sources, merged automatically:
   * any landmark CSVs in data/external/ or passed with --csv.
 
 Usage:
-    python train_model.py                      # synthetic + whatever real data exists
-    python train_model.py --no-synthetic       # only real recordings / CSVs
-    python train_model.py --csv path/to/asl.csv
+    python tools/train_model.py                      # synthetic + whatever real data exists
+    python tools/train_model.py --no-synthetic       # only real recordings / CSVs
+    python tools/train_model.py --csv path/to/asl.csv
 """
 from __future__ import annotations
+import sys as _sys, pathlib as _pl
+_sys.path.insert(0, str(_pl.Path(__file__).resolve().parents[1]))  # lets `python path/to/file.py` find the project packages
 
 import argparse
 import time

@@ -1,11 +1,11 @@
 """Localhost Battle Royale server for the ASL game.
 
-    python server.py                 # ws://0.0.0.0:8765, humans only
-    python server.py --bots 5        # add 5 simulated opponents (0-9)
-    python server.py --bots 9 --difficulty hard # easy | medium (default) | hard bots
-    python server.py --name "Ana's room"        # name shown to players who join
+    python network/server.py                 # ws://0.0.0.0:8765, humans only
+    python network/server.py --bots 5        # add 5 simulated opponents (0-9)
+    python network/server.py --bots 9 --difficulty hard # easy | medium (default) | hard bots
+    python network/server.py --name "Ana's room"        # name shown to players who join
 
-    python server.py --mode sprint --minutes 3  # most words in 3 minutes
+    python network/server.py --mode sprint --minutes 3  # most words in 3 minutes
 
 Two match modes (picked by the host):
 
@@ -47,6 +47,8 @@ connect straight to ws://<that address>:8765. A client may first send
 Only the host needs inbound firewall access (TCP 8765).
 """
 from __future__ import annotations
+import sys as _sys, pathlib as _pl
+_sys.path.insert(0, str(_pl.Path(__file__).resolve().parents[1]))  # lets `python path/to/file.py` find the project packages
 
 import argparse
 import asyncio
@@ -764,7 +766,7 @@ class GameServer:
 
 def room_code() -> str:
     """The code friends type to join a server on this machine."""
-    from network_client import room_code as encode
+    from network.client import room_code as encode
     return encode(lan_ip())
 
 
@@ -865,7 +867,7 @@ def main():
                     help="spell: fingerspell words | sign: make each word's ASL sign | "
                          "both: spell it or sign it")
     args = ap.parse_args()
-    import init_db
+    from asl import init_db
     if not config.DB_PATH.exists():
         init_db.create()
     else:

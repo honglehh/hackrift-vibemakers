@@ -49,7 +49,7 @@ Errors the game recovers from are still printed once to the terminal, e.g. `[Lea
   - **Lifelike hands, so you can learn from them.** The friend's hands show which way they face: palm lines when you see the palm, fingernails when you see the back of the hand (or the tips of folded fingers), and knuckles along the top of a fist seen from behind. Fingers and folds farther away are a shade darker. The thumb grows out of the palm, and a flat hand holds its thumb alongside the index as signers do. A hand that turns during a sign (FINISH, GOOD, BAD, BOOK, GO, COME) rotates at the wrist and bends its fingers smoothly, instead of squashing flat halfway. These display shapes live in `friend.py` (`FRIEND_SHAPES`, `TURNS`) and the drawing in `asl/handart.py` (`detail=True`). The recognizer's templates are unchanged.
   - **Dictionary.** The **Dictionary** button next to **Send** opens all 50 word signs. Click a word and the friend signs it. Hover the **Start ASL video** tile to play its clip from Start ASL (ME and I LOVE YOU have no clip). **Esc** or **Back to chat** closes it.
   - The friend is framed from the top of his head to the waist, so the whole signing space is in the picture. His body is just a torso in a tee; both arms are drawn as real arms from the shoulder joints: an upper arm (with the tee's short sleeve) and a forearm, each of fixed length, posed in 3D (`arm_pose` in `friend_signing.py`). The upper arm hangs relaxed and turns just enough to keep the wrist straight. A raised hand (HELLO, FATHER) lifts the elbow out to the side. The forearm then reaches the hand, coming toward you as far as its length needs, so a hand held out palm-up in front (GOOD, WHAT) has a forearm pointing at you, rising from an elbow at his side instead of swinging out sideways. At rest both arms hang by his sides. When a hand changes direction or shape, it turns smoothly instead of squashing flat halfway. HELLO is a salute beside his head (his face stays visible). A front view can't show depth, so a hand that comes toward you is drawn bigger as it does: YOU points and pushes toward you, ME points across at his own chest.
-  - Works out of the box with the built-in script (`friend_script.py`: hello, how are you, hungry, school, family, friends...). Add your own topics there: each one is a few lines.
+  - Works out of the box with the built-in script (`friend/script.py`: hello, how are you, hungry, school, family, friends...). Add your own topics there: each one is a few lines.
   - Claude also still works: with an Anthropic key (`ANTHROPIC_API_KEY`, or a git-ignored `.friend_api_key` file) and the Brain setting left at its default, the friend uses Claude.
   - **Your own look:** drop a transparent PNG called `friend_avatar.png` next to `main.py` and it replaces the drawn character (it just bobs gently). A prompt for an image AI: *"Simple flat line-art character, front view, head and shoulders, curly dark hair, round glasses, light stubble, grey t-shirt, thick navy outline, white fill, plain transparent background, hands NOT visible, PNG."*
 - **Settings** has these options:
@@ -64,13 +64,13 @@ Errors the game recovers from are still printed once to the terminal, e.g. `[Lea
   - **Spell or sign**: fingerspell it letter by letter, or make its ASL sign to finish the whole word at once.
     - The sign counts if the guided tracker follows it (shape, then place, then movement) **or** if the whole movement matches the sign's template closely (your own recordings first, if you made any). So a slightly-off start or a missed face doesn't make you spell.
     - Once your hand takes the sign's starting shape or starts moving, the middle card switches from the letter to the sign, and a pink bar under the "or sign X" pill shows how far along it is.
-- **Your name** and the settings are saved to `user_settings.json`.
+- **Your name** and the settings are saved to `data/user_settings.json`.
 
-Every mode runs in the one "Sign Off" window, with no extra windows opening or closing. You can still run `game.py` on its own for the trainer alone.
+Every mode runs in the one "Sign Off" window, with no extra windows opening or closing. You can still run `game/learn.py` on its own for the trainer alone.
 
 On the first run, the game:
 
-1. creates and seeds `asl_game.db` if it is missing (`init_db.py`);
+1. creates and seeds `data/asl_game.db` if it is missing (`asl/init_db.py`);
 2. trains a bootstrap model from synthetic hands if `models/asl_classifier.joblib` is missing (~15 s);
 3. downloads MediaPipe's `hand_landmarker.task` (~7.5 MB) into `models/`. MediaPipe 0.10.30+ only ships the Tasks API, and that needs this file.
 
@@ -81,7 +81,7 @@ look exactly like a geometric model. Developer mode lets you record and fix
 any letter from inside the game:
 
 ```powershell
-.\.venv\Scripts\python game.py --dev
+.\.venv\Scripts\python game/learn.py --dev
 ```
 
 You can also press **F12** while playing. The game then switches to a test loop for one letter, with scoring paused.
@@ -100,13 +100,13 @@ Red means none, yellow means fewer than 60, green means 60 or more, and grey mar
 J and Z, which are recognised by motion and can't be recorded.
 
 **Your recordings define the letter.** Once a letter has 30 or more recordings
-(`train_model.py --override-min`), the trainer drops that letter's synthetic
+(`tools/train_model.py --override-min`), the trainer drops that letter's synthetic
 samples and also any synthetic NONE samples that overlap your recordings. Only
 your version of the letter is learned. Letters you haven't recorded keep the
 synthetic data. Recording some NONE (`--`) samples, such as half-open hands and
 transitions, makes rejection stricter for your hand.
 
-Recordings are stored in `asl_game.db` (table `calibration_samples`).
+Recordings are stored in `data/asl_game.db` (table `calibration_samples`).
 `init_db.py --reset` keeps them. `calibrate.py` is a guided walk-through of all
 letters that saves to the same table.
 
@@ -114,7 +114,7 @@ letters that saves to the same table.
 
 Set `DEV_TOOLS_AVAILABLE = False` in `config.py`. F12 then does nothing,
 `--dev` is not accepted, the dev panel can't be opened, and `calibrate.py`
-refuses to run. Ship `asl_game.db` and `models/asl_classifier.joblib` trained
+refuses to run. Ship `data/asl_game.db` and `models/asl_classifier.joblib` trained
 with your recordings, so players get your calibrated model and reference hands.
 
 ### Using a standard landmark dataset
@@ -141,7 +141,7 @@ Rows are normalised the same way as live frames. Labels such as `nothing`, `del`
 | Sign coach | `asl/coach.py` | Compares your hand with the letter's reference shape and says what to fix. It checks, in this order: which way the hand points, which fingers are too straight or too curled, where the thumb is, and the gap between index and middle. When the classifier recognises another letter it also says "That looks like K". A hint has to stay the same for 0.35 s before it appears, and stays at least 1.2 s, so it doesn't flicker. Runs offline, every frame. |
 | Outline overlay | `asl/handart.py` | Draws each letter's reference shape as original line art: a palm, tapered fingers and knuckle creases, with dashed arrows for J and Z. In Learn mode it lies translucently on the camera, sits on your wrist and is scaled to your palm, so you can fit your hand into it. With no hand in view it waits at the bottom of the camera. All letters are pre-drawn on a background thread when Learn starts. |
 | Database | `init_db.py`, `asl/db.py` | Tables `signs`, `prompts` (26 letters + 24 words) and `prompt_sequence`. Prompts are drawn with `ORDER BY RANDOM()`. `calibration_samples` holds your dev-mode recordings. |
-| Game | `game.py` | A vision thread feeds a 60 fps Pygame UI. Hold the target sign for 0.7 s; the ring resets as soon as the sign breaks. After 1.5 s on a letter the **Coach** tells you what to fix, above the written steps from the DB. The reference panel fits the letter's `canonical_landmarks` into its card, with a palm and one colour per finger. Your live hand is drawn on top at the same position and scale. |
+| Game | `game/learn.py` | A vision thread feeds a 60 fps Pygame UI. Hold the target sign for 0.7 s; the ring resets as soon as the sign breaks. After 1.5 s on a letter the **Coach** tells you what to fix, above the written steps from the DB. The reference panel fits the letter's `canonical_landmarks` into its card, with a palm and one colour per finger. Your live hand is drawn on top at the same position and scale. |
 
 ### Word signs
 
@@ -185,7 +185,7 @@ stalls for 3 s, it starts again from step 1.
   your shape isn't lost. A sign that changes shape (MILK, NO, GOOD) only finishes
   once your hand is closer to the end shape than to the start one.
 
-**Trained on simulated signers.** `python train_word_signs.py` (about a minute)
+**Trained on simulated signers.** `python tools/train_word_signs.py` (about a minute)
 makes six varied performances of every sign with `asl/signsim.py`: wrist turned
 up to 25°, the tracker's depth flattened, a personal finger-shape bias, jitter,
 different speeds, sizes and timing. It keeps them as extra templates, like your
@@ -224,7 +224,7 @@ that time. From then on the sign is matched against your recordings as well as
 the built-in version. Record each sign 2–3 times. **DEL** twice deletes your
 recordings of that sign. **F** sets the reference hand (the outline and the
 "starts like this" picture) from how your recordings begin. Recordings are
-stored in `asl_game.db`, table `sign_clips`. The strip across the camera turns
+stored in `data/asl_game.db`, table `sign_clips`. The strip across the camera turns
 yellow after one recording and green after two.
 
 **Start ASL videos.** Whenever the current word has a sign, a small
@@ -355,7 +355,7 @@ The easiest way to play is through the menu (**Play Multiplayer**, then **Host**
 
 There is no network scanning. The host's **room code** *is* its address.
 
-- A code is 8 characters, like `R2M0-256A`. It holds the host's IPv4 address and a CRC-8 check (see `room_code` / `parse_code` in `network_client.py`).
+- A code is 8 characters, like `R2M0-256A`. It holds the host's IPv4 address and a CRC-8 check (see `room_code` / `parse_code` in `network/client.py`).
 - Any single mistyped character is rejected before connecting.
 - Typing is forgiving: case, the dash, and O/0 and I/L/1 look-alikes don't matter.
 - After you type a code, the game asks that one address for the room's name and state (`{"type": "info"}`) and then joins.
@@ -369,12 +369,12 @@ You can also run everything from the command line:
 
 ```powershell
 # terminal 1 - the server (0-9 animated bots fill empty seats)
-.\.venv\Scripts\python server.py --bots 5
+.\.venv\Scripts\python network/server.py --bots 5
 # terminal 2..n - one per player (same PC or another PC on the LAN)
 .\.venv\Scripts\python main.py --mode battle --name Ana
 .\.venv\Scripts\python main.py --mode battle --name Ben --server R2M0-256A   # the room code
 # a 3-minute sprint server
-.\.venv\Scripts\python server.py --mode sprint --minutes 3
+.\.venv\Scripts\python network/server.py --mode sprint --minutes 3
 # offline practice against local bots, no server needed
 .\.venv\Scripts\python main.py --mode solo --bots 3 --difficulty hard
 .\.venv\Scripts\python main.py --mode solo --match sprint --minutes 2
@@ -404,7 +404,7 @@ Humans appear as live 256×192 camera thumbnails. Bots appear as animated hand s
 
 The editor opens from the menu, not during a match. It shows the game screen with 9 sample opponents.
 
-Every region is a named `UIArea` stored in `layout_config.json`. The regions are `local_player_area`, `opponent_matrix_area`, `toolbar_area`, `target_controls_area` and `opponent_slot_1..9`.
+Every region is a named `UIArea` stored in `data/layout_config.json`. The regions are `local_player_area`, `opponent_matrix_area`, `toolbar_area`, `target_controls_area` and `opponent_slot_1..9`.
 
 - Drag an area's centre handle to move it. Drag the corner handle to resize it.
 - **G** toggles 10 px snapping.
@@ -418,20 +418,20 @@ Pick the look in **Settings > Theme** (saved; every screen follows it, Learn inc
 - **Winter Blue**: icy blue sky, snowy hills, snowflakes and a string of fairy lights, frosty white cards and navy ink;
 - **Autumn**: a warm peach sky with leaves drifting down, cream cards, rust / berry / olive accents and brown ink.
 
-`python main.py --theme WINTER` (or `AUTUMN`) picks one for that run only. The theme colours are in `ui_toolkit.py` (`FESTIVAL`, `WINTER`, `AUTUMN`) and the background art in `festival_background()`.
+`python main.py --theme WINTER` (or `AUTUMN`) picks one for that run only. The theme colours are in `ui/toolkit.py` (`FESTIVAL`, `WINTER`, `AUTUMN`) and the background art in `festival_background()`.
 
 The default theme, **FESTIVAL**, has a bright, hand-illustrated look:
 - a warm sunflower-yellow background with bunting flags and confetti;
 - royal-blue headings and accents, with pink, green, red and orange for the rest;
 - flat "sticker" buttons and cards with navy outlines and hard drop shadows. Buttons lift on hover and squash when pressed.
 
-All text uses **Boogaloo**, a playful rounded font. It is bundled in `fonts/` under the SIL Open Font License (`fonts/Boogaloo-OFL.txt`), so it works on every computer without installing anything. If the file is missing, the game uses Arial Rounded MT Bold and Segoe UI instead.
+All text uses **Boogaloo**, a playful rounded font. It is bundled in `assets/fonts/` under the SIL Open Font License (`fonts/Boogaloo-OFL.txt`), so it works on every computer without installing anything. If the file is missing, the game uses Arial Rounded MT Bold and Segoe UI instead.
 
 Learn mode uses the same colours and fonts. The old dark neon look is still there: run `python main.py --theme CYBER_DARK`.
 
 ### UI toolkit
 
-`ui_toolkit.py` is a standalone OpenCV UI library. The Battle HUD is built entirely with it. It covers:
+`ui/toolkit.py` is a standalone OpenCV UI library. The Battle HUD is built entirely with it. It covers:
 - themes and gradients;
 - shapes: rounded rect, pill, polygon, diamond and circle;
 - shadow, glow, frosted glass, pulse and flash effects;
@@ -441,12 +441,12 @@ Learn mode uses the same colours and fonts. The old dark neon look is still ther
 Run it on its own for a sandbox, and to print the cookbook of copy-paste recipes:
 
 ```powershell
-.\.venv\Scripts\python ui_toolkit.py
+.\.venv\Scripts\python ui/toolkit.py
 ```
 
 ### How the networking stays smooth
 
-`network_client.py` runs its own asyncio loop in a daemon thread. The render loop only writes to lock-protected **overwrite slots**: the latest telemetry and camera frame. The network thread reads those slots about 12 times a second and sends:
+`network/client.py` runs its own asyncio loop in a daemon thread. The render loop only writes to lock-protected **overwrite slots**: the latest telemetry and camera frame. The network thread reads those slots about 12 times a second and sends:
 - a 160×120 JPEG thumbnail (quality 45, base64);
 - `player_id`, `name`, `hp`, `score`, `current_word`, `step_index`, `detected_sign`, `alive`, `target_id`.
 
@@ -491,41 +491,50 @@ The suite needs no camera. It covers:
 ## Project layout
 
 ```
-main.py            launcher: Sign Off menu (default) | --mode solo | friend | battle | classic
-menu.py            main menu: Learn, Multiplayer (Host/Join/offline bots), Digital Friend, Settings
-friend.py          Digital Friend chat mode: brains (scripted / Gemini / Claude), chat session, screen
-friend_signing.py  the friend's signing: handshapes, where each sign is made, the animation, arm joints
-friend_script.py   the friend's branching conversation (topics, answers, reactions)
-friend_avatar.py   the friend's moving line-art face and body
-server.py          WebSocket Battle Royale server (rules in the Room class, bots)
-network_client.py  threaded WebSocket client (overwrite buffers, JPEG thumbnails)
-multiplayer_ui.py  Battle HUD, spelling logic, offline LocalClient
-ui_toolkit.py      standalone OpenCV UI toolkit: colours, shapes, effects, widgets
-ui_layout.py       movable screen areas, Layout + layout editor, sandbox (python ui_layout.py)
-layout_config.json saved HUD layout (created by the editor)
-tests/             unittest suite
-fonts/             Boogaloo (game font, SIL Open Font License)
-config.py          settings
-init_db.py         create + seed asl_game.db (upgrades an older letters-only database)
-train_model.py     train classifier (synthetic + calibration + CSVs)
-train_word_signs.py  train the word-sign templates + thresholds from simulated signers (asl/word_templates.npz)
-calibrate.py       guided recording of all letters (dev tool)
-game.py            Learn mode: the single-player trainer (Pygame); also main.py --mode classic
-asl/
-  features.py      normalisation, finger-extension helper
-  handmodel.py     synthetic hand model + NONE generator
-  datasets.py      synthetic dataset, CSV loader/writer
-  classifier.py    strict-rejection wrapper
-  coach.py         "what to fix" advice: your hand vs the reference
-  handart.py       line-art reference hands for the Learn outline overlay
-  dynamic.py       J / Z trajectory recogniser
-  wordsigns.py     the 50 word signs + matching against your recordings
-  signguide.py     guided word-sign tracking: shape + place, then the movement
-  signsim.py       simulated signers (turned wrists, rough depth, odd timing) for training + stress tests
-  word_templates.npz  trained word-sign templates + per-sign thresholds (train_word_signs.py)
-  face.py          face position (BlazeFace) for where a sign is made
-  startasl.py      Start ASL video clips + the hover pop-up that plays them
-  tracker.py       MediaPipe wrapper, camera, skeleton drawing
-  twohands.py      which of two hands is signing (letters ignore the other one)
-  db.py            SQLite queries
+main.py                 launcher: Sign Off menu (default) | --mode solo | friend | battle | classic
+config.py               settings and every file path (data/, models/, assets/)
+
+game/                   the game screens
+  menu.py               main menu: Learn, Multiplayer (Host/Join/offline bots), Digital Friend, Settings
+  learn.py              Learn mode: the single-player trainer (Pygame); also main.py --mode classic
+  multiplayer.py        Battle HUD, spelling logic, offline LocalClient
+friend/                 the Digital Friend
+  chat.py               chat mode: brains (scripted / Gemini / Claude), chat session, screen
+  script.py             the branching conversation (topics, answers, reactions)
+  signing.py            handshapes, where each sign is made, the animation, arm joints
+  avatar.py             the moving line-art face and body
+  gemini.py             Gemini key check + natural voice (TTS)
+  voice.py              speaking aloud (Windows speech)
+network/                online play
+  server.py             WebSocket Battle Royale server (rules in the Room class, bots)
+  client.py             threaded WebSocket client (overwrite buffers, JPEG thumbnails)
+ui/                     drawing toolkit
+  toolkit.py            standalone OpenCV UI toolkit: colours, shapes, effects, widgets
+  layout.py             movable screen areas, Layout + layout editor, sandbox (python ui/layout.py)
+tools/                  developer scripts (run from anywhere)
+  train_model.py        train classifier (synthetic + calibration + CSVs)
+  train_word_signs.py   train the word-sign templates + thresholds from simulated signers
+  calibrate.py          guided recording of all letters
+data/                   asl_game.db, layout_config.json (saved HUD layout), user_settings.json
+assets/fonts/           Boogaloo (game font, SIL Open Font License)
+models/                 trained classifier (+ downloaded MediaPipe models)
+tests/                  unittest suite
+asl/                    sign recognition
+  init_db.py            create + seed asl_game.db (upgrades an older letters-only database)
+  features.py           normalisation, finger-extension helper
+  handmodel.py          synthetic hand model + NONE generator
+  datasets.py           synthetic dataset, CSV loader/writer
+  classifier.py         strict-rejection wrapper
+  coach.py              "what to fix" advice: your hand vs the reference
+  handart.py            line-art reference hands for the Learn outline overlay
+  dynamic.py            J / Z trajectory recogniser
+  wordsigns.py          the 50 word signs + matching against your recordings
+  signguide.py          guided word-sign tracking: shape + place, then the movement
+  signsim.py            simulated signers (turned wrists, rough depth, odd timing) for training + stress tests
+  word_templates.npz    trained word-sign templates + per-sign thresholds (tools/train_word_signs.py)
+  face.py               face position (BlazeFace) for where a sign is made
+  startasl.py           Start ASL video clips + the hover pop-up that plays them
+  tracker.py            MediaPipe wrapper, camera, skeleton drawing
+  twohands.py           which of two hands is signing (letters ignore the other one)
+  db.py                 SQLite queries
 ```

@@ -11,8 +11,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import pygame  # noqa: E402
 
 import config  # noqa: E402
-import game  # noqa: E402
-import ui_toolkit  # noqa: E402
+from game import learn as game  # noqa: E402
+from ui import toolkit as ui_toolkit  # noqa: E402
 from asl import db  # noqa: E402
 
 

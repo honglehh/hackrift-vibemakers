@@ -15,10 +15,10 @@ import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import config  # noqa: E402
-import friend  # noqa: E402
+from friend import chat as friend  # noqa: E402
 config.FRIEND_BRAIN = "auto"
 config.FRIEND_FREE = False                   # pick-an-answer signing unless a test says so                 # tests never follow your saved Brain choice
-import ui_toolkit as ui  # noqa: E402
+from ui import toolkit as ui  # noqa: E402
 from asl import db  # noqa: E402
 
 _conn = db.connect()
@@ -861,7 +861,7 @@ class FakeWorker:
 class RunLoop(unittest.TestCase):
     def run_loop(self, visible, keys):
         import cv2
-        import game
+        from game import learn as game
         worker = FakeWorker()
         keys = iter(keys)
         brain = ScriptedBrain([friend.Turn("hi", "spell", "CAT")])
@@ -889,7 +889,7 @@ class RunLoop(unittest.TestCase):
 
     def test_tells_the_vision_thread_what_to_watch_for(self):
         import cv2
-        import game
+        from game import learn as game
         worker = FakeWorker()
         seen = []
         keys = iter([-1] * 4)
@@ -916,7 +916,7 @@ class RunLoop(unittest.TestCase):
 class MainLauncher(unittest.TestCase):
     def test_main_has_a_friend_mode(self):
         import main
-        with mock.patch("game.ensure_assets"), mock.patch.object(friend, "run") as run:
+        with mock.patch("game.learn.ensure_assets"), mock.patch.object(friend, "run") as run:
             main.main(["--mode", "friend", "--name", "Ana"])
             run.assert_called_once()
             self.assertEqual(run.call_args.kwargs["name"], "Ana")

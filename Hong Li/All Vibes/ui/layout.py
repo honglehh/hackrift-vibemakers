@@ -5,9 +5,11 @@ Split out of ``ui_toolkit.py`` (sections 5 and 6): ``UIArea``, ``Layout`` (saved
 interactive sandbox. ``ui_toolkit`` still offers every name here (``ui.Layout``, ``ui.LayoutEditor``
 ...), so code that imports them from ``ui_toolkit`` keeps working.
 
-    python ui_layout.py           # interactive sandbox / standalone layout editor
+    python ui/layout.py           # interactive sandbox / standalone layout editor
 """
 from __future__ import annotations
+import sys as _sys, pathlib as _pl
+_sys.path.insert(0, str(_pl.Path(__file__).resolve().parents[1]))  # lets `python path/to/file.py` find the project packages
 
 import json
 import math
@@ -17,8 +19,9 @@ from pathlib import Path
 from typing import Any, Callable
 
 import cv2
+import config
 
-from ui_toolkit import (THEMES, Effects, Flash, Rect, UIBadge, UIButton, UILabel, UIManager, UIProgressBar,
+from ui.toolkit import (THEMES, Effects, Flash, Rect, UIBadge, UIButton, UILabel, UIManager, UIProgressBar,
                         UIRadialRing, create_linear_gradient, create_radial_gradient, draw_dashed_rect,
                         draw_progress_bar, draw_shape, draw_text, enable_hidpi, flash_screen, get_theme,
                         logical_size, px, text_size)
@@ -143,18 +146,18 @@ def default_areas(canvas_size=DEFAULT_CANVAS) -> dict:
 class Layout:
     """All areas + JSON persistence.
 
-        layout = Layout.load("layout_config.json")   # missing file/keys -> defaults
+        layout = Layout.load(str(config.LAYOUT_PATH))   # missing file/keys -> defaults
         layout.get("local_player_area").set_rect((10, 10, 800, 600))
         layout.save()
     """
 
-    def __init__(self, areas=None, path="layout_config.json", canvas_size=DEFAULT_CANVAS):
+    def __init__(self, areas=None, path=str(config.LAYOUT_PATH), canvas_size=DEFAULT_CANVAS):
         self.canvas_size = tuple(canvas_size)
         self.path = Path(path)
         self.areas: dict[str, UIArea] = areas if areas is not None else default_areas(canvas_size)
 
     @classmethod
-    def load(cls, path="layout_config.json", canvas_size=DEFAULT_CANVAS) -> "Layout":
+    def load(cls, path=str(config.LAYOUT_PATH), canvas_size=DEFAULT_CANVAS) -> "Layout":
         layout = cls(path=path, canvas_size=canvas_size)
         p = Path(path)
         if p.exists():
@@ -426,7 +429,7 @@ COOKBOOK = r'''
 RECIPE 1 - a glowing pill button with an on_click handler
 -----------------------------------------------------------
     import cv2, numpy as np
-    from ui_toolkit import UIManager, UIButton, Effects
+    from ui.toolkit import UIManager, UIButton, Effects
 
     ui = UIManager(theme="NEON_ARCADE")
     cv2.namedWindow("demo"); ui.attach("demo")
@@ -445,9 +448,9 @@ RECIPE 1 - a glowing pill button with an on_click handler
 
 RECIPE 2 - a new player area / HUD panel with gradient fill and drop shadow
 ---------------------------------------------------------------------------
-    from ui_toolkit import Layout, UIArea, UILabel
+    from ui.toolkit import Layout, UIArea, UILabel
 
-    layout = Layout.load("layout_config.json")
+    layout = Layout.load(str(config.LAYOUT_PATH))
     layout.add(UIArea("stats_panel", 900, 40, 340, 160, title="STATS",
                       gradient=("#1A2235", "#3A1C71", "vertical"), fill_alpha=0.9,
                       effects={"shadow_alpha": 0.6, "shadow_blur": 14, "shadow_offset": [0, 8]}))
@@ -489,8 +492,8 @@ def is_f2(key: int) -> bool:
     return key in KEY_F2
 
 
-def run_sandbox(layout_path="layout_config.json"):
-    """Interactive playground + standalone layout editor (``python ui_toolkit.py``).
+def run_sandbox(layout_path=str(config.LAYOUT_PATH)):
+    """Interactive playground + standalone layout editor (``python ui/toolkit.py``).
 
     Keys: E/F2 edit layout | T theme | +/- opponents (1-9) | ESC quit.
     Right-click an opponent tile while editing to detach / re-attach it.

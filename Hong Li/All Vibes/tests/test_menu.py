@@ -11,10 +11,10 @@ import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import config  # noqa: E402
-import menu  # noqa: E402
-import network_client  # noqa: E402
-import server  # noqa: E402
-import ui_toolkit as ui  # noqa: E402
+from game import menu  # noqa: E402
+from network import client as network_client  # noqa: E402
+from network import server  # noqa: E402
+from ui import toolkit as ui  # noqa: E402
 
 
 class RoomCodes(unittest.TestCase):
@@ -171,7 +171,7 @@ class MenuScreens(unittest.TestCase):
         self.assertIsNotNone(self.m.ui.get("minutes_plus"))
         self.m.run_action(("step", "minutes", +1, 1, 10))
         self.assertEqual(self.m.match_settings(), {"mode": "sprint", "duration": 180.0})
-        with mock.patch("multiplayer_ui.LocalClient") as lc, mock.patch.object(self.m, "play"):
+        with mock.patch("game.multiplayer.LocalClient") as lc, mock.patch.object(self.m, "play"):
             self.m.run_action(("host",))                          # offline: starts a local match
             self.assertEqual(lc.call_args.kwargs["match_mode"], "sprint")
             self.assertEqual(lc.call_args.kwargs["duration"], 180.0)
@@ -183,7 +183,7 @@ class MenuScreens(unittest.TestCase):
         self.assertTrue(box.focus)                               # type straight away
         code = network_client.room_code("192.168.1.20")
         with mock.patch.object(self.m, "join") as join, \
-                mock.patch("network_client.probe_server") as probe:
+                mock.patch("network.client.probe_server") as probe:
             self.m.run_action(("join_code",))
             join.assert_not_called()                             # empty box -> hint only
             box.text = "R2M0-256B"                               # one typo
@@ -231,7 +231,7 @@ class MenuScreens(unittest.TestCase):
             ui.use_theme(before)
 
     def test_learn_follows_the_theme(self):
-        import game as g
+        from game import learn as g
         try:
             self.assertEqual(g.set_theme("AUTUMN"), "AUTUMN")
             self.assertEqual(g.BG, tuple(int(v) for v in ui.parse_color(ui.AUTUMN.bg)[::-1]))
@@ -298,7 +298,7 @@ class MenuScreens(unittest.TestCase):
         self.m.run_action(("screen", "host"))
         self.assertIsNotNone(self.m.ui.get("diff0"))             # host picks bot skill too
         self.m.run_action(("diff", 0))
-        with mock.patch("server.BackgroundServer") as bs:
+        with mock.patch("network.server.BackgroundServer") as bs:
             bs.return_value.start.return_value.error = "stop here"
             self.m.run_action(("host",))
             self.assertEqual(bs.call_args.kwargs["bot_speed"], server.BOT_SPEEDS["easy"])
@@ -343,8 +343,8 @@ class MenuScreens(unittest.TestCase):
         self.m.run_action(("setup", True))
         self.m.bots["solo"] = 4
         self.m.run_action(("diff", 2))
-        with mock.patch("multiplayer_ui.LocalClient") as lc, mock.patch.object(self.m, "play") as play, \
-                mock.patch("server.BackgroundServer") as bs:
+        with mock.patch("game.multiplayer.LocalClient") as lc, mock.patch.object(self.m, "play") as play, \
+                mock.patch("network.server.BackgroundServer") as bs:
             self.m.run_action(("host",))
             bs.assert_not_called()
             self.assertEqual(lc.call_args.kwargs["bots"], 4)
@@ -359,7 +359,7 @@ class MenuScreens(unittest.TestCase):
             po.assert_not_called()
 
     def test_ai_friend_button_launches_the_friend(self):
-        import friend
+        from friend import chat as friend
         with mock.patch.object(friend, "run") as run:
             self.m.run_action(("friend",))
             run.assert_called_once()
@@ -372,7 +372,7 @@ class LearnModeScaling(unittest.TestCase):
     def setUpClass(cls):
         os.environ.setdefault("SDL_VIDEODRIVER", "dummy")
         import pygame
-        import game
+        from game import learn as game
         cls.pygame, cls.game = pygame, game
         pygame.font.init()
 
@@ -436,7 +436,7 @@ class LearnInMenuWindow(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         os.environ.setdefault("SDL_VIDEODRIVER", "dummy")
-        import game
+        from game import learn as game
         cls.game = game
 
     def test_cv_keys_map_to_pygame(self):
