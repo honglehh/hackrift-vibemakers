@@ -16,7 +16,8 @@ export class HttpError extends Error {
 }
 
 export const cleanKey = (t) => String(t || "").trim().replace(/^["']|["']$/g, "").replace(/\s+/g, "");
-export const looksLikeKey = (t) => /^[A-Za-z0-9_-]{30,60}$/.test(cleanKey(t));
+// Google AI Studio keys: the classic "AIza..." (39 chars) or the newer "AQ.Ab8..." with dots; Google itself checks it.
+export const looksLikeKey = (t) => /^[A-Za-z0-9._-]{30,200}$/.test(cleanKey(t));
 export const masked = (k) => (k ? `${k.slice(0, 4)}...${k.slice(-4)}` : "");
 
 async function request(path, key, body = null, timeout = 15000) {
