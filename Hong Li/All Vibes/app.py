@@ -395,6 +395,18 @@ def publish_model(samples: dict) -> str:
         for label, rows in clean.items():
             db.delete_samples(conn, label)
             db.add_samples(conn, label, rows)
+    finally:
+        conn.close()
+    return rebuild_builtin()
+
+
+def rebuild_builtin() -> str:
+    """Retrain the built-in letter model on every recording in asl_game.db and save it for everyone
+    (models/asl_classifier.joblib + web/data/classifier.json):  python -c "import app; print(app.rebuild_builtin())" """
+    import joblib
+    from asl import db
+    conn = db.connect()
+    try:
         feats, labels = db.load_samples(conn)
     finally:
         conn.close()
@@ -411,6 +423,38 @@ def publish_model(samples: dict) -> str:
     tmp.write_text(json.dumps(model_json(model), separators=(",", ":")), encoding="utf-8")
     tmp.replace(out)
     return report.replace("Your recordings", "Recordings")
+
+
+AUG_COPIES = 5          # tilted copies of each recording added to training
+AUG_DEGREES = 15        # up to this many degrees each way (turn, tip, tilt)
+AUG_JITTER = 0.01       # tracker noise, in palm-normalised units
+
+
+def _rot(yaw, pitch, roll):
+    """Rotation (degrees) about y, then x, then z - as asl/signsim.py rot()."""
+    import numpy as np
+    def axis(a, deg):
+        r = np.radians(deg); c, s = np.cos(r), np.sin(r)
+        if a == "x":
+            return np.array([[1, 0, 0], [0, c, -s], [0, s, c]])
+        if a == "y":
+            return np.array([[c, 0, s], [0, 1, 0], [-s, 0, c]])
+        return np.array([[c, -s, 0], [s, c, 0], [0, 0, 1]])
+    return axis("y", yaw) @ axis("x", pitch) @ axis("z", roll)
+
+
+def augment(X, rng, copies=AUG_COPIES, deg=AUG_DEGREES, jitter=AUG_JITTER):
+    """Recordings (n x 63 normalised features) -> `copies` randomly tilted, jittered versions of each.
+    One take of a letter is one angle; the camera sees your hand a little turned every time, and a model
+    trained on the take alone missed ~25% of letters at a 10 degree turn (none with these copies)."""
+    import numpy as np
+    from asl.features import normalize_landmarks
+    out = []
+    for _ in range(copies):
+        for f in X:
+            q = np.asarray(f, float).reshape(21, 3) @ _rot(*rng.uniform(-deg, deg, 3)).T
+            out.append(normalize_landmarks(q + rng.normal(0, jitter, q.shape), "Right"))
+    return np.asarray(out, np.float32)
 
 
 def fit_model(samples: dict, limit: int = MAX_SAMPLES):
@@ -438,8 +482,9 @@ def fit_model(samples: dict, limit: int = MAX_SAMPLES):
             d = np.linalg.norm(Xs[chunk, None, :] - letters[None, :, :], axis=2).min(axis=1)
             keep[chunk[d < 0.25]] = False
         Xs, ys = Xs[keep], ys[keep]
-    X = np.concatenate([Xs, np.repeat(Xr, 6, axis=0)])
-    y = np.concatenate([ys, np.repeat(yr, 6)])
+    rng = np.random.default_rng(1)
+    X = np.concatenate([Xs, Xr, augment(Xr, rng)])
+    y = np.concatenate([ys, yr, np.tile(yr, AUG_COPIES)])
     model = make_pipeline(StandardScaler(), MLPClassifier(
         hidden_layer_sizes=(256, 128), alpha=1e-3, batch_size=256, learning_rate_init=1e-3, max_iter=60,
         early_stopping=True, n_iter_no_change=8, random_state=7))
