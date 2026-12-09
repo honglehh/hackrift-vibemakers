@@ -213,11 +213,23 @@ class Theme:
     ink: str = "#000000"       # outlines, hard "sticker" shadows, dark pills
     light: bool = False        # light background: no black text shadows, sticker buttons
     confetti: tuple = ()       # extra colours for the background decorations
+    scene: str = "festival"    # background art: festival (bunting + confetti), winter (snow), autumn (leaves)
+    soft: str = ""             # a pale accent: camera frame, place chips
+    track: str = ""            # empty part of progress rings and bars
+    label: str = ""            # name shown in Settings
 
     @property
     def on_ink(self) -> str:
         """Text colour that reads on an ``ink`` pill."""
-        return "#FFF8E7" if self.light else self.text
+        return self.panel if self.light else self.text
+
+    @property
+    def soft_color(self) -> str:
+        return self.soft or mix(self.accent, "#FFFFFF", 0.45)
+
+    @property
+    def track_color(self) -> str:
+        return self.track or mix(self.panel, self.muted, 0.28)
 
 
 CYBER_DARK = Theme("CYBER_DARK", "#0B0F1A", "#141B2D", "#1A2235", "#25304A",
@@ -233,8 +245,20 @@ FESTIVAL = Theme("FESTIVAL", "#F6CB3F", "#FBE27F", "#FFF8E7", "#FFEDB8",
                  "#2D4EB5", "#E64D8D", "#1E2A5A", "#5E6489", "#2E9F5E", "#E2453B", "#EE8320",
                  shadow="#1E2A5A", ink="#1E2A5A", light=True,
                  confetti=("#2D4EB5", "#E64D8D", "#2E9F5E", "#E2453B", "#7B52C1", "#7FA7EE",
-                           "#FFFFFF"))
-THEMES = {t.name: t for t in (FESTIVAL, CYBER_DARK, NEON_ARCADE, CLEAN_SLATE)}
+                           "#FFFFFF"), soft="#7FA7EE", track="#DED2B0", label="Festival")
+# Icy daylight blues: snowy hills, snowflakes and a string of fairy lights; frosty white cards.
+WINTER = Theme("WINTER", "#8EBEEC", "#E2F0FF", "#F7FBFF", "#DCEBFB",
+               "#1D55C4", "#7357D6", "#132B5C", "#4F6390", "#24976F", "#D63C4C", "#EE8A22",
+               shadow="#132B5C", ink="#132B5C", light=True, scene="winter",
+               confetti=("#FFFFFF", "#F2F8FF", "#CFE4FA", "#FFFFFF"), soft="#8DC2F0", track="#CFDDF0",
+               label="Winter Blue")
+# Warm autumn afternoon: peach sky, falling leaves in rust / mustard / olive, cream cards, brown ink.
+AUTUMN = Theme("AUTUMN", "#EDAF78", "#FADDB6", "#FFF6EA", "#FBE2C4",
+               "#B5432A", "#8A3B66", "#4A281A", "#85604B", "#5E8F38", "#C0332A", "#E0952A",
+               shadow="#4A281A", ink="#4A281A", light=True, scene="autumn",
+               confetti=("#C8502D", "#E3A12F", "#A3341E", "#7A8F38", "#D9782A", "#8C4A2A"),
+               soft="#F2BE72", track="#EAD2B4", label="Autumn")
+THEMES = {t.name: t for t in (FESTIVAL, WINTER, AUTUMN, CYBER_DARK, NEON_ARCADE, CLEAN_SLATE)}
 DEFAULT_THEME = "FESTIVAL"
 
 
@@ -575,6 +599,44 @@ def festival_background(w: int, h: int, theme="FESTIVAL", bunting=True, confetti
                    -1, cv2.LINE_AA)
     img = cv2.addWeighted(over, 0.35, img, 0.65, 0)
 
+    if th.scene == "winter":
+        img = _winter_scene(img, w, h, S, rng, th, bunting, confetti, P, sh)
+    elif th.scene == "autumn":
+        img = _autumn_scene(img, w, h, S, rng, cols, bunting, confetti, P, sh)
+    else:
+        img = _confetti(img, w, h, S, rng, cols, bunting, confetti, P, sh)
+    if bunting and th.scene == "winter":
+        _fairy_lights(img, w, S, th, P, sh)
+        img.setflags(write=False)
+        return img
+    if bunting:
+        def string(x0, y0, x1, y1, sag, flip):
+            t = np.linspace(0, 1, 120)
+            xs = x0 + (x1 - x0) * t
+            ys = y0 + (y1 - y0) * t + sag * 4 * t * (1 - t)
+            cv2.polylines(img, [P(np.stack([xs, ys], 1))], False, ink, max(1, int(2 * S)),
+                          cv2.LINE_AA, shift=sh)
+            length = abs(x1 - x0)
+            k = int(length / (44 * S))
+            for j in range(k):
+                tt = (j + 0.5) / k
+                fx = x0 + (x1 - x0) * tt
+                fy = y0 + (y1 - y0) * tt + sag * 4 * tt * (1 - tt)
+                fw, fh = 30 * S, 40 * S
+                c = cols[(j + (3 if flip else 0)) % len(cols)]
+                if c == parse_color("#FFFFFF"):
+                    c = parse_color(th.panel)
+                tri = [(fx - fw / 2, fy), (fx + fw / 2, fy), (fx, fy + fh)]
+                cv2.fillPoly(img, [P(tri)], c, cv2.LINE_AA, shift=sh)
+                cv2.polylines(img, [P(tri)], True, ink, max(1, int(1.6 * S)), cv2.LINE_AA, shift=sh)
+        string(-20 * S, 8 * S, w * 0.34, -6 * S, 46 * S, False)
+        string(w * 0.66, -6 * S, w + 20 * S, 8 * S, 46 * S, True)
+    img.setflags(write=False)
+    return img
+
+
+
+def _confetti(img, w, h, S, rng, cols, bunting, confetti, P, sh):
     # confetti: dots, 4-point sparkles and little squiggles, kept sparse
     n = int(46 * confetti)
     for i in range(n):
@@ -600,29 +662,100 @@ def festival_background(w: int, h: int, theme="FESTIVAL", bunting=True, confetti
             cv2.polylines(layer, [P(pts)], False, c, max(2, int(2.2 * S)), cv2.LINE_AA, shift=sh)
         img = cv2.addWeighted(layer, a, img, 1 - a, 0)
 
-    if bunting:
-        def string(x0, y0, x1, y1, sag, flip):
-            t = np.linspace(0, 1, 120)
-            xs = x0 + (x1 - x0) * t
-            ys = y0 + (y1 - y0) * t + sag * 4 * t * (1 - t)
-            cv2.polylines(img, [P(np.stack([xs, ys], 1))], False, ink, max(1, int(2 * S)),
-                          cv2.LINE_AA, shift=sh)
-            length = abs(x1 - x0)
-            k = int(length / (44 * S))
-            for j in range(k):
-                tt = (j + 0.5) / k
-                fx = x0 + (x1 - x0) * tt
-                fy = y0 + (y1 - y0) * tt + sag * 4 * tt * (1 - tt)
-                fw, fh = 30 * S, 40 * S
-                c = cols[(j + (3 if flip else 0)) % len(cols)]
-                if c == parse_color("#FFFFFF"):
-                    c = parse_color(th.panel)
-                tri = [(fx - fw / 2, fy), (fx + fw / 2, fy), (fx, fy + fh)]
-                cv2.fillPoly(img, [P(tri)], c, cv2.LINE_AA, shift=sh)
-                cv2.polylines(img, [P(tri)], True, ink, max(1, int(1.6 * S)), cv2.LINE_AA, shift=sh)
-        string(-20 * S, 8 * S, w * 0.34, -6 * S, 46 * S, False)
-        string(w * 0.66, -6 * S, w + 20 * S, 8 * S, 46 * S, True)
-    img.setflags(write=False)
+    return img
+
+
+def _winter_scene(img, w, h, S, rng, th, bunting, amount, P, sh):
+    """Rolling snow hills along the bottom, then snowflakes and soft dots falling over everything."""
+    snow = parse_color("#FFFFFF")
+    for k, (base, amp, a) in enumerate(((0.80, 0.05, 0.55), (0.88, 0.04, 0.85))):
+        xs = np.linspace(0, w, 80)
+        ph = rng.uniform(0, 6.3)
+        ys = h * base + h * amp * np.sin(xs / w * (3.2 + k) * np.pi + ph)
+        poly = np.concatenate([np.stack([xs, ys], 1), [[w, h], [0, h]]])
+        layer = img.copy()
+        cv2.fillPoly(layer, [P(poly)], parse_color(mix(th.bg2, "#FFFFFF", 0.4 + 0.3 * k)), cv2.LINE_AA, shift=sh)
+        img = cv2.addWeighted(layer, a, img, 1 - a, 0)
+    n = int(70 * amount)
+    for _ in range(n):
+        x, y = rng.uniform(0, w), rng.uniform(40 * S if bunting else 0, h)
+        a = rng.uniform(0.45, 0.9)
+        layer = img.copy()
+        if rng.uniform() < 0.45:                       # a six-armed snowflake
+            r = rng.uniform(5, 10) * S
+            t0 = rng.uniform(0, np.pi / 3)
+            for i in range(3):
+                ang = t0 + i * np.pi / 3
+                dx, dy = np.cos(ang) * r, np.sin(ang) * r
+                cv2.line(layer, (int((x - dx) * 16), int((y - dy) * 16)), (int((x + dx) * 16), int((y + dy) * 16)),
+                         snow, max(1, int(1.8 * S)), cv2.LINE_AA, shift=sh)
+            cv2.circle(layer, (int(x), int(y)), max(1, int(1.6 * S)), snow, -1, cv2.LINE_AA)
+        else:                                          # a soft round flake
+            cv2.circle(layer, (int(x), int(y)), max(2, int(rng.uniform(2, 4.5) * S)), snow, -1, cv2.LINE_AA)
+        img = cv2.addWeighted(layer, a, img, 1 - a, 0)
+    return img
+
+
+def _fairy_lights(img, w, S, th, P, sh):
+    """Two strings of round bulbs across the top corners (the winter stand-in for bunting)."""
+    ink = parse_color(th.ink)
+    bulbs = [parse_color(c) for c in ("#FFD34D", "#FF6B8A", "#5FD3A0", "#7FB2FF", "#FFFFFF")]
+
+    def string(x0, y0, x1, y1, sag, flip):
+        t = np.linspace(0, 1, 120)
+        xs, ys = x0 + (x1 - x0) * t, y0 + (y1 - y0) * t + sag * 4 * t * (1 - t)
+        cv2.polylines(img, [P(np.stack([xs, ys], 1))], False, ink, max(1, int(2 * S)), cv2.LINE_AA, shift=sh)
+        k = int(abs(x1 - x0) / (40 * S))
+        for j in range(k):
+            tt = (j + 0.5) / k
+            fx = x0 + (x1 - x0) * tt
+            fy = y0 + (y1 - y0) * tt + sag * 4 * tt * (1 - tt)
+            c = bulbs[(j + (2 if flip else 0)) % len(bulbs)]
+            glow = img.copy()
+            cv2.circle(glow, (int(fx), int(fy + 15 * S)), int(15 * S), c, -1, cv2.LINE_AA)
+            img[:] = cv2.addWeighted(glow, 0.3, img, 0.7, 0)
+            cv2.rectangle(img, (int(fx - 4 * S), int(fy)), (int(fx + 4 * S), int(fy + 6 * S)), ink, -1)
+            cv2.ellipse(img, (int(fx), int(fy + 15 * S)), (int(7 * S), int(10 * S)), 0, 0, 360, c, -1, cv2.LINE_AA)
+            cv2.ellipse(img, (int(fx), int(fy + 15 * S)), (int(7 * S), int(10 * S)), 0, 0, 360, ink,
+                        max(1, int(1.6 * S)), cv2.LINE_AA)
+    string(-20 * S, 8 * S, w * 0.34, -6 * S, 46 * S, False)
+    string(w * 0.66, -6 * S, w + 20 * S, 8 * S, 46 * S, True)
+
+
+def _leaf(cx, cy, r, ang):
+    """Outline points of a simple pointed leaf (with its stem end at the back)."""
+    t = np.linspace(0, np.pi, 18)
+    top = np.stack([np.cos(t) * r, np.sin(t) * r * 0.42 * (1 - 0.15 * np.cos(t))], 1)[::-1]
+    pts = np.concatenate([top, top[::-1] * [1, -1]])
+    c, s_ = np.cos(ang), np.sin(ang)
+    return np.stack([cx + pts[:, 0] * c - pts[:, 1] * s_, cy + pts[:, 0] * s_ + pts[:, 1] * c], 1)
+
+
+def _autumn_scene(img, w, h, S, rng, cols, bunting, amount, P, sh):
+    """A low, warm hill and leaves drifting down (each with a midrib), a few small dots."""
+    xs = np.linspace(0, w, 80)
+    ys = h * 0.9 + h * 0.035 * np.sin(xs / w * 2.4 * np.pi + rng.uniform(0, 6.3))
+    layer = img.copy()
+    cv2.fillPoly(layer, [P(np.concatenate([np.stack([xs, ys], 1), [[w, h], [0, h]]]))],
+                 parse_color("#E39A5C"), cv2.LINE_AA, shift=sh)
+    img = cv2.addWeighted(layer, 0.45, img, 0.55, 0)
+    n = int(42 * amount)
+    for _ in range(n):
+        x, y = rng.uniform(0, w), rng.uniform(60 * S if bunting else 0, h)
+        c = cols[int(rng.integers(len(cols)))]
+        a = rng.uniform(0.55, 0.9)
+        layer = img.copy()
+        if rng.uniform() < 0.75:
+            r, ang = rng.uniform(9, 16) * S, rng.uniform(0, 2 * np.pi)
+            cv2.fillPoly(layer, [P(_leaf(x, y, r, ang))], c, cv2.LINE_AA, shift=sh)
+            dark = tuple(int(v * 0.6) for v in c)
+            d = np.array([np.cos(ang), np.sin(ang)]) * r
+            cv2.line(layer, (int((x - d[0] * 1.25) * 16), int((y - d[1] * 1.25) * 16)),
+                     (int((x + d[0] * 0.8) * 16), int((y + d[1] * 0.8) * 16)), dark, max(1, int(1.4 * S)),
+                     cv2.LINE_AA, shift=sh)
+        else:
+            cv2.circle(layer, (int(x), int(y)), max(2, int(rng.uniform(2.5, 4.5) * S)), c, -1, cv2.LINE_AA)
+        img = cv2.addWeighted(layer, a, img, 1 - a, 0)
     return img
 
 

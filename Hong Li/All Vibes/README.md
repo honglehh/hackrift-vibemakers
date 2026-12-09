@@ -55,8 +55,9 @@ Errors the game recovers from are still printed once to the terminal, e.g. `[Lea
 - **Settings** has these options:
   - **Edit Layout** for the in-game screen;
   - **Words**: how words are played (see below);
-  - **Reverse J / Z direction**;
-  - **Record my own signs** opens Learn in developer mode.
+  - **Record my own signs** opens Learn in developer mode;
+  - **Credits**: who made the game and whose work it uses. Every word-sign video comes from **Start ASL** (startasl.com's free ASL dictionary and their YouTube channel), and the Credits screen links to their site.
+  - The J / Z drawing direction has no button any more: press **V** in Learn, or set `REVERSE_STROKES` in `config.py`.
 - The **Words** button on the Host screen (and **T** in Learn) picks how words are played:
   - **Spell A-Z**: fingerspell each word letter by letter;
   - **ASL signs**: make the word's own ASL sign;
@@ -140,7 +141,7 @@ Rows are normalised the same way as live frames. Labels such as `nothing`, `del`
 | Sign coach | `asl/coach.py` | Compares your hand with the letter's reference shape and says what to fix. It checks, in this order: which way the hand points, which fingers are too straight or too curled, where the thumb is, and the gap between index and middle. When the classifier recognises another letter it also says "That looks like K". A hint has to stay the same for 0.35 s before it appears, and stays at least 1.2 s, so it doesn't flicker. Runs offline, every frame. |
 | Outline overlay | `asl/handart.py` | Draws each letter's reference shape as original line art: a palm, tapered fingers and knuckle creases, with dashed arrows for J and Z. In Learn mode it lies translucently on the camera, sits on your wrist and is scaled to your palm, so you can fit your hand into it. With no hand in view it waits at the bottom of the camera. All letters are pre-drawn on a background thread when Learn starts. |
 | Database | `init_db.py`, `asl/db.py` | Tables `signs`, `prompts` (26 letters + 24 words) and `prompt_sequence`. Prompts are drawn with `ORDER BY RANDOM()`. `calibration_samples` holds your dev-mode recordings. |
-| Game | `game.py` | A vision thread feeds a 60 fps Pygame UI. Hold the target sign for 0.7 s; the ring resets as soon as the sign breaks. After 1.5 s on a letter the **Coach** tells you what to fix. The written tip from the DB appears after 5 s. The reference panel fits the letter's `canonical_landmarks` into its card, with a palm and one colour per finger. Your live hand is drawn on top at the same position and scale. |
+| Game | `game.py` | A vision thread feeds a 60 fps Pygame UI. Hold the target sign for 0.7 s; the ring resets as soon as the sign breaks. After 1.5 s on a letter the **Coach** tells you what to fix, above the written steps from the DB. The reference panel fits the letter's `canonical_landmarks` into its card, with a palm and one colour per finger. Your live hand is drawn on top at the same position and scale. |
 
 ### Word signs
 
@@ -275,13 +276,11 @@ The 24 static letters plus `NONE` go to the classifier; J and Z go to the trajec
 | M / L / W | mixed / letters only / words only |
 | T | words as: spell A-Z / ASL sign / spell or sign (saved) |
 | P | pick which words to practise: click words (or arrows + SPACE), A all, N none, 1-3 a whole level, ENTER when done. Nothing picked = every word. Saved; words with no sign are greyed out while words are signed |
-| H | always show the coaching tip |
 | O | show / hide the hand outline on the camera |
-| D | debug: top-3 probabilities, J/Z match scores and the best word-sign matches |
 | V | flip the J/Z drawing direction, if you find you have to draw them backwards (saved; default `REVERSE_STROKES` in `config.py`) |
 | F11 / ESC | fullscreen / quit |
 
-The level, mode, words and pick settings under the how-to card can also be clicked. For word signs, the dashed ring on the camera shows where to start: forehead and face signs accept your hand anywhere around your head, including beside it (a salute at your temple for HELLO).
+The level, mode, words and pick settings under the how-to card are chips you can click. The tip card always shows how to make the current letter or sign as numbered steps; when the Coach spots something to fix ("Curl your ring finger") it appears as a pink line above the steps, and the card turns warm if you've been on one letter a while. Under the camera, **Detected** shows the letter it reads, a plain verdict ("Looks like B", "Not sure yet") and one **match** bar with a mark for how much is needed. The raw numbers (top-3, margin, word-sign scores) are shown only in developer mode (F12). For word signs, the dashed ring on the camera shows where to start: forehead and face signs accept your hand anywhere around your head, including beside it (a salute at your temple for HELLO).
 
 Doubled letters (the OO in BOOK): after each letter there is a short "get ready" pause, then hold the sign again.
 Draw J and Z from your own point of view, as if writing in the air in front of you. This works whether or not `FLIP_CAMERA` mirrors the picture, and left-handers draw them mirrored. For J, draw the pinky down and then hook it toward your body. For Z, go right, then diagonally down-left, then right.
@@ -413,6 +412,13 @@ Every region is a named `UIArea` stored in `layout_config.json`. The regions are
 - Use **Save Layout** / **Reset Default** / **Exit Edit Mode** in the floating toolbar. ESC also exits.
 
 ### Look and feel
+
+Pick the look in **Settings > Theme** (saved; every screen follows it, Learn included):
+- **Festival** (default): sunflower yellow, bunting and confetti;
+- **Winter Blue**: icy blue sky, snowy hills, snowflakes and a string of fairy lights, frosty white cards and navy ink;
+- **Autumn**: a warm peach sky with leaves drifting down, cream cards, rust / berry / olive accents and brown ink.
+
+`python main.py --theme WINTER` (or `AUTUMN`) picks one for that run only. The theme colours are in `ui_toolkit.py` (`FESTIVAL`, `WINTER`, `AUTUMN`) and the background art in `festival_background()`.
 
 The default theme, **FESTIVAL**, has a bright, hand-illustrated look:
 - a warm sunflower-yellow background with bunting flags and confetti;

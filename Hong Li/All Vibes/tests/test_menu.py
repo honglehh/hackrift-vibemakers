@@ -207,6 +207,56 @@ class MenuScreens(unittest.TestCase):
             box.key(ord(ch))
         self.assertEqual(box.text, "R2M0")
 
+    def test_theme_button_cycles_and_saves(self):
+        """Settings > Theme steps Festival > Winter Blue > Autumn, restyles the menu and is saved."""
+        before = config.THEME
+        try:
+            with mock.patch.object(config, "save_user_settings") as save:
+                self.m.set_theme("FESTIVAL")
+                self.m.run_action(("screen", "settings"))
+                self.assertIn("Festival", self.m.ui.get("theme").text)
+                self.m.run_action(("theme",))
+                self.assertEqual((config.THEME, self.m.theme.name, self.m.ui.theme.name), ("WINTER",) * 3)
+                self.assertIn("Winter Blue", self.m.ui.get("theme").text)
+                self.m.run_action(("theme",))
+                self.assertEqual(config.THEME, "AUTUMN")
+                self.m.run_action(("theme",))
+                self.assertEqual(config.THEME, "FESTIVAL")
+                self.assertTrue(save.called)
+            for name in config.THEME_CHOICES:          # each theme draws a full background
+                bg = ui.festival_background(320, 180, name)
+                self.assertEqual(bg.shape, (180, 320, 3))
+        finally:
+            config.THEME = before
+            ui.use_theme(before)
+
+    def test_learn_follows_the_theme(self):
+        import game as g
+        try:
+            self.assertEqual(g.set_theme("AUTUMN"), "AUTUMN")
+            self.assertEqual(g.BG, tuple(int(v) for v in ui.parse_color(ui.AUTUMN.bg)[::-1]))
+            self.assertEqual(g.set_theme("CYBER_DARK"), "FESTIVAL")     # Learn only draws light themes
+        finally:
+            g.set_theme("FESTIVAL")
+
+    def test_settings_order_and_credits(self):
+        """Settings: Edit Layout, Words, Record my own signs, then Credits last; Credits thanks Start ASL."""
+        with mock.patch.object(config, "DEV_TOOLS_AVAILABLE", True):
+            self.m.run_action(("screen", "settings"))
+            ys = [self.m.ui.get(w).rect[1] for w in ("layout", "words", "calibrate", "credits")]
+            self.assertEqual(ys, sorted(ys))
+        with mock.patch.object(config, "DEV_TOOLS_AVAILABLE", False):
+            self.m.run_action(("screen", "settings"))
+            self.assertIsNone(self.m.ui.get("calibrate"))
+            self.assertEqual(self.m.ui.get("credits").rect[1], 420)         # moves up, no gap
+        self.m.run_action(("screen", "credits"))
+        self.assertIn("Start ASL", menu.CREDITS[0][1])
+        self.assertIn("YouTube", menu.CREDITS[0][1])
+        self.m.draw_screen(ui.new_canvas(menu.W, menu.H), 0.0)
+        with mock.patch("webbrowser.open") as web:
+            self.m.run_action(("open_url", menu.STARTASL_URL))
+            web.assert_called_once_with(menu.STARTASL_URL)
+
     def test_settings_screen(self):
         self.m.run_action(("screen", "settings"))
         self.assertIsNotNone(self.m.ui.get("layout"))
@@ -214,7 +264,7 @@ class MenuScreens(unittest.TestCase):
         try:
             self.m.run_action(("toggle_cfg", "REVERSE_STROKES"))
             self.assertEqual(config.REVERSE_STROKES, not before)
-            self.assertEqual(self.m.ui.get("cfg_REVERSE_STROKES").on, not before)
+            self.assertIsNone(self.m.ui.get("cfg_REVERSE_STROKES"))       # the setting stays, the button went
         finally:
             config.REVERSE_STROKES = before
         with mock.patch.object(self.m, "edit_layout") as edit:
@@ -402,15 +452,16 @@ class LearnInMenuWindow(unittest.TestCase):
     def test_session_draws_and_esc_returns(self):
         g, pg = self.game, self.game.pygame
         with mock.patch.object(g, "VisionWorker", _StubWorker),                 mock.patch.object(config, "save_user_settings", lambda: None):
-            sess = g.LearnSession(camera_index=0)
+            sess = g.LearnSession(camera_index=0, theme="FESTIVAL")
             img = g.surface_to_bgr(sess.frame(time.perf_counter()))
             self.assertEqual(img.shape, (g.sc(g.H), g.sc(g.W), 3))
             self.assertTrue(img.flags["C_CONTIGUOUS"])
             # festival background: warm yellow in the corner (BGR), close to the theme colour
             self.assertLess(max(abs(int(a) - b) for a, b in zip(img[2, 2], reversed(g.BG))), 40)
             before = sess.game.target
-            sess.key(pg.K_h)
-            self.assertTrue(sess.game.show_tip_always)
+            sess.key(pg.K_h)                       # H (hints) and D (debug) are gone: nothing happens
+            sess.key(pg.K_d)
+            self.assertTrue(sess.running)
             sess.key(pg.K_ESCAPE)
             self.assertFalse(sess.running)
             sess.close()

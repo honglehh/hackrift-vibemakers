@@ -8,7 +8,8 @@ Screens
   HOST         room name, match type, bots -> starts a server on this PC, shows its ROOM CODE
                (offline: match type, bots + difficulty -> a match against bots, no network)
   JOIN         type the host's room code (e.g. R2M0-256A) - no network scanning
-  SETTINGS     Edit Layout (the in-game screen), hand / J-Z direction fixes
+  SETTINGS     Edit Layout (the in-game screen), word style, record your own signs, Credits
+  CREDITS      who made the game and whose work it uses (Start ASL's videos, MediaPipe, ...)
 
 Everything runs in this one window. ESC goes back a screen (quits from MAIN).
 """
@@ -28,13 +29,23 @@ WINDOW = "Sign Off"
 W, H = 1280, 720
 SPELL = "SIGNOFF"                      # the hand on the main screen spells this
 DIFFICULTY = (("Easy", 0.45), ("Medium", 0.7), ("Hard", 1.0))   # bot speed (see server.BOT_SPEEDS)
+STARTASL_URL = "https://www.startasl.com/asl-dictionary/"
+# (heading, line) pairs on the Credits screen; Start ASL first - every sign video is theirs
+CREDITS = (
+    ("ASL sign videos", "Start ASL - the free ASL dictionary at startasl.com and the Start ASL YouTube channel. "
+                        "Every word-sign video in the game is theirs, played from YouTube."),
+    ("Hand + face tracking", "Google MediaPipe: Hand Landmarker and BlazeFace"),
+    ("Digital Friend", "Google Gemini (chat + natural voice); Microsoft Mark (Windows voice)"),
+    ("Font", "Boogaloo by John Vargas Beltran, SIL Open Font License"),
+    ("Built with", "OpenCV, NumPy, scikit-learn, pygame-ce, websockets, Pillow"),
+)
 
 
 class Menu:
-    def __init__(self, camera_index=config.CAMERA_INDEX, layout_path=None, theme=ui.DEFAULT_THEME):
+    def __init__(self, camera_index=config.CAMERA_INDEX, layout_path=None, theme=None):
         self.camera_index = camera_index
         self.layout_path = layout_path or str(config.ROOT / "layout_config.json")
-        self.theme = ui.use_theme(theme)
+        self.theme = ui.use_theme(theme or config.THEME)
         self.ui = ui.UIManager(self.theme)
         self.screen = "main"
         self.pending = None               # action to run after the event callback returns
@@ -98,6 +109,15 @@ class Menu:
                             ("words",), scale=scale, shape="rounded_rect", color=self.theme.accent2,
                             tooltip="Click to switch: Spell A-Z / ASL signs / Spell or sign")
 
+    def set_theme(self, name):
+        """Switch every screen to theme ``name`` now and remember it."""
+        config.THEME = name
+        config.save_user_settings()
+        self.theme = ui.use_theme(name)
+        self.ui.theme = self.theme
+        self._bg = None
+        self.show(self.screen)
+
     def _queue(self, action):
         self.pending = action
 
@@ -126,7 +146,7 @@ class Menu:
                                        placeholder="your name", max_len=16, label="YOUR NAME",
                                        on_submit=lambda b: self._save_name()))
             self._button("settings", "Settings", (x, 650, 200, 44), ("screen", "settings"), scale=0.58,
-                         tooltip="Edit the game screen layout, hand settings")
+                         tooltip="Screen layout, word style, your own signs, credits")
             self._button("quit", "Quit", (x + 220, 650, 200, 44), ("quit",), scale=0.58)
         elif screen == "multi":
             self._button("host", "Host a game", (180, 280, 420, 90), ("setup", False),
@@ -163,18 +183,26 @@ class Menu:
         elif screen == "settings":
             self._button("layout", "Edit Layout", (440, 200, 400, 60), ("layout",), primary=True,
                          scale=0.8)
-            self._words_button((440, 310, 400, 56), scale=0.62)
-            for i, (key, label) in enumerate((("REVERSE_STROKES", "Reverse J / Z direction"),)):
-                state = "ON" if getattr(config, key) else "OFF"
-                b = self._button(f"cfg_{key}", f"{label}:  {state}", (440, 420 + i * 110, 400, 56),
-                                 ("toggle_cfg", key), scale=0.62, shape="rounded_rect")
-                b.toggle = True
-                b.on = bool(getattr(config, key))
+            self._words_button((440, 310, 236, 56), scale=0.55)
+            self._button("theme", f"Theme: {self.theme.label or self.theme.name.title()}", (688, 310, 152, 56),
+                         ("theme",), scale=0.5, shape="rounded_rect", color=th.accent,
+                         tooltip="Switch the look: Festival / Winter Blue / Autumn (saved)")
+            # J / Z direction (config.REVERSE_STROKES) still works and is saved; it just has no button
+            y = 420
             if config.DEV_TOOLS_AVAILABLE:
-                self._button("calibrate", "Record my own signs", (440, 530, 400, 56), ("calibrate",),
+                self._button("calibrate", "Record my own signs", (440, y, 400, 56), ("calibrate",),
                              scale=0.62, shape="rounded_rect", color=th.good,
                              tooltip="Learn in developer mode: record letters and word signs")
+                y += 110
+            self._button("credits", "Credits", (440, y, 400, 56), ("screen", "credits"),
+                         scale=0.62, shape="rounded_rect", color=th.accent2,
+                         tooltip="Who made Sign Off, and the videos and tools it uses")
             self._button("back", "Back", (60, 640, 160, 50), ("screen", "main"), scale=0.6)
+        elif screen == "credits":
+            self._button("startasl", "Visit Start ASL", (440, 610, 400, 56), ("open_url", STARTASL_URL),
+                         primary=True, scale=0.66, icon=">",
+                         tooltip="startasl.com - free ASL lessons and the sign dictionary")
+            self._button("back", "Back", (60, 640, 160, 50), ("screen", "settings"), scale=0.6)
 
     def _match_controls(self, y):
         """Survival / Sprint toggle row (the description is drawn in draw_match_info)."""
@@ -244,11 +272,18 @@ class Menu:
             self.show(self.screen)
         elif kind == "layout":
             self.edit_layout()
+        elif kind == "open_url":
+            import webbrowser
+            webbrowser.open(action[1])
         elif kind == "learn":
             self._save_name()
             self.launch_learn()
         elif kind == "calibrate":
             self.launch_learn(dev=True)
+        elif kind == "theme":
+            names = config.THEME_CHOICES
+            cur = self.theme.name if self.theme.name in names else names[-1]
+            self.set_theme(names[(names.index(cur) + 1) % len(names)])
         elif kind == "words":
             styles = config.WORD_STYLES
             cur = config.WORD_STYLE if config.WORD_STYLE in styles else styles[0]
@@ -278,7 +313,7 @@ class Menu:
         cv2.setMouseCallback(WINDOW, lambda *a: None)
         session = None
         try:
-            session = game.LearnSession(self.camera_index, dev=dev)
+            session = game.LearnSession(self.camera_index, dev=dev, theme=self.theme.name)
 
             def on_mouse(event, x, y, flags, param):  # canvas pixels -> Learn's layout pixels
                 kind = {cv2.EVENT_LBUTTONDOWN: "down", cv2.EVENT_MOUSEMOVE: "move"}.get(event)
@@ -485,7 +520,7 @@ class Menu:
                 if self.screen == "main":
                     self.running = False
                 else:
-                    self.show({"host": "multi", "join": "multi"}.get(self.screen, "main"))
+                    self.show({"host": "multi", "join": "multi", "credits": "settings"}.get(self.screen, "main"))
             action, self.pending = self.pending, None
             if action:
                 self.run_action(action)
@@ -550,13 +585,41 @@ class Menu:
             self.title(c, "Settings")
             ui.draw_text(c, "Move and resize the game screen: camera, opponents, buttons.",
                          (W / 2, 284), scale=0.48, anchor="center", color=th.muted, shadow=False)
-            ui.draw_text(c, self.WORD_HELP.get(config.WORD_STYLE, "") + " - in Learn and in matches.",
+            ui.draw_text(c, self.WORD_HELP.get(config.WORD_STYLE, "") + ".   Theme: the look of every screen.",
                          (W / 2, 390), scale=0.45, anchor="center", color=th.muted, shadow=False)
-            ui.draw_text(c, "Use if J and Z only work when you draw them backwards.",
-                         (W / 2, 500), scale=0.45, anchor="center", color=th.muted, shadow=False)
+            y = 500
             if config.DEV_TOOLS_AVAILABLE:
                 ui.draw_text(c, "Record your own version of any letter or word sign (opens Learn, F12 leaves).",
-                             (W / 2, 610), scale=0.45, anchor="center", color=th.muted, shadow=False)
+                             (W / 2, y), scale=0.45, anchor="center", color=th.muted, shadow=False)
+                y += 110
+            ui.draw_text(c, "Sign videos by Start ASL, and the other tools Sign Off is built on.",
+                         (W / 2, y), scale=0.45, anchor="center", color=th.muted, shadow=False)
+        elif self.screen == "credits":
+            self.title(c, "Credits", "Sign Off - made for HackRift by Team Vibemakers")
+            y = 206
+            for i, (head, line) in enumerate(CREDITS):
+                star = i == 0                               # Start ASL gets the big card
+                h = 112 if star else 66
+                if th.light:
+                    ui.draw_sticker(c, (220, y, 840, h - 14), "#FFFFFF" if star else th.panel, th,
+                                    border_radius=16, depth=4 if star else 2)
+                else:
+                    ui.draw_shape(c, "rounded_rect", (220, y, 840, h - 14), th.panel, outline=th.panel_hi,
+                                  border_radius=14)
+                label = th.accent if star else (th.text if th.light else th.muted)
+                if star:                                    # heading above a two-line thank-you
+                    ui.draw_text(c, head.upper(), (248, y + 12), scale=0.46, thickness=2, color=label,
+                                 shadow=False)
+                    first, _, rest = line.partition(". ")
+                    for k, part in enumerate((first + ".", rest) if rest else (line,)):
+                        ui.draw_text(c, part, (248, y + 36 + k * 28), scale=0.6, color=th.text,
+                                     shadow=False, max_width=790)
+                else:                                       # heading | line, side by side
+                    ui.draw_text(c, head.upper(), (248, y + 15), scale=0.42, thickness=2, color=label,
+                                 shadow=False)
+                    ui.draw_text(c, line, (460, y + 13), scale=0.52, color=th.text, shadow=False,
+                                 max_width=580)
+                y += h
 
     def draw_stepper(self, c, key, x, y, label):
         th = self.theme
@@ -575,7 +638,7 @@ class Menu:
         th = self.theme
         x, y, w, h = rect
         if th.light:
-            sky = th.confetti[5] if len(th.confetti) > 5 else th.accent
+            sky = th.soft_color
             ui.draw_sticker(c, rect, ui._gradient_cached(ui.px(w), ui.px(h), ui.mix(sky, "#FFFFFF", .25),
                                                          sky, "vertical"),
                             th, border_radius=28, depth=8, outline_width=3)

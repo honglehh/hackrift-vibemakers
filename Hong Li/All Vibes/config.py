@@ -66,11 +66,13 @@ FRIEND_BRAIN = "auto"         # the Digital Friend's brain: "scripted", "gemini"
 FRIEND_FREE = True            # with Gemini: sign anything freely and the AI guesses (Signing button)
 WORD_TRAINED = True           # word signs: use the trained templates + thresholds (asl/word_templates.npz)
 LEARN_WORDS: list = []        # Learn: the words you picked to practise (P); empty = every word
+THEME = "FESTIVAL"            # look of every screen: FESTIVAL, WINTER or AUTUMN (Settings > Theme)
+THEME_CHOICES = ("FESTIVAL", "WINTER", "AUTUMN")
 
 
 def _load_user_settings():
     import json
-    global REVERSE_STROKES, PLAYER_NAME, WORD_STYLE, FRIEND_VOICE, FRIEND_BRAIN, FRIEND_FREE, LEARN_WORDS
+    global REVERSE_STROKES, PLAYER_NAME, WORD_STYLE, FRIEND_VOICE, FRIEND_BRAIN, FRIEND_FREE, LEARN_WORDS, THEME
     try:
         data = json.loads(SETTINGS_PATH.read_text())
         words = data.get("learn_words", [])
@@ -81,6 +83,8 @@ def _load_user_settings():
         PLAYER_NAME = str(data.get("player_name", PLAYER_NAME))[:16] or PLAYER_NAME
         FRIEND_VOICE = bool(data.get("friend_voice", FRIEND_VOICE))
         FRIEND_FREE = bool(data.get("friend_free", FRIEND_FREE))
+        if str(data.get("theme", "")).upper() in THEME_CHOICES:
+            THEME = str(data["theme"]).upper()
         if data.get("friend_brain") in ("auto", "scripted", "gemini"):
             FRIEND_BRAIN = data["friend_brain"]
     except (OSError, ValueError):
@@ -93,7 +97,7 @@ def save_user_settings():
                                          "word_style": WORD_STYLE,
                                          "player_name": PLAYER_NAME,
                                          "friend_voice": FRIEND_VOICE, "friend_brain": FRIEND_BRAIN,
-                                         "friend_free": FRIEND_FREE,
+                                         "friend_free": FRIEND_FREE, "theme": THEME,
                                          "learn_words": list(LEARN_WORDS)}, indent=2))
 
 # ---- Recognition: strict rejection ------------------------------------------
