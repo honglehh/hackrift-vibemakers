@@ -605,34 +605,57 @@ class SessionAndScreen(unittest.TestCase):
         screen.draw(canvas, snap, None, now)
         return canvas
 
-    def test_arms_hang_from_the_shoulders_with_the_elbow_low(self):
-        """Every sign, every moment: the elbow is below the wrist and not above the shoulder, stays near
-        the body's side (no elbows sticking out sideways), and the forearm is never longer than a forearm
-        (a hand raised to the forehead lifts the elbow instead)."""
+    def test_arms_are_an_upper_arm_and_a_forearm_of_fixed_length(self):
+        """Every sign, both arms, through the whole movement: shoulder -> elbow and elbow -> wrist keep their
+        length (in 3D), the elbow never rises above the shoulder or swings across the body, and from one
+        frame to the next the elbow glides (no jumps)."""
+        L1, L2 = friend.UPPER_ARM, friend.FOREARM_LEN
         for word in friend.SIGN_WORDS:
             t = friend.Turn("", "sign", word)
             length = friend.animation_length(t)
-            for frac in (0.3, 0.5, 0.7):
-                f = friend.animate(t, length * frac, SIGNS, loop=False)
-                if f is None or f.place == "rest":
-                    continue
-                wrist = (280 + f.anchor[0], f.anchor[1])
-                for along in (None, (0.0, 1.0), (1.0, 0.0)):
-                    shoulder, elbow = friend.arm_joints(wrist, 1.0, along=along)
-                    self.assertGreater(elbow[1], wrist[1], word)
-                    self.assertGreaterEqual(elbow[1], shoulder[1] + friend.ELBOW_HIGHEST * friend.PALM - 0.5, word)
-                    self.assertLess(abs(elbow[0] - shoulder[0]), 3.1 * friend.PALM, word)
-                    self.assertLessEqual(float(np.hypot(*(elbow - np.asarray(wrist)))),
-                                         (friend.FOREARM_MAX + 0.5) * friend.PALM, word)   # + the swing out
+            prev = {}
+            for i in range(int(length * 15)):
+                f = friend.animate(t, i / 15, SIGNS, loop=False)
+                hands = [(1.0, f.features, f.anchor, f.offset, False),
+                         (-1.0, f.other[0], f.other[2], f.other[1], True)]
+                for side, feats, anchor, off, mirror in hands:
+                    wrist = (280 + anchor[0] + off[0] * friend.PALM * friend.MOTION,
+                             anchor[1] + off[1] * friend.PALM * friend.MOTION)
+                    S, E, W = friend.arm_pose(wrist, side, friend.hand_direction(feats, mirror))
+                    self.assertAlmostEqual(float(np.linalg.norm(E - S)), L1, delta=0.5, msg=word)
+                    if np.hypot(*(np.asarray(wrist) - E[:2])) <= L2:
+                        self.assertAlmostEqual(float(np.linalg.norm(W - E)), L2, delta=0.5, msg=word)
+                    self.assertGreater(E[1], S[1] - 0.05 * L1, word)                 # not above the shoulder
+                    self.assertGreater(side * (E[0] - S[0]), -0.75 * L1, word)    # no reaching across
+                    if side in prev:                          # on screen the elbow moves no more than the hand
+                        pe, pw = prev[side]
+                        hand_moved = float(np.hypot(*(np.asarray(wrist) - pw)))
+                        self.assertLess(float(np.hypot(*(E[:2] - pe[:2]))), max(0.3 * L1, 1.2 * hand_moved),
+                                        (word, i))
+                    prev[side] = (E, np.asarray(wrist))
 
-    def test_a_sideways_hand_bends_its_forearm_down_not_out(self):
-        P = friend.PALM
-        wrist = (330.0, 230.0)
-        _, upright = friend.arm_joints(wrist, 1.0, P, along=(0.0, 1.0))
-        _, flat = friend.arm_joints(wrist, 1.0, P, along=(1.0, 0.0))
-        for elbow in (upright, flat):
-            self.assertGreater(elbow[1], wrist[1])                     # the elbow is below the hand
-        self.assertLess(np.hypot(*(flat - wrist)), (friend.FOREARM_MAX * friend.FLAT_SHORT + 0.3) * P)
+    def test_a_palm_up_hand_has_its_forearm_coming_toward_you(self):
+        """GOOD ends palm up in front of you: seen from the front the forearm is short (it points at you),
+        unlike a fingerspelling hand held up, whose forearm stands up from the elbow."""
+        L2 = friend.FOREARM_LEN
+        wrist = (330.0, 215.0)
+        _, E_up, W_up = friend.arm_pose(wrist, 1.0, friend.hand_direction(friend.hand_pose(("OPEN-B", "up"))))
+        _, E_sp, W_sp = friend.arm_pose(wrist, 1.0, friend.hand_direction(friend.hand_pose(("OPEN-B", "out"))))
+        self.assertGreater(W_up[2] - E_up[2], 0.3 * L2)                    # reaching toward you
+        self.assertGreater(E_up[1], wrist[1] + 0.3 * L2)                    # rising to the hand from below,
+        self.assertLess(E_up[0] - wrist[0], 0.8 * L2)                       # not swung out to the side
+        self.assertGreater(E_sp[1], wrist[1])                               # elbow below a raised hand
+
+    def test_hands_turn_without_squashing(self):
+        """Gliding from one handshape to another the hand turns (rotation interpolated), so halfway
+        through a flip it is still hand-sized."""
+        a = friend.hand_pose(("OPEN-B", "up"))
+        b = friend.hand_pose(("OPEN-B", "down"))
+        span = lambda f: float(np.ptp(np.asarray(f).reshape(21, 3), axis=0).max())   # noqa: E731
+        mid = friend.blend_hands(a, b, 0.5)
+        self.assertGreater(span(mid), 0.8 * min(span(a), span(b)))
+        np.testing.assert_allclose(friend.blend_hands(a, b, 0.0), a, atol=1e-5)
+        np.testing.assert_allclose(friend.blend_hands(a, b, 1.0), b, atol=1e-5)
 
     def test_arms_line_up_with_the_hands_at_any_screen_scale(self):
         """On a scaled screen (150%, 175% ...) the arm is drawn at the same place as the hand and body:
@@ -659,7 +682,10 @@ class SessionAndScreen(unittest.TestCase):
             diff = np.abs(card(1.0, word, 0.6) - card(1.75, word, 0.6))
             self.assertLess(float(np.percentile(diff, 99)), 80.0, word)   # ~60 when right, 100+ when off
 
-    def test_hands_rest_below_the_card_while_idle_and_rise_with_arms_to_sign(self):
+    def test_arms_hang_at_the_sides_while_idle_and_rise_to_sign(self):
+        """Idle: both arms hang by the friend's sides (drawn as arms, hands below the card). Signing: a hand
+        and its arm come up into the picture."""
+        self.assertGreater(friend.PLACE_XY["rest"][1], friend.CARD_H)        # resting hands: out of view
         x, y, w, h = (ui.px(v) for v in (40, 84, 560, 322))
         idle = self.draw(1.0)[y:y + h, x:x + w].astype(int)
         base = friend.FriendScreen(self.s, "FESTIVAL")
@@ -670,12 +696,12 @@ class SessionAndScreen(unittest.TestCase):
                        accent=base.PINK, **friend.FIGURE)
         body_only = canvas[y:y + h, x:x + w].astype(int)
         changed = lambda a, b: int((np.abs(a - b).max(axis=2) > 40).sum())   # noqa: E731
-        self.assertLess(changed(idle, body_only), 600)                      # arms down: nothing extra drawn
+        self.assertGreater(changed(idle, body_only), 300)                   # the arms, hanging
         self.s.start(0.0)
         self.s.update(None, [], 1.0)
         self.assertIsNotNone(self.s.hand_frame(1.0 + friend.RAISE + 0.3))
         signing = self.draw(1.0 + friend.RAISE + 0.3)[y:y + h, x:x + w].astype(int)
-        self.assertGreater(changed(signing, body_only), 1500)               # hand + arm in view
+        self.assertGreater(changed(signing, idle), 1500)                    # hand + arm up in view
 
     def test_the_signing_hand_goes_to_where_the_sign_is_made(self):
         self.s.start(0.0)

@@ -167,18 +167,18 @@ def _draw_figure(pen: _Pen, cx: float, top: float, look: Look):
         x, y = pt
         return _rot([(hx + x, hy + y)], look.tilt, neck[0], neck[1])[0]
 
-    # body: shoulders + tee, with a neckline
+    # body: the torso in a tee - no arms. The arms are drawn on top by the signing code (friend.py), from
+    # the shoulder joints in body_points(), so they can move freely instead of hanging painted at the sides.
     sh_y = neck[1] + 28 + look.bob * 0.4
-    body = [(cx - 190 + look.lean, 400), (cx - 168 + look.lean, sh_y + 60), (cx - 128 + look.lean, sh_y + 8),
-            (cx - 62 + look.lean * 0.5, sh_y - 8), (cx - 28, neck[1] + 8), (cx + 28, neck[1] + 8),
-            (cx + 62 + look.lean * 0.5, sh_y - 8), (cx + 128 + look.lean, sh_y + 8),
-            (cx + 168 + look.lean, sh_y + 60), (cx + 190 + look.lean, 400)]
+    ln = look.lean
+    body = [(cx - 104 + ln, 520), (cx - 110 + ln, sh_y + 130), (cx - 118 + ln, sh_y + 52),
+            (cx - 128 + ln, sh_y + 18), (cx - 112 + ln, sh_y - 2), (cx - 62 + ln * 0.5, sh_y - 10),
+            (cx - 28, neck[1] + 8), (cx + 28, neck[1] + 8), (cx + 62 + ln * 0.5, sh_y - 10),
+            (cx + 112 + ln, sh_y - 2), (cx + 128 + ln, sh_y + 18), (cx + 118 + ln, sh_y + 52),
+            (cx + 110 + ln, sh_y + 130), (cx + 104 + ln, 520)]
     pen.poly(body, fill=pen.fill, width=3.2)
     pen.curve([(cx - 44, neck[1] + 6), (cx - 24, neck[1] + 34), (cx, neck[1] + 42), (cx + 24, neck[1] + 34),
                (cx + 44, neck[1] + 6)], width=2.6)                      # collar
-    pen.curve([(cx - 120 + look.lean, sh_y + 44), (cx - 92, sh_y + 130)], width=1.8)   # tee seams
-    pen.curve([(cx + 120 + look.lean, sh_y + 44), (cx + 92, sh_y + 130)], width=1.8)
-    pen.curve([(cx - 80, sh_y + 92), (cx + 80, sh_y + 92)], width=1.6)
     # neck
     pen.poly([(neck[0] - 26, hy + 48), (neck[0] - 24, neck[1] + 10), (neck[0] + 24, neck[1] + 10),
               (neck[0] + 26, hy + 48)], fill=pen.fill, width=2.8, closed=False)
@@ -273,10 +273,11 @@ def body_points(scale: float = FIGURE_SCALE, top: float = 0.0) -> dict:
         "forehead": (6, hy - 42), "temple": (44, hy - 30), "eyes": (0, hy - 4), "eye": (30, hy - 2), "ear": (60, hy + 8),
         "cheek": (36, hy + 24), "mouth": (0, hy + 48), "mouth_side": (18, hy + 46), "chin": (0, hy + 68),
         "spell": (118, hy + 50),        # beside the chin, in front of the shoulder: fingerspelling
-        "chest": (8, sh + 40), "cross": (-44, sh + 40), "space": (70, sh + 44), "base": (-6, sh + 78),
-        "pair": (34, sh + 70),          # two hands that meet in front of the chest
-        "front": (70, sh + 74),         # two hands held apart in front of the chest (WANT, PLAY)
-        "shoulder": (116, sh + 34), "rest": (172, sh + 322),
+        "chest": (8, sh + 40), "cross": (-44, sh + 40), "space": (70, sh + 46), "base": (-6, sh + 118),
+        "pair": (34, sh + 96),          # two hands that meet in front of the chest
+        "front": (74, sh + 110),        # two hands held apart in front of the body (WANT, PLAY, WHAT)
+        "shoulder": (106, sh + 20),     # the shoulder joint the arm turns about
+        "waist": (104, sh + 190),       # an arm hanging down has its elbow here
     }
     return {k: (dx * scale, fy * scale) for k, (dx, fy) in pts.items()}
 

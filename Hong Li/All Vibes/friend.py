@@ -563,14 +563,13 @@ def make_brain(name="Player", signs=None, kind=None):
 # (in friend_signing.py; re-exported here so friend.animate, friend.PALM ... keep working)
 from friend_signing import (  # noqa: E402,F401
     PALM, MOTION, FIGURE, BODY, PLACE_XY, SPOT, CONTACT, BASE, DISPLAY, TURNS, FLIP_Y, BASE_DROP, PATH_SCALE,
-    ARM_W, ARM_ELBOW_W, WRIST_MIN, WRIST_MAX, FLAT_FOLLOW, FLAT_SHORT, FOREARM, FOREARM_FOLLOW,
-    ELBOW_BELOW_SHOULDER, ELBOW_REACH, ELBOW_OUT, ELBOW_FOLLOW, FOREARM_MAX, ELBOW_HIGHEST, ELBOW_LIFT_OUT,
-    SHOULDER_IN, SHOULDER_UP, HandFrame, TEMPO, LETTER_SECONDS, LETTER_MORPH, SIGN_LEAD, SIGN_TAIL, RAISE,
+    ARM_W, ARM_ELBOW_W, UPPER_ARM_W, WRIST_MIN, WRIST_MAX, UPPER_ARM, FOREARM_LEN, HANG, HAND_PULL, ELBOW_IN,
+    HandFrame, TEMPO, LETTER_SECONDS, LETTER_MORPH, SIGN_LEAD, SIGN_TAIL, RAISE,
     MOVE, LOWER, LOOP_REST, WORD_GAP, _smooth, _lerp, _pose, _sign_travel, _spline, item_length,
     animation_length, FRIEND_SHAPES, TWIST_STEPS, _friend_shape, _orient_matrix, hand_pose, _rest_features,
     _rest_frame, _free_rest, _landmark_vec, _spot, sign_layout, CARD_W, CARD_H, _fit_in_card, _shape_at,
-    _LAYOUTS, _layout, _item_frame, _blend, _state, TRAIL_POINTS, TRAIL_STEP, arm_joints, _palm_xy, animate,
-    blit_rgba,
+    _LAYOUTS, _layout, _item_frame, _blend, _state, TRAIL_POINTS, TRAIL_STEP, arm_joints, arm_pose,
+    hand_direction, blend_hands, _palm_xy, animate, blit_rgba,
 )
 
 
@@ -1347,20 +1346,12 @@ class FriendScreen:
         pw = float(np.hypot(*pinky))
         wrist_w = float(np.clip(0.64 * pw + 0.06 * palm, WRIST_MIN * palm, WRIST_MAX * palm))
         wr = wr + stub * 0.5 * palm + across * 0.1 * pw       # the middle of the hand's own wrist stub
-        shoulder, elbow = arm_joints(wr, side, palm, w, self._bob, along=stub)
-        # a hand resting by the friend's side has no arm drawn (the body's outline is the arm); the arm
-        # fades in as the hand comes up into the picture, so no second pair of limbs hangs at the sides
-        fade = min(1.0, max(0.0, (h + 110 - wrist[1]) / 110.0))
-        if fade <= 0.0:
-            return
+        shoulder, elbow, wrist3 = arm_pose(wr, side, hand_direction(features, mirror), w, self._bob)
         k = ui.px(w) / float(w)                                   # exact render scale (px() rounds)
         line_w = max(2, int(ui.px(2.6)))
-        out = view if fade >= 1.0 else view.copy()
-
-        def capsule(a, b, width, fill, ink):
-            p0, p1 = (int(a[0] * k), int(a[1] * k)), (int(b[0] * k), int(b[1] * k))
-            cv2.line(out, p0, p1, ink, int(width * k) + 2 * line_w, cv2.LINE_AA)
-            cv2.line(out, p0, p1, fill, int(width * k), cv2.LINE_AA)
+        out = view
+        # nearer is a little bigger: a forearm reaching toward you widens toward the hand
+        near = lambda z: 1.0 + 0.16 * float(np.clip(z / FOREARM_LEN, -0.5, 1.2))   # noqa: E731
 
         def sleeve(a, b, width, fill, ink):
             """Open at the shoulder (it grows out of the body, no seam), rounded at the elbow."""
@@ -1399,10 +1390,21 @@ class FriendScreen:
             cv2.fillConvexPoly(out, quad, fill, cv2.LINE_AA)
 
         ink, fill = ui.parse_color(th.ink if th.light else th.text), ui.parse_color(th.panel)
-        sleeve(shoulder, elbow, 0.58 * palm, fill, ink)                                           # upper arm
-        limb(elbow, wr, max(ARM_ELBOW_W * palm, wrist_w + 0.1 * palm), wrist_w, fill, ink)          # forearm
-        if out is not view:
-            view[:] = (view.astype(np.float32) * (1 - fade) + out.astype(np.float32) * fade).astype(np.uint8)
+        S2, E2 = shoulder[:2], elbow[:2]
+        upper_w = UPPER_ARM_W * palm * near(float(elbow[2]) / 2)
+        elbow_w = max(ARM_ELBOW_W * palm, wrist_w + 0.1 * palm) * near(float(elbow[2]))
+        # forearm first when it points away (behind the upper arm), else the upper arm first
+        fore_behind = float(wrist3[2]) < float(elbow[2]) - 4.0
+        if fore_behind:
+            limb(E2, wr, elbow_w, wrist_w * near(float(wrist3[2])), fill, ink)
+        sleeve(S2, E2, upper_w, fill, ink)                                                     # upper arm (tee)
+        hem = S2 + (E2 - S2) * 0.5                                                             # the tee's sleeve end
+        dv = (E2 - S2) / max(float(np.hypot(*(E2 - S2))), 1e-6)
+        pv = np.array([-dv[1], dv[0]]) * (upper_w / 2)
+        cv2.line(out, (int((hem[0] + pv[0]) * k), int((hem[1] + pv[1]) * k)),
+                 (int((hem[0] - pv[0]) * k), int((hem[1] - pv[1]) * k)), ink, line_w, cv2.LINE_AA)
+        if not fore_behind:
+            limb(E2, wr, elbow_w, wrist_w * near(float(wrist3[2])), fill, ink)                  # forearm
 
     def _draw_friend(self, canvas, now):
         th, s = self.theme, self.session

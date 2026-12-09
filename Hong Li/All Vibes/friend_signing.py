@@ -6,7 +6,8 @@ Everything here is pure geometry and timing (no window, no chat):
   way a signer really holds them, with turns that rotate at the wrist;
 * where each word sign is made on the friend's body (``SPOT``, ``CONTACT``, ``BASE``, ``sign_layout``);
 * the timeline of a phrase (``animate`` -> ``HandFrame``): lift, sign each word, glide, settle;
-* where the arms go (``arm_joints``: shoulder and elbow for a wrist position).
+* where the arms go (``arm_pose``: a two-bone arm - upper arm and forearm of fixed length - solved in
+  3D, so a hand held out in front has its forearm pointing at you, foreshortened, as on a real signer).
 
 ``friend.py`` draws the frames (``FriendScreen._hand`` / ``_arm``) and re-exports these names, so
 ``friend.animate`` etc. keep working.
@@ -25,16 +26,23 @@ from asl.handmodel import EXT, TOGETHER, HandPose, _abs, _thumb_target, build_la
 from asl.wordsigns import ORIENT, WORD_SIGNS, _axis_rot, shape as sign_shape, spelling
 
 SIGN_WORDS = {ws.word: ws for ws in WORD_SIGNS}          # "THANK YOU" -> WordSign
+CARD_W, CARD_H = 560, 322                                # the friend's card (logical px)
 
 
 # ----------------------------------------------------------------------------- the friend's hands
-PALM = 62.0                       # logical px from wrist to the middle knuckle (life size for the figure)
+PALM = 56.0                       # logical px from wrist to the middle knuckle (hands a bit larger than life)
 MOTION = 1.3                      # sign paths are drawn a little bigger than life so they read clearly
-FIGURE = dict(scale=0.8, top=16.0)          # how big / where the friend is drawn in its card
+# The friend is framed from the top of his head to the waist - the whole signing space - so elbows,
+# forearms and hands are in the picture whatever the sign.
+FIGURE = dict(scale=0.72, top=4.0)        # how big / where the friend is drawn in its card
 BODY = av.body_points(**FIGURE)              # (x from the card's centre, y from its top), logical px
+UPPER_ARM = 0.98 * (BODY["waist"][1] - BODY["shoulder"][1])   # shoulder -> elbow (elbow at the waist)
+FOREARM_LEN = 0.88 * UPPER_ARM                                  # elbow -> wrist
 # Where each kind of sign is made (the spot the hand touches or is held at), same units as BODY.
+# "rest": the wrist of an arm hanging relaxed at the side (below the card).
 PLACE_XY = {"forehead": BODY["forehead"], "face": BODY["spell"], "chin": BODY["chin"],
-            "chest": BODY["chest"], "space": BODY["space"], "rest": BODY["rest"]}
+            "chest": BODY["chest"], "space": BODY["space"],
+            "rest": (BODY["shoulder"][0] + 6.0, BODY["shoulder"][1] + UPPER_ARM + FOREARM_LEN - 8.0)}
 # Finer spots for signs whose description names a body part (overrides the coarse place).
 SPOT = {"HELLO": "temple", "KNOW": "temple", "UNDERSTAND": "temple", "FATHER": "forehead", "WHY": "forehead",
         "EAT": "mouth", "WHO": "mouth", "HOME": "mouth_side", "DRINK": "chin", "DEAF": "ear",
@@ -58,17 +66,15 @@ DISPLAY = {"STOP": ("OPEN-B", "across"), "WHEN": ("1", "across")}
 TURNS = {"GO": (("1", "in"), ("1", "forward")),       # index fingers up, then arc forward to point away
          "COME": (("1", "forward"), ("1", "in"))}    # index fingers pointing out, then beckon back up
 FLIP_Y = {"SCHOOL", "WORK", "NAME", "WHEN"}   # taps that come down onto the base (lift, then land)
-BASE_DROP = {"WHEN": 30.0}                    # a base hand held lower (its raised finger is tall)
-PATH_SCALE = {"STOP": 0.6, "THANK-YOU": 0.55, "PLEASE": 0.7, "SORRY": 0.7, "HAPPY": 0.8, "WHEN": 0.7}                    # paths drawn smaller so the hand stays clear of the face
+BASE_DROP = {"WHEN": -18.0}                    # a base hand held lower (its raised finger is tall)
+PATH_SCALE = {"HELP": 0.45, "GO": 0.7, "COME": 0.8, "STOP": 0.6, "THANK-YOU": 0.55, "PLEASE": 0.7, "SORRY": 0.7, "HAPPY": 0.8, "WHEN": 0.7}                    # paths drawn smaller so the hand stays clear of the face
 ARM_W, ARM_ELBOW_W = 0.46, 0.62               # forearm width at the wrist / at the elbow, in palms
+UPPER_ARM_W = 0.66                            # upper arm (short tee sleeve) width, in palms
 WRIST_MIN, WRIST_MAX = 0.3, 0.56              # the forearm's wrist end matches the drawn wrist, within these
-FLAT_FOLLOW, FLAT_SHORT = 0.4, 0.7          # a sideways hand: how much its forearm follows it / how long
-FOREARM, FOREARM_FOLLOW = 1.8, 0.55           # forearm length (palms); how much it follows the hand's line
-ELBOW_BELOW_SHOULDER, ELBOW_REACH = 1.3, 1.9  # the elbow stays this far below / at most this far beside the shoulder
-ELBOW_OUT, ELBOW_FOLLOW = 0.25, 0.4           # the elbow sits just outside the shoulder, drifting a little toward the hand
-FOREARM_MAX, ELBOW_HIGHEST = 2.3, -0.1        # longest forearm (palms); a raised hand lifts the elbow up to here
-ELBOW_LIFT_OUT = 0.9                          # ... and swings it out to the side (palms, at shoulder height)
-SHOULDER_IN, SHOULDER_UP = 14.0, -4.0         # the arm grows out of the body just inside the shoulder point
+HANG = (0.16, 1.0, 0.22)                      # a relaxed upper arm: down, a touch out and forward
+HAND_PULL = 0.55                              # how much the upper arm turns to keep the wrist straight
+ELBOW_IN = 0.45                               # the elbow comes in front of the body at most this far (x L1)
+ELBOW_OUT_RAISED = 0.75                       # how far a raised hand swings the elbow out
 
 
 @dataclass
@@ -193,8 +199,40 @@ def hand_pose(spec, spec_to=None, k: float = 0.0) -> np.ndarray:
     return normalize_landmarks(pts, "Right")
 
 
+HANG_ORIENT = [("y", 70), ("z", 180)]       # a relaxed hand by the side: fingers down, palm toward the leg
+
+
 def _rest_features() -> np.ndarray:
-    return hand_pose(("OPEN-B", "out"))
+    pose = _friend_shape("OPEN-B")
+    R = np.eye(3)
+    for axis, deg in HANG_ORIENT:
+        R = _axis_rot(axis, deg) @ R
+    pts = build_landmarks(HandPose(pose.fingers, pose.abduction, pose.thumb, (0.0, 0.0, 0.0))) @ R.T
+    pts[:, 2] *= 0.6
+    return normalize_landmarks(pts, "Right")
+
+
+def blend_hands(fa, fb, k: float) -> np.ndarray:
+    """A hand ``k`` (0..1) of the way from features ``fa`` to ``fb``: it turns (the rotation between the two
+    palms is interpolated) while its fingers bend, so a hand that flips or changes direction keeps its
+    size the whole way instead of squashing flat like a cross-fade."""
+    A = np.asarray(fa, np.float64).reshape(21, 3)
+    B = np.asarray(fb, np.float64).reshape(21, 3)
+    if k <= 0.0:
+        return np.asarray(fa, np.float32)
+    if k >= 1.0:
+        return np.asarray(fb, np.float32)
+    palm = [0, 5, 9, 13, 17]
+    a, b = A[palm] - A[0], B[palm] - B[0]
+    U, _, Vt = np.linalg.svd(a.T @ b)                    # Kabsch: rotation taking A's palm onto B's
+    d = np.sign(np.linalg.det(Vt.T @ U.T)) or 1.0
+    R = Vt.T @ np.diag([1.0, 1.0, d]) @ U.T
+    local = (B - B[0]) @ R                               # B seen in A's palm frame
+    shape = (A - A[0]) + ((local) - (A - A[0])) * k
+    rvec, _ = cv2.Rodrigues(R)
+    Rk = cv2.Rodrigues(rvec * k)[0]
+    out = shape @ Rk.T + (A[0] + (B[0] - A[0]) * k)
+    return out.reshape(-1).astype(np.float32)
 
 
 def _rest_frame() -> HandFrame:
@@ -265,7 +303,6 @@ def sign_layout(ws) -> dict:
     return out
 
 
-CARD_W, CARD_H = 560, 322                          # the friend's card (logical px)
 
 
 def _fit_in_card(lay: dict, ws) -> None:
@@ -330,7 +367,7 @@ def _item_frame(mode: str, word: str, t: float, signs: dict) -> HandFrame:
         cur = _pose(steps[i], signs)
         prev = _pose(steps[i - 1], signs) if i > 0 else cur
         k = _smooth((t - i * LETTER_SECONDS) / LETTER_MORPH)
-        feats = _lerp(prev, cur, k)
+        feats = blend_hands(prev, cur, k)
         sx, sy = PLACE_XY["face"]
         v = _landmark_vec(cur, 9)
         return HandFrame(feats, (0.0, 0.0), steps[i] if steps[i] in ("J", "Z") else "", i, 0.0, 0, "face",
@@ -360,9 +397,9 @@ def _blend(a: HandFrame, b: HandFrame, k: float, item: int) -> HandFrame:
     """Glide from frame ``a`` to frame ``b`` (k in 0..1, eased)."""
     k = _smooth(k)
     oa, ob = a.other, b.other
-    other = (_lerp(oa[0], ob[0], k), (_lerp(oa[1][0], ob[1][0], k), _lerp(oa[1][1], ob[1][1], k)),
+    other = (blend_hands(oa[0], ob[0], k), (_lerp(oa[1][0], ob[1][0], k), _lerp(oa[1][1], ob[1][1], k)),
              (_lerp(oa[2][0], ob[2][0], k), _lerp(oa[2][1], ob[2][1], k)))
-    return HandFrame(_lerp(a.features, b.features, k),
+    return HandFrame(blend_hands(a.features, b.features, k),
                      (_lerp(a.offset[0], b.offset[0], k), _lerp(a.offset[1], b.offset[1], k)), "", 0, 0.0, item,
                      b.place if k > 0.5 else a.place,
                      (_lerp(a.anchor[0], b.anchor[0], k), _lerp(a.anchor[1], b.anchor[1], k)),
@@ -400,51 +437,88 @@ def _state(items: list, t: float, signs: dict) -> HandFrame:
 TRAIL_POINTS, TRAIL_STEP = 10, 0.07
 
 
-def arm_joints(wrist, side: float, palm: float = PALM, card_w: float = 560.0, bob: float = 0.0,
-               along=None) -> tuple:
-    """(shoulder, elbow) for an arm reaching ``wrist`` (card px), posed like a signer's.
+def _unit(v) -> np.ndarray:
+    v = np.asarray(v, np.float64)
+    n = float(np.linalg.norm(v))
+    return v / n if n > 1e-9 else v
 
-    The forearm carries on from the hand (``along``: the hand's knuckles-to-wrist direction), bending
-    down toward the ground, so the wrist stays fairly straight - a palm-up hand held out in front has
-    its forearm coming in from below, not hanging at a right angle. The elbow then stays low (below
-    the shoulder) and close to the body's side. ``side``: +1 the signing (viewer's right) arm, -1 the other."""
+
+def _slerp(a, b, k) -> np.ndarray:
+    a, b = _unit(a), _unit(b)
+    dot = float(np.clip(np.dot(a, b), -1.0, 1.0))
+    om = np.arccos(dot)
+    if om < 1e-4:
+        return a
+    return _unit((np.sin((1 - k) * om) * a + np.sin(k * om) * b) / np.sin(om))
+
+
+def hand_direction(features, mirror=False) -> np.ndarray:
+    """Which way the drawn hand points (wrist -> middle knuckle) in 3D: x right, y down, z toward you."""
+    f = np.asarray(features, np.float64).reshape(21, 3)
+    v = f[9] - f[0]
+    v = np.array([-v[0] if mirror else v[0], v[1], -v[2]])     # the hand model's z grows away from you
+    return _unit(v)
+
+
+def arm_pose(wrist, side: float, along=None, card_w: float = CARD_W, bob: float = 0.0) -> tuple:
+    """(shoulder, elbow, wrist) in 3D - x right, y down (card px), z toward you - for an arm whose hand is
+    drawn with its wrist at ``wrist`` (card px). ``side``: +1 the signing (viewer's right) arm, -1 the other.
+
+    A two-bone arm with a fixed upper arm and forearm: the upper arm hangs relaxed (down, a little out and
+    forward) and turns just enough to keep the wrist straight for ``along`` (hand_direction); if the hand
+    is out of the forearm's reach from there (raised to the forehead) the upper arm lifts toward it. The
+    forearm then reaches the wrist, coming toward you as much as its length needs - so seen from the
+    front it is foreshortened when the hand is held out in front, as on a real signer."""
     sx, sy = BODY["shoulder"]
-    shoulder = np.array([card_w / 2 + side * (sx - SHOULDER_IN), sy - SHOULDER_UP + bob], np.float32)
-    wr = np.asarray(wrist, np.float32)
-    down = np.array([side * 0.2, 1.0], np.float32)
-    down /= float(np.hypot(*down))
-    length, longest = FOREARM, FOREARM_MAX
-    if along is None:
-        d = down
-    else:
-        a = np.asarray(along, np.float32)
-        a = a / max(float(np.hypot(*a)), 1e-6)
-        if a[1] < -0.2:                       # the hand points down (wrist above it): the arm still hangs
-            a = np.array([a[0], 0.0], np.float32)
-        # a hand held flat (fingers sideways) has its forearm pointing at the viewer: seen from the
-        # front it is short and drops to the elbow, rather than jutting out sideways
-        upright = float(np.clip(a[1], 0.0, 1.0))
-        follow = FOREARM_FOLLOW * (FLAT_FOLLOW + (1 - FLAT_FOLLOW) * upright)
-        d = follow * a + (1 - follow) * down
-        d /= max(float(np.hypot(*d)), 1e-6)
-        length *= FLAT_SHORT + (1 - FLAT_SHORT) * upright
-        longest *= FLAT_SHORT + (1 - FLAT_SHORT) * upright
-    elbow = wr + d * length * palm
-    # the elbow stays by the body's side: the forearm, not the upper arm, crosses to the chin / chest
-    side_x = shoulder[0] + side * ELBOW_OUT * palm
-    elbow[0] = side_x + ELBOW_FOLLOW * (elbow[0] - side_x)
-    elbow[1] = max(elbow[1], shoulder[1] + ELBOW_BELOW_SHOULDER * palm)
-    reach = ELBOW_REACH * palm                # never far out from (or across) the body
-    elbow[0] = float(np.clip(elbow[0], shoulder[0] - reach, shoulder[0] + reach))
-    v = elbow - wr                            # a forearm no longer than a forearm: a raised hand lifts
-    n = float(np.hypot(*v))                   # the elbow too (FATHER at the forehead)
-    if n > longest * palm:
-        elbow = wr + v / n * longest * palm
-        elbow[1] = max(elbow[1], shoulder[1] + ELBOW_HIGHEST * palm)
-        usual = shoulder[1] + ELBOW_BELOW_SHOULDER * palm
-        lift = (usual - elbow[1]) / max(usual - shoulder[1], 1e-3)   # 0 = hanging .. 1 = shoulder height
-        elbow[0] += side * ELBOW_LIFT_OUT * palm * float(np.clip(lift, 0.0, 1.2))   # a raised elbow swings out
-    return shoulder, elbow.astype(np.float32)
+    S = np.array([card_w / 2 + side * sx, sy + bob, 0.0])
+    W2 = np.asarray(wrist, np.float64)[:2]
+    L1, L2 = UPPER_ARM, FOREARM_LEN
+    u = _unit([side * HANG[0], HANG[1], HANG[2]])
+    if along is not None:
+        a = _unit(along)
+        a[1] = min(a[1], 0.35)                           # a hand pointing down still has its elbow lower
+        a[0] *= 0.5                                      # fingers pointing across: the forearm turns, it
+        a = _unit(a)                                     # doesn't swing the elbow out ("chicken wing")
+        f = _unit(0.55 * a + np.array([0.0, -0.3, 0.55]))   # elbow -> wrist: along the hand, and toward you
+        eh = np.array([W2[0] - L2 * f[0], W2[1] - L2 * f[1], 0.25 * L2])
+        u = _unit(u * (1 - HAND_PULL) + _unit(eh - S) * HAND_PULL)
+    # a raised hand (HELLO, FATHER) lifts the elbow out to the side, like a salute
+    lift = float(np.clip((S[1] - W2[1]) / L2 + 0.3, 0.0, 1.0))
+    u = _unit(u + np.array([side * ELBOW_OUT_RAISED * lift, -0.25 * lift, 0.0]))
+    inward = -side * u[0]
+    if inward > ELBOW_IN:                               # the elbow stays by the body, the forearm crosses
+        u[0] = -side * ELBOW_IN
+    u[1] = max(u[1], 0.15)
+    u = _unit(u)
+
+    def gap(v):
+        e = S + L1 * v
+        return float(np.hypot(*(W2 - e[:2]))), e
+
+    d, E = gap(u)
+    if d > 0.98 * L2:                                    # out of the forearm's reach: lift the upper arm
+        to = _unit(np.array([W2[0] - S[0], W2[1] - S[1], 0.35 * L2]))
+        lo, hi = 0.0, 1.0
+        if gap(_slerp(u, to, 1.0))[0] <= 0.98 * L2:
+            for _ in range(20):
+                mid = (lo + hi) / 2
+                if gap(_slerp(u, to, mid))[0] > 0.98 * L2:
+                    lo = mid
+                else:
+                    hi = mid
+        d, E = gap(_slerp(u, to, hi))
+    dz = float(np.sqrt(max(0.0, L2 * L2 - min(d, L2) ** 2)))
+    W = np.array([W2[0], W2[1], E[2] + dz])
+    return S.astype(np.float32), E.astype(np.float32), W.astype(np.float32)
+
+
+def arm_joints(wrist, side: float, palm: float = PALM, card_w: float = CARD_W, bob: float = 0.0,
+               along=None) -> tuple:
+    """(shoulder, elbow) as seen from the front (card px) - see arm_pose. ``along`` may be 2D or 3D."""
+    if along is not None and len(along) == 2:
+        along = (along[0], along[1], 0.0)
+    S, E, _ = arm_pose(wrist, side, along, card_w, bob)
+    return S[:2].copy(), E[:2].copy()
 
 
 def _palm_xy(f: HandFrame) -> tuple:
